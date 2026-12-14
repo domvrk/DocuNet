@@ -271,6 +271,7 @@ public sealed class AsyncCodecTests
         Assert.InRange(rendered, 1, pageCount - 1);
     }
 
+    [Trait("Category", "Timing")] // GC- or scheduling-sensitive; filter with --filter "Category!=Timing" on noisy machines
     [Theory]
     [InlineData(DocumentFormat.Pdf)]
     [InlineData(DocumentFormat.Tiff)]

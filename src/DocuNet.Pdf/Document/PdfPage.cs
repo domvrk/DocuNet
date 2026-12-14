@@ -258,7 +258,7 @@ public sealed class PdfPage
     /// <summary>
     /// Decodes every image XObject of <see cref="GetImageXObjects"/> into a <see cref="RasterImage"/>, in the same order.
     /// </summary>
-    /// <exception cref="PdfParseException">An image is malformed or unsupported.</exception>
+    /// <exception cref="Parsing.PdfParseException">An image is malformed or unsupported.</exception>
     /// <exception cref="ImageCodecException">An image exceeds <paramref name="limits"/> or its JPEG data is corrupt.</exception>
     /// <remarks>In a lenient document (<see cref="PdfDocument.IsLenient"/>) damaged image data is repaired where possible.</remarks>
     public IReadOnlyList<RasterImage> ExtractImages(ImageDecodeLimits? limits = null) =>

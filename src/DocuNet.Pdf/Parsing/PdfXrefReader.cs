@@ -19,7 +19,7 @@ namespace DocuNet.Pdf.Parsing;
 /// </list>
 /// <para>
 /// If any of this is broken (wrong offsets are common in the wild), the reader falls back to
-/// <see cref="Rebuild"/>, which scans the whole file for <c>N G obj</c> headers.
+/// <see cref="Rebuild(PdfByteSource, PdfFilterPipeline?)"/>, which scans the whole file for <c>N G obj</c> headers.
 /// </para>
 /// </remarks>
 public static class PdfXrefReader
@@ -38,7 +38,7 @@ public static class PdfXrefReader
         StringComparer.Ordinal, "Type", "Length", "Filter", "DecodeParms", "W", "Index", "F", "FFilter", "FDecodeParms", "DL");
 
     /// <summary>
-    /// Reads and merges all cross-reference sections. Falls back to <see cref="Rebuild"/> if they are damaged.
+    /// Reads and merges all cross-reference sections. Falls back to <see cref="Rebuild(PdfByteSource, PdfFilterPipeline?)"/> if they are damaged.
     /// </summary>
     /// <exception cref="PdfParseException">No usable cross-reference information could be found or rebuilt.</exception>
     public static PdfCrossReferenceTable Read(ReadOnlyMemory<byte> data, PdfFilterPipeline? filters = null) =>

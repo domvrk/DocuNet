@@ -257,9 +257,16 @@ public sealed class ImagingFuzzTests
         return data;
     }
 
+    /// <summary>
+    /// Returns the <c>/DCTDecode</c> stream of the fixture by locating its JPEG markers directly, so the imaging tests
+    /// do not depend on the PDF library (the fixture stores the JPEG unfiltered, from SOI to EOI).
+    /// </summary>
     private static byte[] ExtractJpeg(byte[] pdf)
     {
-        var document = Pdf.PdfDocument.Open(pdf);
-        return document.Pages[0].GetImageXObjects().Single(i => i.Name == "ImJpeg").RawData.ToArray();
+        int start = pdf.AsSpan().IndexOf((ReadOnlySpan<byte>)[0xFF, 0xD8, 0xFF]);
+        Assert.True(start >= 0, "the fixture holds no JPEG");
+        int end = start + pdf.AsSpan(start).IndexOf("endstream"u8);
+        end = start + pdf.AsSpan(start, end - start).LastIndexOf((ReadOnlySpan<byte>)[0xFF, 0xD9]) + 2;
+        return pdf[start..end];
     }
 }

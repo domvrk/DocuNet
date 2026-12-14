@@ -124,6 +124,7 @@ public sealed class TiffStreamingSourceTests
         Assert.Contains("compressed strip", ex.Message);
     }
 
+    [Trait("Category", "Timing")] // GC- or scheduling-sensitive; filter with --filter "Category!=Timing" on noisy machines
     [Fact]
     public async Task Concurrent_Dispose_Calls_All_Wait_For_The_Page_Being_Rendered()
     {
@@ -156,6 +157,7 @@ public sealed class TiffStreamingSourceTests
         Assert.Throws<ObjectDisposedException>(() => page.RenderToRaster());
     }
 
+    [Trait("Category", "Timing")] // GC- or scheduling-sensitive; filter with --filter "Category!=Timing" on noisy machines
     [Fact]
     public void A_Disposed_Document_Does_Not_Retain_The_Callers_Stream()
     {

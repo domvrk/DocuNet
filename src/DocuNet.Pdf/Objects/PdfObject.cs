@@ -16,7 +16,7 @@ namespace DocuNet.Pdf.Objects;
 ///   <item><see cref="PdfStream"/> — a dictionary followed by <c>stream ... endstream</c> bytes</item>
 ///   <item><see cref="PdfIndirectReference"/> — <c>12 0 R</c>, a pointer to another object</item>
 /// </list>
-/// <see cref="ToString"/> renders every object back into (approximate) PDF syntax, which makes
+/// <see cref="object.ToString"/> renders every object back into (approximate) PDF syntax, which makes
 /// debugging and learning the format much easier.
 /// </remarks>
 public abstract class PdfObject

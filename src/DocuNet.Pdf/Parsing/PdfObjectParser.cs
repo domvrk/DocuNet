@@ -13,7 +13,7 @@ public sealed record PdfIndirectObject(PdfObjectId Id, PdfObject Value);
 /// <remarks>
 /// <para>Parses three kinds of input:</para>
 /// <list type="bullet">
-///   <item><see cref="ParseObject"/>: a direct object, e.g. <c>&lt;&lt; /Type /Page /Parent 3 0 R &gt;&gt;</c>.</item>
+///   <item><see cref="ParseObject()"/>: a direct object, e.g. <c>&lt;&lt; /Type /Page /Parent 3 0 R &gt;&gt;</c>.</item>
 ///   <item><see cref="ParseIndirectObject"/>: a definition <c>12 0 obj ... endobj</c>, including stream data.</item>
 ///   <item>Indirect references <c>12 0 R</c>, recognised by two-token look-ahead after an integer.</item>
 /// </list>

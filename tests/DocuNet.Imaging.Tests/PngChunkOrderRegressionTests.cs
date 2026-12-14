@@ -50,6 +50,45 @@ public sealed class PngChunkOrderRegressionTests
         Assert.Equal(0, img.GetPixel(0, 0).A);
     }
 
+    [Theory]
+    [InlineData(4)] // gray + alpha
+    [InlineData(6)] // RGBA
+    public void Alpha_Png_Ignores_Duplicate_Or_Misordered_Trns(byte colorType)
+    {
+        var codec = new PngCodec();
+        byte[] ihdr = new byte[13];
+        BinaryPrimitives.WriteUInt32BigEndian(ihdr.AsSpan(0, 4), 1);
+        BinaryPrimitives.WriteUInt32BigEndian(ihdr.AsSpan(4, 4), 1);
+        ihdr[8] = 8;
+        ihdr[9] = colorType;
+
+        byte[] pixel = colorType == 4 ? [0, 200, 128] : [0, 10, 20, 30, 128]; // filter 0 + one pixel, alpha 128
+        byte[] idat = CompressZlib(pixel);
+        byte[] plte = [255, 0, 0];
+        byte[] trns = [0, 1];
+
+        var variants = new List<byte[]>
+        {
+            BuildPng(("IHDR", ihdr), ("tRNS", trns), ("tRNS", trns), ("IDAT", idat), ("IEND", [])), // duplicate
+        };
+        if (colorType == 6)
+        {
+            // A suggested palette is allowed only with truecolor images (PLTE is prohibited for gray + alpha).
+            variants.Add(BuildPng(("IHDR", ihdr), ("tRNS", trns), ("PLTE", plte), ("IDAT", idat), ("IEND", [])));               // before PLTE
+            variants.Add(BuildPng(("IHDR", ihdr), ("tRNS", trns), ("PLTE", plte), ("tRNS", trns), ("IDAT", idat), ("IEND", []))); // both
+        }
+
+        foreach (byte[] png in variants)
+        {
+            RasterImage img = codec.Decode(new MemoryStream(png)).Pages[0].RenderToRaster();
+            Assert.Equal(128, img.GetPixel(0, 0).A);
+        }
+
+        // Still before the image data only.
+        byte[] late = BuildPng(("IHDR", ihdr), ("IDAT", idat), ("tRNS", trns), ("IEND", []));
+        Assert.Throws<ImageCodecException>(() => codec.Decode(new MemoryStream(late)));
+    }
+
     private static byte[] CompressZlib(byte[] raw)
     {
         using var ms = new MemoryStream();

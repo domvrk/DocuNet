@@ -17,6 +17,8 @@ internal static class TiffLzw
     /// end-of-information code or once the output is exactly full; it returns fewer bytes only when the input
     /// runs out first (a truncated strip).
     /// </summary>
+    /// <param name="input">The LZW-coded strip.</param>
+    /// <param name="output">Receives the decoded bytes.</param>
     /// <param name="scratch">Dictionary buffers, reused across strips to avoid per-strip allocations.</param>
     /// <exception cref="ImageCodecException">The data is corrupt, or a string would run past the end of the output.</exception>
     public static int Decode(ReadOnlySpan<byte> input, Span<byte> output, Scratch scratch)

@@ -288,7 +288,7 @@ public sealed class TiffCodecTests
     }
 
     [Fact]
-    public void Document_Budget_Is_Checked_Before_A_Page_Is_Decoded()
+    public void Per_Page_Pixel_Budget_Is_Checked_Before_A_Page_Is_Decoded()
     {
         // Page 2 uses an unsupported compression: the budget error must come first, before its strips are touched.
         var small = GrayPage(10, 10, new byte[100], 1);
@@ -296,7 +296,7 @@ public sealed class TiffCodecTests
         byte[] tiff = TiffTestWriter.Write(false, small, large);
         var codec = new TiffCodec(new ImageDecodeLimits { MaxTotalPixelBytes = 1000 });
 
-        Assert.Contains("document limit", Assert.Throws<ImageCodecException>(() => Decode(codec, tiff)).Message);
+        Assert.Contains("per-page pixel limit", Assert.Throws<ImageCodecException>(() => Decode(codec, tiff)).Message);
         Assert.Contains("compression", Assert.Throws<ImageCodecException>(() => Decode(_codec, tiff)).Message);
     }
 

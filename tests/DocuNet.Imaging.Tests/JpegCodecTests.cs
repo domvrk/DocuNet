@@ -2,7 +2,6 @@ using DocuNet.Core.Codecs;
 using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
 using DocuNet.Imaging.Jpeg;
-using DocuNet.Pdf;
 using Xunit;
 using static DocuNet.Imaging.Tests.TestImages;
 
@@ -154,26 +153,6 @@ public sealed class JpegCodecTests
         byte[] monoJpeg = Encode(_codec, mono);
         Assert.Equal(3, SofComponents(monoJpeg).Count);
         Assert.Equal(PixelFormat.Rgb24, DecodeSingle(_codec, monoJpeg).Format);
-    }
-
-    [Fact]
-    public void Decodes_The_Jpeg_Embedded_In_The_Pdf_Fixture()
-    {
-        PdfDocument pdf = PdfDocument.OpenFile(TestDataPath("pdfs", "05-embedded-images.pdf"));
-        PdfImageXObject image = pdf.Pages[0].GetImageXObjects().Single(i => i.Name == "ImJpeg");
-        Assert.Equal("DCTDecode", image.ImageCodecFilter);
-
-        byte[] jpeg = image.RawData.ToArray();
-        Assert.True(_codec.CanDecode(jpeg));
-        RasterImage decoded = DecodeSingle(_codec, jpeg);
-
-        Assert.Equal((16, 16), (decoded.Width, decoded.Height));
-        Assert.Equal(PixelFormat.Rgb24, decoded.Format);
-        const int Tolerance = 24;
-        AssertColorNear(new RgbaColor(220, 40, 40), decoded.GetPixel(3, 3), Tolerance);    // top-left red
-        AssertColorNear(new RgbaColor(40, 180, 70), decoded.GetPixel(12, 3), Tolerance);   // top-right green
-        AssertColorNear(new RgbaColor(40, 90, 220), decoded.GetPixel(3, 12), Tolerance);   // bottom-left blue
-        AssertColorNear(new RgbaColor(240, 200, 30), decoded.GetPixel(12, 12), Tolerance); // bottom-right yellow
     }
 
     [Fact]

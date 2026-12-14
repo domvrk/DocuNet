@@ -10,6 +10,7 @@
     <Project Path="tests/DocuNet.Pdf.Tests/DocuNet.Pdf.Tests.csproj" />
   </Folder>
   <Folder Name="/tools/">
+    <Project Path="tools/AotSmokeTest/AotSmokeTest.csproj" />
     <Project Path="tools/TestPdfGenerator/TestPdfGenerator.csproj" />
   </Folder>
 </Solution>

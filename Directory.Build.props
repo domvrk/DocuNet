@@ -1,6 +1,6 @@
 <Project>
   <PropertyGroup>
-    <TargetFramework>net11.0</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <LangVersion>latest</LangVersion>
@@ -12,7 +12,31 @@
     <NuGetAuditLevel>low</NuGetAuditLevel>
   </PropertyGroup>
 
+  <!-- NuGet package metadata (used by the packable library projects under src/; tests and tools set IsPackable=false). -->
+  <PropertyGroup>
+    <Version>0.1.0</Version>
+    <Authors>dom</Authors>
+    <Copyright>Copyright (c) DocuNet contributors</Copyright>
+    <PackageLicenseExpression>GPL-2.0-only</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageTags>pdf;tiff;png;jpeg;bmp;ccitt;image;codec;render;convert;merge;aot;trimming</PackageTags>
+    <!-- TODO: replace OWNER with the GitHub account or organization once the repository is pushed. -->
+    <RepositoryType>git</RepositoryType>
+    <RepositoryUrl>https://github.com/OWNER/docunet</RepositoryUrl>
+    <PackageProjectUrl>https://github.com/OWNER/docunet</PackageProjectUrl>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true'">true</ContinuousIntegrationBuild>
+  </PropertyGroup>
+
   <ItemGroup>
     <PackageReference Include="SonarAnalyzer.CSharp" Version="10.8.0.113526" PrivateAssets="all" IncludeAssets="runtime; build; native; contentfiles; analyzers; buildtransitive" />
+  </ItemGroup>
+
+  <!-- Item conditions are evaluated after all properties, so IsPackable set in a project file is already known here. -->
+  <ItemGroup Condition="'$(IsPackable)' != 'false'">
+    <None Include="$(MSBuildThisFileDirectory)README.md" Pack="true" PackagePath="\" Visible="false" />
   </ItemGroup>
 </Project>

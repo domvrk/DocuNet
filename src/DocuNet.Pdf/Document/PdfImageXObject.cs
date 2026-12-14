@@ -16,7 +16,7 @@ namespace DocuNet.Pdf;
 /// </para>
 /// <para>
 /// Images compressed with an image codec (<c>/DCTDecode</c> = JPEG, <c>/JPXDecode</c> = JPEG 2000, ...) are not
-/// decoded to pixels here: <see cref="Decode"/> returns the codec's input (e.g. a complete JPEG file) and reports
+/// decoded to pixels here: <see cref="Decode()"/> returns the codec's input (e.g. a complete JPEG file) and reports
 /// the codec in <see cref="ImageCodecFilter"/>.
 /// </para>
 /// </remarks>
@@ -98,7 +98,7 @@ public sealed class PdfImageXObject
     /// <summary>
     /// Decodes the image into a <see cref="RasterImage"/> (see <see cref="PdfImageExtractor.ToRasterImage"/>).
     /// </summary>
-    /// <exception cref="PdfParseException">The image is malformed or uses an unsupported color space or codec.</exception>
+    /// <exception cref="Parsing.PdfParseException">The image is malformed or uses an unsupported color space or codec.</exception>
     /// <exception cref="ImageCodecException">The image exceeds <paramref name="limits"/> or its JPEG data is corrupt.</exception>
     public RasterImage ToRasterImage(ImageDecodeLimits? limits = null) => PdfImageExtractor.ToRasterImage(this, limits);
 

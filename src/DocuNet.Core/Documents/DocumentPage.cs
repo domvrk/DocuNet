@@ -1,4 +1,5 @@
 using DocuNet.Core.Imaging;
+using DocuNet.Core.Internal;
 
 namespace DocuNet.Core.Documents;
 
@@ -23,8 +24,8 @@ public sealed class DocumentPage
 
     private DocumentPage(double widthPoints, double heightPoints, RasterImage? rasterImage, Func<double, RasterImage>? rasterizer)
     {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(widthPoints);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(heightPoints);
+        Guard.ThrowIfNotFinitePositive(widthPoints);
+        Guard.ThrowIfNotFinitePositive(heightPoints);
 
         WidthPoints = widthPoints;
         HeightPoints = heightPoints;
@@ -51,9 +52,11 @@ public sealed class DocumentPage
     /// For raster-backed pages, returns the underlying image directly;
     /// for vector pages, invokes the page rasterizer at <paramref name="dpi"/>.
     /// </summary>
+    /// <param name="dpi">The resolution for vector pages (finite, greater than zero); ignored by raster pages.</param>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="dpi"/> is not a finite number greater than zero.</exception>
     public RasterImage RenderToRaster(double dpi = 150.0)
     {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(dpi);
+        Guard.ThrowIfNotFinitePositive(dpi);
         return _rasterImage ?? _rasterizer!(dpi);
     }
 }

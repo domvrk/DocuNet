@@ -1,0 +1,14 @@
+# Binary fixtures and assets: never normalize line endings or diff them as text (core.autocrlf on Windows CI would
+# otherwise corrupt the byte-exact PDF, image and ICC test data).
+*.pdf  -text -diff
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.tif  binary
+*.tiff binary
+*.bmp  binary
+*.gif  binary
+*.icc  binary
+*.icm  binary
+*.ico  binary
+*.snk  binary

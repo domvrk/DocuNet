@@ -1,4 +1,6 @@
 using System.Globalization;
+using DocuNet.Imaging;
+using DocuNet.Imaging.Internal;
 using DocuNet.Pdf.Filters;
 using DocuNet.Pdf.Objects;
 using DocuNet.Pdf.Parsing;
@@ -24,10 +26,20 @@ namespace DocuNet.Pdf;
 /// resolved and then cached, so opening even a large file is cheap. Objects form a graph through indirect
 /// references (<c>3 0 R</c>); <see cref="Resolve"/> follows them.
 /// </para>
-/// <para>Instances are safe to use from multiple threads; object loading is serialised internally.</para>
 /// <para>
-/// A document opened from memory (<see cref="Open(ReadOnlyMemory{byte}, PdfOpenOptions)"/>, <see cref="OpenFile(string, PdfOpenOptions)"/>,
-/// or the <see cref="Stream"/> overloads, which copy the stream) holds no resources: disposing it does nothing. A
+/// Instances are safe to use from multiple threads: object loading and decoding are serialised under one internal lock,
+/// so concurrent readers wait for each other rather than run in parallel. A document opened with
+/// <see cref="OpenStreaming"/> over a caller's seekable stream moves that stream's <see cref="Stream.Position"/> whenever
+/// it loads objects; the caller must not read or seek the stream concurrently, nor rely on its position, until the
+/// document is disposed.
+/// </para>
+/// <para>
+/// Encrypted documents (a trailer <c>/Encrypt</c> entry) are not supported: opening one throws
+/// <see cref="NotSupportedException"/>, in strict and lenient mode alike.
+/// </para>
+/// <para>
+/// A document opened from memory (<see cref="Open(ReadOnlyMemory{byte}, PdfOpenOptions)"/>, <see cref="OpenFile(string, PdfOpenOptions, long?)"/>,
+/// or the <see cref="Stream"/> overloads, which copy the stream, up to a size limit) holds no resources: disposing it does nothing. A
 /// document opened with <see cref="OpenStreaming"/> reads its input on demand and must be disposed; afterwards (or
 /// once the caller closes a seekable input) loading objects throws <see cref="ObjectDisposedException"/>. Such a
 /// document caches parsed objects except large streams (over <see cref="MaxCachedStreamBytes"/> of raw data, such
@@ -112,6 +124,13 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
         (_source, _xref) = ReadCrossReference(data, headerOffset, filters);
         Trailer = _xref.Trailer;
 
+        // Strings and streams of an encrypted file cannot be read without decrypting them, which is not supported. Any
+        // declared /Encrypt counts, even one that does not resolve; leniency does not relax this.
+        if (Trailer.Get("Encrypt") is { } encrypt && encrypt is not PdfNull)
+        {
+            throw new NotSupportedException("Encrypted PDFs are not supported.");
+        }
+
         // Lenient: a file whose catalog is lost can still show its pages (found by scanning, see LoadPages).
         Catalog = Resolve(Trailer.Get("Root")) as PdfDictionary
             ?? (lenient ? PdfDictionary.Empty : throw new PdfParseException("The trailer has no valid /Root (document catalog)"));
@@ -157,42 +176,103 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
 
     /// <summary>Opens a document from bytes already in memory (the memory is used directly, not copied).</summary>
     /// <exception cref="PdfParseException">The data is not a readable PDF.</exception>
+    /// <exception cref="NotSupportedException">The document is encrypted.</exception>
     public static PdfDocument Open(ReadOnlyMemory<byte> data, PdfFilterPipeline? filters = null) =>
         new(PdfByteSource.FromMemory(data), backend: null, filters ?? PdfFilterPipeline.Default, lenient: false);
 
-    /// <summary>Opens a document by reading <paramref name="stream"/> to its end.</summary>
+    /// <summary>Opens a document by reading <paramref name="stream"/> (from its current position) to its end into memory.</summary>
+    /// <param name="stream">The PDF. A seekable stream's remaining length is checked against the limit before anything is read.</param>
+    /// <param name="filters">The stream filters and decode budget (default <see cref="PdfFilterPipeline.Default"/>).</param>
+    /// <param name="maxInputBytes">
+    /// The largest input accepted (default <see cref="ImageDecodeLimits.MaxInputBytes"/> of <see cref="ImageDecodeLimits.Default"/>,
+    /// 256 MiB); inputs are also limited to <see cref="Array.MaxLength"/> bytes. Use <see cref="OpenStreaming"/> for larger files.
+    /// </param>
+    /// <exception cref="ImageCodecException">The input exceeds <paramref name="maxInputBytes"/>.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxInputBytes"/> is negative.</exception>
     /// <exception cref="PdfParseException">The data is not a readable PDF.</exception>
-    public static PdfDocument Open(Stream stream, PdfFilterPipeline? filters = null)
-    {
-        ArgumentNullException.ThrowIfNull(stream);
-        using var buffer = new MemoryStream();
-        stream.CopyTo(buffer);
-        return Open(buffer.GetBuffer().AsMemory(0, (int)buffer.Length), filters);
-    }
+    /// <exception cref="NotSupportedException">The document is encrypted.</exception>
+    public static PdfDocument Open(Stream stream, PdfFilterPipeline? filters = null, long? maxInputBytes = null) =>
+        Open(ReadInput(stream, maxInputBytes), filters);
 
     /// <summary>Opens a document from bytes already in memory with explicit <paramref name="options"/> (e.g. lenient mode).</summary>
     /// <exception cref="PdfParseException">The data is not a readable PDF (even in lenient mode, when nothing can be recovered).</exception>
+    /// <exception cref="NotSupportedException">The document is encrypted.</exception>
     public static PdfDocument Open(ReadOnlyMemory<byte> data, PdfOpenOptions options) =>
         new(PdfByteSource.FromMemory(data), backend: null, options.Filters ?? PdfFilterPipeline.Default, options.Lenient);
 
-    /// <summary>Opens a document by reading <paramref name="stream"/> to its end, with explicit <paramref name="options"/>.</summary>
+    /// <summary>
+    /// Opens a document by reading <paramref name="stream"/> (from its current position) to its end into memory, with
+    /// explicit <paramref name="options"/>.
+    /// </summary>
+    /// <param name="stream">The PDF. A seekable stream's remaining length is checked against the limit before anything is read.</param>
+    /// <param name="options">How the file is read.</param>
+    /// <param name="maxInputBytes">
+    /// The largest input accepted (default <see cref="ImageDecodeLimits.MaxInputBytes"/> of <see cref="ImageDecodeLimits.Default"/>,
+    /// 256 MiB); inputs are also limited to <see cref="Array.MaxLength"/> bytes. Use <see cref="OpenStreaming"/> for larger files.
+    /// </param>
+    /// <exception cref="ImageCodecException">The input exceeds <paramref name="maxInputBytes"/>.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxInputBytes"/> is negative.</exception>
     /// <exception cref="PdfParseException">The data is not a readable PDF.</exception>
-    public static PdfDocument Open(Stream stream, PdfOpenOptions options)
+    /// <exception cref="NotSupportedException">The document is encrypted.</exception>
+    public static PdfDocument Open(Stream stream, PdfOpenOptions options, long? maxInputBytes = null) =>
+        Open(ReadInput(stream, maxInputBytes), options);
+
+    /// <summary>Opens a document by reading a file into memory.</summary>
+    /// <param name="path">The file.</param>
+    /// <param name="filters">The stream filters and decode budget (default <see cref="PdfFilterPipeline.Default"/>).</param>
+    /// <param name="maxInputBytes">
+    /// The largest file accepted (default <see cref="ImageDecodeLimits.MaxInputBytes"/> of <see cref="ImageDecodeLimits.Default"/>,
+    /// 256 MiB), checked before the file is read. Use <see cref="OpenStreaming"/> on a <see cref="FileStream"/> for larger files.
+    /// </param>
+    /// <exception cref="ImageCodecException">The file exceeds <paramref name="maxInputBytes"/>.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxInputBytes"/> is negative.</exception>
+    /// <exception cref="PdfParseException">The file is not a readable PDF.</exception>
+    /// <exception cref="NotSupportedException">The document is encrypted.</exception>
+    public static PdfDocument OpenFile(string path, PdfFilterPipeline? filters = null, long? maxInputBytes = null) =>
+        Open(ReadFile(path, maxInputBytes), filters);
+
+    /// <summary>Opens a document by reading a file into memory, with explicit <paramref name="options"/>.</summary>
+    /// <param name="path">The file.</param>
+    /// <param name="options">How the file is read.</param>
+    /// <param name="maxInputBytes">
+    /// The largest file accepted (default <see cref="ImageDecodeLimits.MaxInputBytes"/> of <see cref="ImageDecodeLimits.Default"/>,
+    /// 256 MiB), checked before the file is read. Use <see cref="OpenStreaming"/> on a <see cref="FileStream"/> for larger files.
+    /// </param>
+    /// <exception cref="ImageCodecException">The file exceeds <paramref name="maxInputBytes"/>.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxInputBytes"/> is negative.</exception>
+    /// <exception cref="PdfParseException">The file is not a readable PDF.</exception>
+    /// <exception cref="NotSupportedException">The document is encrypted.</exception>
+    public static PdfDocument OpenFile(string path, PdfOpenOptions options, long? maxInputBytes = null) =>
+        Open(ReadFile(path, maxInputBytes), options);
+
+    /// <summary>Reads the rest of <paramref name="stream"/> into memory within the input limit.</summary>
+    private static byte[] ReadInput(Stream stream, long? maxInputBytes)
     {
         ArgumentNullException.ThrowIfNull(stream);
-        using var buffer = new MemoryStream();
-        stream.CopyTo(buffer);
-        return Open(buffer.GetBuffer().AsMemory(0, (int)buffer.Length), options);
+        return ImageIO.ReadAll(stream, InputLimits(maxInputBytes), "PDF");
     }
 
-    /// <summary>Opens a document from a file.</summary>
-    /// <exception cref="PdfParseException">The file is not a readable PDF.</exception>
-    public static PdfDocument OpenFile(string path, PdfFilterPipeline? filters = null) =>
-        Open(File.ReadAllBytes(path), filters);
+    private static byte[] ReadFile(string path, long? maxInputBytes)
+    {
+        ImageDecodeLimits limits = InputLimits(maxInputBytes); // validated before the file is opened
+        using FileStream file = File.OpenRead(path);
+        return ImageIO.ReadAll(file, limits, "PDF");
+    }
 
-    /// <summary>Opens a document from a file, with explicit <paramref name="options"/>.</summary>
-    /// <exception cref="PdfParseException">The file is not a readable PDF.</exception>
-    public static PdfDocument OpenFile(string path, PdfOpenOptions options) => Open(File.ReadAllBytes(path), options);
+    private static ImageDecodeLimits InputLimits(long? maxInputBytes)
+    {
+        if (maxInputBytes is not { } limit)
+        {
+            return ImageDecodeLimits.Default;
+        }
+
+        if (limit < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxInputBytes), limit, "The input limit must not be negative.");
+        }
+
+        return ImageDecodeLimits.Default with { MaxInputBytes = limit };
+    }
 
     /// <summary>
     /// Opens a document that reads <paramref name="input"/> on demand instead of loading it whole, so that memory use
@@ -217,6 +297,7 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
     /// <exception cref="DocuNet.Imaging.ImageCodecException">The input exceeds <paramref name="maxInputBytes"/>.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxInputBytes"/> is negative.</exception>
     /// <exception cref="PdfParseException">The data is not a readable PDF.</exception>
+    /// <exception cref="NotSupportedException">The document is encrypted.</exception>
     public static PdfDocument OpenStreaming(Stream input, PdfOpenOptions options = default, long maxInputBytes = long.MaxValue)
     {
         ArgumentNullException.ThrowIfNull(input);
@@ -260,6 +341,7 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
     /// <exception cref="DocuNet.Imaging.ImageCodecException">The input exceeds <paramref name="maxInputBytes"/>.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxInputBytes"/> is negative.</exception>
     /// <exception cref="PdfParseException">The data is not a readable PDF.</exception>
+    /// <exception cref="NotSupportedException">The document is encrypted.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
     public static async Task<PdfDocument> OpenStreamingAsync(
         Stream input,

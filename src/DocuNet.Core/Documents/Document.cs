@@ -19,10 +19,18 @@ public sealed class Document : IDisposable
     private readonly Lock _disposeLock = new();
     private IDisposable? _backingResource;
 
+    /// <summary>The format the document was decoded from (<see cref="DocumentFormat.Unknown"/> when built in memory).</summary>
     public DocumentFormat SourceFormat { get; }
+
+    /// <summary>The pages in order.</summary>
     public IReadOnlyList<DocumentPage> Pages => _pages;
+
+    /// <summary>The number of pages.</summary>
     public int PageCount => _pages.Count;
 
+    /// <summary>Creates a document from <paramref name="pages"/>, without a backing resource.</summary>
+    /// <param name="pages">The pages.</param>
+    /// <param name="sourceFormat">The format the document was decoded from.</param>
     public Document(IEnumerable<DocumentPage> pages, DocumentFormat sourceFormat = DocumentFormat.Unknown)
         : this(pages, sourceFormat, backingResource: null)
     {
@@ -40,9 +48,15 @@ public sealed class Document : IDisposable
         _backingResource = backingResource;
     }
 
+    /// <summary>Creates a one-page document from <paramref name="image"/>.</summary>
+    /// <param name="image">The page image.</param>
+    /// <param name="sourceFormat">The format the image was decoded from.</param>
+    /// <returns>The document.</returns>
     public static Document FromRaster(RasterImage image, DocumentFormat sourceFormat = DocumentFormat.Unknown) =>
         new([DocumentPage.FromRaster(image)], sourceFormat);
 
+    /// <summary>Returns the page at 0-based <paramref name="pageIndex"/>.</summary>
+    /// <param name="pageIndex">The 0-based page index.</param>
     public DocumentPage this[int pageIndex] => _pages[pageIndex];
 
     /// <summary>Releases the owned backing resource, if any. Safe to call more than once and from several threads.</summary>

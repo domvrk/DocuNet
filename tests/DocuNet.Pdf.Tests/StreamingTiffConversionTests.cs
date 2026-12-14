@@ -272,6 +272,7 @@ public sealed class StreamingTiffConversionTests
         }
     }
 
+    [Trait("Category", "Timing")] // GC- or scheduling-sensitive; filter with --filter "Category!=Timing" on noisy machines
     [Fact]
     public void Pdf_Encode_Drops_Each_Page_Raster_Before_Rendering_The_Next()
     {

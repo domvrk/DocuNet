@@ -16,25 +16,23 @@ internal static class ImageIO
     internal static long BufferedInputBudget(ImageDecodeLimits limits)
     {
         ArgumentNullException.ThrowIfNull(limits);
-        if (limits.MaxInputBytes < 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(limits), limits.MaxInputBytes, "MaxInputBytes must not be negative.");
-        }
-        return Math.Min(limits.MaxInputBytes, Array.MaxLength);
+        return Math.Min(limits.MaxInputBytes, Array.MaxLength); // MaxInputBytes is validated non-negative on init
     }
 
     /// <summary>
     /// Reads the remainder of <paramref name="input"/> into memory, refusing inputs over the budget (see
-    /// <see cref="BufferedInputBudget"/>); at most one byte past it is ever read.
+    /// <see cref="BufferedInputBudget"/>); at most one byte past it is ever read. A seekable input's remaining length is
+    /// checked against the budget before anything is read, and the buffer is sized from it, so a well-behaved seekable
+    /// input is read into one exactly sized array without growing or copying.
     /// </summary>
     /// <exception cref="ImageCodecException">The input exceeds the budget.</exception>
     public static byte[] ReadAll(Stream input, ImageDecodeLimits limits, string format)
     {
         ArgumentNullException.ThrowIfNull(input);
         long maxBytes = BufferedInputBudget(limits);
-        CheckSeekableRemaining(input, maxBytes, format);
+        int expected = CheckSeekableRemaining(input, maxBytes, format);
 
-        using var buffer = new MemoryStream();
+        using var buffer = new MemoryStream(expected);
         byte[] chunk = new byte[81920];
         while (true)
         {
@@ -48,7 +46,8 @@ internal static class ImageIO
             buffer.Write(chunk, 0, read);
         }
 
-        return buffer.ToArray();
+        // Exactly filled (the usual case for a seekable input): hand over the array itself instead of copying it.
+        return buffer.Length == buffer.Capacity ? buffer.GetBuffer() : buffer.ToArray();
     }
 
     /// <summary>
@@ -62,9 +61,9 @@ internal static class ImageIO
         ArgumentNullException.ThrowIfNull(input);
         long maxBytes = BufferedInputBudget(limits);
         cancellationToken.ThrowIfCancellationRequested();
-        CheckSeekableRemaining(input, maxBytes, format);
+        int expected = CheckSeekableRemaining(input, maxBytes, format);
 
-        using var buffer = new MemoryStream();
+        using var buffer = new MemoryStream(expected);
         byte[] chunk = new byte[81920];
         while (true)
         {
@@ -78,19 +77,27 @@ internal static class ImageIO
             await buffer.WriteAsync(chunk.AsMemory(0, read), cancellationToken).ConfigureAwait(false); // in memory: completes synchronously
         }
 
-        return buffer.ToArray();
+        return buffer.Length == buffer.Capacity ? buffer.GetBuffer() : buffer.ToArray();
     }
 
-    private static void CheckSeekableRemaining(Stream input, long maxBytes, string format)
+    /// <summary>
+    /// Rejects a seekable input whose remaining length exceeds <paramref name="maxBytes"/>; returns that length (0 for a
+    /// non-seekable input) as the initial buffer size.
+    /// </summary>
+    private static int CheckSeekableRemaining(Stream input, long maxBytes, string format)
     {
-        if (input.CanSeek)
+        if (!input.CanSeek)
         {
-            long remaining = input.Length - input.Position;
-            if (remaining > maxBytes)
-            {
-                throw ImageCodecException.LimitExceeded($"{format}: input of {remaining} bytes exceeds the {maxBytes} byte limit");
-            }
+            return 0;
         }
+
+        long remaining = Math.Max(0, input.Length - input.Position);
+        if (remaining > maxBytes)
+        {
+            throw ImageCodecException.LimitExceeded($"{format}: input of {remaining} bytes exceeds the {maxBytes} byte limit");
+        }
+
+        return (int)remaining; // maxBytes never exceeds Array.MaxLength
     }
 
     /// <summary>How much to ask for: a full chunk, or one byte past the remaining <paramref name="budget"/> to detect a longer input.</summary>

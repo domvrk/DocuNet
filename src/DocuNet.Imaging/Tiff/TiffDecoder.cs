@@ -20,7 +20,7 @@ namespace DocuNet.Imaging.Tiff;
 /// With <c>PlanarConfiguration</c> 2 every sample (R, G, B, ...) has its own set of strips.
 /// </para>
 /// <para>
-/// Decoding is split in two. <see cref="Decode"/> eagerly reads and validates the header, the IFD chain and every
+/// Decoding is split in two. <see cref="Decode(Stream, DecodeOptions, ImageDecodeLimits)"/> eagerly reads and validates the header, the IFD chain and every
 /// requested page's structure (layout, strip table and strip bounds, compression, color map, resolution, ICC profile)
 /// and charges each page's pixel buffer against the budgets, so malformed or oversized files fail up front without
 /// touching pixel data. Each page's strips are then read and decompressed only when the page is rendered, so a
@@ -166,7 +166,6 @@ internal sealed class TiffDecoder : IDisposable
         int count = Math.Min(options.PageCount ?? int.MaxValue, ifdOffsets.Count - start);
 
         var pages = new List<DocumentPage>(count);
-        long totalBytes = 0;
         for (int i = start; i < start + count; i++)
         {
             Dictionary<ushort, Entry> ifd = ReadIfd(ifdOffsets[i]);
@@ -177,13 +176,13 @@ internal sealed class TiffDecoder : IDisposable
 
             PageLayout layout = PageLayout.Read(this, ifd);
 
-            // Charge the page's pixel buffer against the document budget before anything is allocated or decoded.
-            // Pages are decoded one at a time, but the budget still bounds what a caller holding every page may keep.
+            // Check each page's pixel buffer against the per-page limits before anything is allocated or decoded.
+            // Pages are decoded (and released) lazily one at a time, matching PDF's per-page budgeting, so multi-page
+            // scans are not capped by a cumulative document pixel sum.
             int pixelBytes = ImageIO.CheckPixelBuffer(layout.Width, layout.Height, layout.OutputFormat, _limits, Fmt);
-            totalBytes += pixelBytes;
-            if (totalBytes > _limits.MaxTotalPixelBytes)
+            if (pixelBytes > _limits.MaxTotalPixelBytes)
             {
-                throw ImageCodecException.LimitExceeded($"TIFF: decoded pages exceed the {_limits.MaxTotalPixelBytes} byte document limit");
+                throw ImageCodecException.LimitExceeded($"TIFF: page pixel buffer of {pixelBytes} bytes exceeds the {_limits.MaxTotalPixelBytes} byte per-page pixel limit");
             }
 
             PageInfo info = ReadPageInfo(ifd, layout, pixelBytes);
@@ -259,7 +258,7 @@ internal sealed class TiffDecoder : IDisposable
 
     /// <summary>
     /// Validates one strip's location and size: it must lie inside the file, an uncompressed strip must hold all its
-    /// rows, and a compressed strip must fit the encoded-strip limit. Run eagerly by <see cref="Decode"/> and again
+    /// rows, and a compressed strip must fit the encoded-strip limit. Run eagerly by <see cref="Decode(Stream, DecodeOptions, ImageDecodeLimits)"/> and again
     /// when the strip is read.
     /// </summary>
     private void CheckStrip(PageLayout page, long index, long stripOffset, long stripLength, long expected, long maxEncodedStrip)

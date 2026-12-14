@@ -84,10 +84,11 @@ public sealed record PdfMergeOptions
 /// Each page is written with its inherited <c>/MediaBox</c>, <c>/CropBox</c>, <c>/Rotate</c> and <c>/Resources</c>
 /// flattened onto it. Objects shared by pages of the same input (fonts, ICC profiles, images, graphics states) are
 /// written once. Document-level structures (outlines, named destinations, forms, structure trees, article threads) are
-/// not carried over; references from a page to <em>other</em> pages or to the page tree become <c>null</c>, and the
-/// page-level back-pointers <c>/StructParents</c> and <c>/B</c> are dropped. Annotation <c>/P</c> entries are rewritten
-/// to the page's new reference; a <c>/Dest</c> explicit destination, or a <c>/GoTo</c> action in <c>/A</c>, whose target
-/// page was not carried over is omitted as a whole.
+/// not carried over, and the page-level back-pointers <c>/StructParents</c> and <c>/B</c> are dropped. Links between
+/// pages of the same input are kept: every reference to a page that is carried over (an explicit <c>/Dest</c>
+/// destination, a <c>/GoTo</c> action in <c>/A</c>, an annotation's <c>/P</c>) is rewritten to that page's new
+/// reference. References to pages that are not carried over, to the page tree or to the catalog become <c>null</c>, and
+/// a <c>/Dest</c> or <c>/GoTo</c> action whose target page is not carried over is omitted as a whole.
 /// </para>
 /// <para>
 /// Optional content (layers) keeps its default visibility: the optional content groups the copied pages use are listed
@@ -99,13 +100,17 @@ public sealed record PdfMergeOptions
 /// The header is written as <c>%PDF-1.4</c> (when merging already-open documents, the highest input version); if an input
 /// has a newer version, the catalog's <c>/Version</c> records it (ISO 32000-1, §7.5.2); only well-formed versions
 /// (<c>1.0</c> to <c>1.7</c>, <c>2.0</c>) are carried over. Encrypted inputs (any trailer <c>/Encrypt</c> entry) are
-/// rejected. When merging fails part-way (including an invalid stream found later in a lazily enumerated sequence), the
+/// rejected when opened. The first input is opened and validated before anything is written, so a rejected first input
+/// leaves the output empty. When merging fails part-way (including an invalid stream found later in a lazily enumerated sequence), the
 /// output holds an incomplete PDF.
 /// </para>
 /// </remarks>
 public static class PdfMerger
 {
-    /// <summary>Maximum nesting (direct and through references) followed while copying an object graph.</summary>
+    /// <summary>
+    /// Maximum direct nesting of arrays and dictionaries within one copied object. Indirect references are followed
+    /// iteratively and do not count, so long reference chains (e.g. <c>/Next</c> lists) merge at any length.
+    /// </summary>
     internal const int MaxCloneDepth = 128;
 
     private const string BaseVersion = "1.4";
@@ -224,7 +229,6 @@ public static class PdfMerger
                 throw new ArgumentException("The document sequence contains a null document.", nameof(documents));
             }
 
-            EnsureNotEncrypted(document);
             OptionalContentMerger.Validate(document);
             if (!document.TryGetPages(options.MaxPages, out IReadOnlyList<PdfPage> documentPages) || pages + documentPages.Count > options.MaxPages)
             {
@@ -284,16 +288,8 @@ public static class PdfMerger
                     break;
                 }
 
-                InputSource input = enumerator.Current;
                 inputCount++;
-                if (writer is null)
-                {
-                    // Created once the first input is known to be valid, so a rejected first input writes nothing.
-                    writer = await io.CreateWriterAsync(output, headerVersion).ConfigureAwait(false);
-                    pagesRoot = writer.Allocate();
-                }
-
-                await CopyInputAsync(input, writer, pagesRoot!).ConfigureAwait(false);
+                await CopyInputAsync(enumerator.Current).ConfigureAwait(false);
             }
         }
 
@@ -309,12 +305,12 @@ public static class PdfMerger
 
         await FinishOutputAsync(writer!, pagesRoot!).ConfigureAwait(false);
 
-        async ValueTask CopyInputAsync(InputSource input, PdfWriter writer, PdfIndirectReference pagesRoot)
+        async ValueTask CopyInputAsync(InputSource input)
         {
+            // Opening parses the header and cross-reference data and rejects encrypted files (see PdfDocument).
             PdfDocument document = input.Document ?? await io.OpenAsync(input.Stream!, options).ConfigureAwait(false);
             try
             {
-                EnsureNotEncrypted(document);
                 PdfDictionary? ocProperties = OptionalContentMerger.Validate(document);
                 int remaining = options.MaxPages - kids.Count;
                 if (!document.TryGetPages(remaining, out IReadOnlyList<PdfPage> pages))
@@ -327,11 +323,25 @@ public static class PdfMerger
                     version = document.Version;
                 }
 
-                var cloner = new DocumentCloner(document, pages, writer, pagesRoot, io);
-                foreach (PdfPage page in pages)
+                // An input without pages contributes nothing (not even its optional content), and opens no output.
+                if (pages.Count == 0)
+                {
+                    return;
+                }
+
+                // Created only once the first input with pages has been opened and validated, so a rejected first
+                // input, or a merge of only page-less inputs, writes nothing at all (not even the %PDF- header).
+                if (writer is null)
+                {
+                    writer = await io.CreateWriterAsync(output, headerVersion).ConfigureAwait(false);
+                    pagesRoot = writer.Allocate();
+                }
+
+                var cloner = new DocumentCloner(document, pages, writer, pagesRoot!, io);
+                for (int i = 0; i < pages.Count; i++)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    kids.Add(await cloner.WritePageAsync(page).ConfigureAwait(false));
+                    kids.Add(await cloner.WritePageAsync(i, pages[i]).ConfigureAwait(false));
                 }
 
                 if (ocProperties is not null)
@@ -410,15 +420,6 @@ public static class PdfMerger
         }
     }
 
-    private static void EnsureNotEncrypted(PdfDocument document)
-    {
-        // Any declared /Encrypt, even one that does not resolve, means the strings and streams may be encrypted.
-        if (document.Trailer.Get("Encrypt") is { } encrypt && encrypt is not PdfNull)
-        {
-            throw new NotSupportedException("Encrypted PDFs cannot be merged.");
-        }
-    }
-
     private static ImageCodecException PageLimitExceeded(PdfMergeOptions options) =>
         ImageCodecException.LimitExceeded($"PDF merge: the inputs have more than the {options.MaxPages} page limit");
 
@@ -480,6 +481,20 @@ public static class PdfMerger
     /// Copies the pages of one source document, renumbering its objects. Each source object is written at most once
     /// (shared fonts, images and profiles are reused across the document's pages).
     /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Every page carried over is given its output reference up front, so a reference from one page to another page of
+    /// the same document (a link annotation's <c>/Dest</c>, a <c>/GoTo</c> action, an annotation's <c>/P</c>) is
+    /// rewritten to that page's new reference, whichever of the two pages is written first. References to pages that
+    /// are not carried over, to the page tree or to the catalog become <c>null</c>.
+    /// </para>
+    /// <para>
+    /// Indirect objects are copied iteratively through a work queue rather than by recursion: following a reference
+    /// only reserves the copy's number, so long linear chains (<c>/Next</c> lists, threads, linked annotations) do not
+    /// grow the stack, and <see cref="MaxCloneDepth"/> limits only the direct nesting of arrays and dictionaries inside
+    /// one object. Reference cycles end at the reservation.
+    /// </para>
+    /// </remarks>
     private sealed class DocumentCloner
     {
         // Page-level keys that are replaced (inheritable attributes, tree links) or dropped (document-global back-pointers).
@@ -492,11 +507,18 @@ public static class PdfMerger
         private readonly PdfWriter _writer;
         private readonly PdfIndirectReference _pagesRoot;
         private readonly MergeOutput _io;
+
         // Keyed by number and generation: a stale reference (wrong generation) must not reach the live object's copy.
         private readonly Dictionary<PdfObjectId, PdfIndirectReference> _remap = [];
-        private readonly HashSet<PdfDictionary> _pageDictionaries = new(ReferenceEqualityComparer.Instance);
-        private PdfDictionary? _currentPage;
-        private PdfIndirectReference? _currentPageReference;
+
+        // The output reference of each page, in page order, and of each carried-over page dictionary (the first
+        // occurrence, should a page tree list the same page twice).
+        private readonly PdfIndirectReference[] _pageTargets;
+        private readonly Dictionary<PdfDictionary, PdfIndirectReference> _pageReferences = new(ReferenceEqualityComparer.Instance);
+
+        // Objects whose numbers are reserved in _remap but whose copies are not written yet. Streams are resolved again
+        // when written rather than held here, so a page with many large images does not keep them all in memory.
+        private readonly Queue<(PdfIndirectReference Source, PdfObject? Target, PdfIndirectReference Destination)> _pending = new();
 
         public DocumentCloner(
             PdfDocument source, IReadOnlyList<PdfPage> pages, PdfWriter writer, PdfIndirectReference pagesRoot, MergeOutput io)
@@ -505,74 +527,82 @@ public static class PdfMerger
             _writer = writer;
             _pagesRoot = pagesRoot;
             _io = io;
-            foreach (PdfPage page in pages)
+            _pageTargets = new PdfIndirectReference[pages.Count];
+            for (int i = 0; i < pages.Count; i++)
             {
-                _pageDictionaries.Add(page.Dictionary);
+                _pageTargets[i] = writer.Allocate();
+                _pageReferences.TryAdd(pages[i].Dictionary, _pageTargets[i]);
             }
         }
 
-        /// <summary>Writes <paramref name="page"/> (and every object it needs that is not written yet); returns its new reference.</summary>
-        public async ValueTask<PdfIndirectReference> WritePageAsync(PdfPage page)
+        /// <summary>
+        /// Writes page <paramref name="index"/> (and every object it needs that is not written yet) under the reference
+        /// reserved for it; returns that reference.
+        /// </summary>
+        public async ValueTask<PdfIndirectReference> WritePageAsync(int index, PdfPage page)
         {
-            PdfIndirectReference pageReference = _writer.Allocate();
-            _currentPage = page.Dictionary;
-            _currentPageReference = pageReference;
-            try
+            PdfIndirectReference pageReference = _pageTargets[index];
+            var entries = new List<KeyValuePair<string, PdfObject>>
             {
-                var entries = new List<KeyValuePair<string, PdfObject>>
-                {
-                    new("Type", new PdfName("Page")),
-                    new("Parent", _pagesRoot),
-                };
+                new("Type", new PdfName("Page")),
+                new("Parent", _pagesRoot),
+            };
 
-                PdfPageInheritance inherited = page.Inherited;
-                entries.Add(new("MediaBox", PdfRectangle.TryFromArray(inherited.MediaBox, out PdfRectangle media, _source) && media.Width > 0 && media.Height > 0
-                    ? await CloneAsync(inherited.MediaBox!, 1).ConfigureAwait(false)
-                    : RectangleArray(page.MediaBox)));
+            PdfPageInheritance inherited = page.Inherited;
+            entries.Add(new("MediaBox", PdfRectangle.TryFromArray(inherited.MediaBox, out PdfRectangle media, _source) && media.Width > 0 && media.Height > 0
+                ? Clone(inherited.MediaBox!, 1)
+                : RectangleArray(page.MediaBox)));
 
-                if (inherited.CropBox is not null && PdfRectangle.TryFromArray(inherited.CropBox, out _, _source))
-                {
-                    entries.Add(new("CropBox", await CloneAsync(inherited.CropBox, 1).ConfigureAwait(false)));
-                }
-
-                if (page.Rotation != 0)
-                {
-                    entries.Add(new("Rotate", new PdfInteger(page.Rotation)));
-                }
-
-                PdfObject resources = inherited.Resources is not null && _source.Resolve(inherited.Resources) is PdfDictionary
-                    ? await CloneAsync(inherited.Resources, 1).ConfigureAwait(false)
-                    : PdfNull.Instance;
-                entries.Add(new("Resources", resources is PdfNull ? new PdfDictionary() : resources));
-
-                foreach ((string key, PdfObject value) in page.Dictionary)
-                {
-                    if (PageKeysNotCopied.Contains(key))
-                    {
-                        continue;
-                    }
-
-                    PdfObject cloned = await CloneAsync(value, 1).ConfigureAwait(false);
-                    if (cloned is not PdfNull)
-                    {
-                        entries.Add(new(key, cloned));
-                    }
-                }
-
-                await WriteAsync(pageReference, new PdfDictionary(entries)).ConfigureAwait(false);
-                return pageReference;
+            if (inherited.CropBox is not null && PdfRectangle.TryFromArray(inherited.CropBox, out _, _source))
+            {
+                entries.Add(new("CropBox", Clone(inherited.CropBox, 1)));
             }
-            finally
+
+            if (page.Rotation != 0)
             {
-                _currentPage = null;
-                _currentPageReference = null;
+                entries.Add(new("Rotate", new PdfInteger(page.Rotation)));
+            }
+
+            PdfObject resources = inherited.Resources is not null && _source.Resolve(inherited.Resources) is PdfDictionary
+                ? Clone(inherited.Resources, 1)
+                : PdfNull.Instance;
+            entries.Add(new("Resources", resources is PdfNull ? new PdfDictionary() : resources));
+
+            foreach ((string key, PdfObject value) in page.Dictionary)
+            {
+                if (PageKeysNotCopied.Contains(key))
+                {
+                    continue;
+                }
+
+                PdfObject cloned = CloneEntry(key, value, 1);
+                if (cloned is not PdfNull)
+                {
+                    entries.Add(new(key, cloned));
+                }
+            }
+
+            await WriteAsync(pageReference, new PdfDictionary(entries)).ConfigureAwait(false);
+            await WritePendingAsync().ConfigureAwait(false);
+            return pageReference;
+        }
+
+        /// <summary>Writes the copies of the objects reserved so far, and of everything they reference in turn.</summary>
+        private async ValueTask WritePendingAsync()
+        {
+            while (_pending.TryDequeue(out (PdfIndirectReference Source, PdfObject? Target, PdfIndirectReference Destination) item))
+            {
+                PdfObject target = item.Target ?? _source.Resolve(item.Source);
+                PdfObject copy = target is PdfStream stream ? CloneStream(stream) : Clone(target, 1);
+                await WriteAsync(item.Destination, copy).ConfigureAwait(false);
             }
         }
 
         private static PdfArray RectangleArray(PdfRectangle r) =>
             new(new PdfReal(r.Left), new PdfReal(r.Bottom), new PdfReal(r.Right), new PdfReal(r.Top));
 
-        private ValueTask<PdfObject> CloneAsync(PdfObject value, int depth)
+        /// <summary>Copies a direct value; <paramref name="depth"/> counts nesting within one indirect object only.</summary>
+        private PdfObject Clone(PdfObject value, int depth)
         {
             if (depth > MaxCloneDepth)
             {
@@ -581,43 +611,38 @@ public static class PdfMerger
 
             return value switch
             {
-                PdfIndirectReference reference => CloneReferenceAsync(reference, depth),
-                PdfArray array => CloneArrayAsync(array, depth),
-                PdfDictionary dictionary => CloneDictionaryAsync(dictionary, depth),
+                PdfIndirectReference reference => CloneReference(reference),
+                PdfArray array => CloneArray(array, depth),
+                PdfDictionary dictionary => CloneDictionary(dictionary, depth),
                 PdfStream => throw new PdfParseException("A stream must be an indirect object."),
 
                 // Names, strings, numbers, booleans and null are immutable and carry no references.
-                _ => ValueTask.FromResult(value),
+                _ => value,
             };
         }
 
-        private async ValueTask<PdfObject> CloneArrayAsync(PdfArray array, int depth)
+        private PdfArray CloneArray(PdfArray array, int depth)
         {
             var items = new PdfObject[array.Count];
             for (int i = 0; i < items.Length; i++)
             {
-                items[i] = await CloneAsync(array[i], depth + 1).ConfigureAwait(false);
+                items[i] = Clone(array[i], depth + 1);
             }
 
             return new PdfArray(items);
         }
 
-        private async ValueTask<PdfObject> CloneDictionaryAsync(PdfDictionary dictionary, int depth, bool isStream = false)
+        private PdfDictionary CloneDictionary(PdfDictionary dictionary, int depth, bool isStream = false)
         {
             var entries = new List<KeyValuePair<string, PdfObject>>(dictionary.Count + (isStream ? 1 : 0));
             foreach ((string key, PdfObject value) in dictionary)
             {
                 if (isStream && key == "Length")
                 {
-                    continue; // replaced below; an indirect /Length must not drag a stray object along
+                    continue; // replaced by CloneStream; an indirect /Length must not drag a stray object along
                 }
 
-                if (!isStream && ((key == "Dest" && IsDroppedDestination(value)) || (key == "A" && IsDroppedGoTo(value))))
-                {
-                    continue; // its target page is not carried over: drop the link target as a whole, not as [null /Fit]
-                }
-
-                PdfObject cloned = await CloneAsync(value, depth + 1).ConfigureAwait(false);
+                PdfObject cloned = isStream ? Clone(value, depth + 1) : CloneEntry(key, value, depth + 1);
                 if (cloned is not PdfNull)
                 {
                     entries.Add(new(key, cloned)); // a null entry is equivalent to an absent one (§7.3.7)
@@ -627,7 +652,119 @@ public static class PdfMerger
             return new PdfDictionary(entries);
         }
 
-        private async ValueTask<PdfObject> CloneReferenceAsync(PdfIndirectReference reference, int depth)
+        /// <summary>
+        /// Copies a dictionary entry, leaving out link targets whose page is not carried over (dropped as a whole, not
+        /// left as <c>[null /Fit]</c>): <see cref="PdfNull"/>, so the entry is omitted, for a <c>/Dest</c> or <c>/A</c>
+        /// to such a page; <c>/Next</c> and <c>/AA</c> keep only their actions that remain valid.
+        /// </summary>
+        private PdfObject CloneEntry(string key, PdfObject value, int depth) => key switch
+        {
+            "Dest" when IsDroppedDestination(value) => PdfNull.Instance,
+            "A" when IsDroppedGoTo(value) => PdfNull.Instance,
+            "Next" => CloneNextActions(value, depth),
+            "AA" => CloneAdditionalActions(value, depth),
+            _ => Clone(value, depth),
+        };
+
+        /// <summary>
+        /// Copies an action's <c>/Next</c> entry (one action or an array of actions), leaving out <c>/GoTo</c> actions
+        /// whose page is not carried over; <see cref="PdfNull"/> (so the entry is omitted) when none is left.
+        /// </summary>
+        private PdfObject CloneNextActions(PdfObject value, int depth)
+        {
+            switch (_source.Resolve(value))
+            {
+                case PdfDictionary when IsDroppedGoTo(value):
+                    return PdfNull.Instance;
+                case PdfArray actions:
+                    var kept = new List<PdfObject>(actions.Count);
+                    foreach (PdfObject action in actions)
+                    {
+                        if (!IsDroppedGoTo(action))
+                        {
+                            kept.Add(action);
+                        }
+                    }
+
+                    if (kept.Count == actions.Count)
+                    {
+                        return Clone(value, depth); // nothing dropped: keep the original (possibly shared) object
+                    }
+
+                    if (kept.Count == 0)
+                    {
+                        return PdfNull.Instance;
+                    }
+
+                    return CloneFiltered(value, new PdfArray(kept), depth);
+                default:
+                    return Clone(value, depth);
+            }
+        }
+
+        /// <summary>
+        /// Copies an additional-actions (<c>/AA</c>) dictionary, leaving out triggers whose action is a <c>/GoTo</c> to
+        /// a page that is not carried over; <see cref="PdfNull"/> (so the entry is omitted) when no trigger is left.
+        /// </summary>
+        private PdfObject CloneAdditionalActions(PdfObject value, int depth)
+        {
+            if (_source.Resolve(value) is not PdfDictionary triggers)
+            {
+                return Clone(value, depth);
+            }
+
+            var kept = new List<KeyValuePair<string, PdfObject>>(triggers.Count);
+            foreach ((string trigger, PdfObject action) in triggers)
+            {
+                if (!IsDroppedGoTo(action))
+                {
+                    kept.Add(new(trigger, action));
+                }
+            }
+
+            if (kept.Count == triggers.Count)
+            {
+                return Clone(value, depth); // nothing dropped: keep the original (possibly shared) object
+            }
+
+            return kept.Count == 0 ? PdfNull.Instance : CloneFiltered(value, new PdfDictionary(kept), depth);
+        }
+
+        /// <summary>
+        /// Copies a filtered container: preserves indirect sharing (via <see cref="_remap"/> and <see cref="_pending"/>)
+        /// when <paramref name="original"/> is an indirect reference, or clones <paramref name="filtered"/> inline otherwise.
+        /// </summary>
+        private PdfObject CloneFiltered(PdfObject original, PdfObject filtered, int depth)
+        {
+            if (original is not PdfIndirectReference reference)
+            {
+                return Clone(filtered, depth);
+            }
+
+            if (_remap.TryGetValue(reference.Id, out PdfIndirectReference? existing))
+            {
+                return existing;
+            }
+
+            PdfIndirectReference destination = _writer.Allocate();
+            _remap[reference.Id] = destination;
+            _pending.Enqueue((reference, filtered, destination));
+            return destination;
+        }
+
+        private PdfStream CloneStream(PdfStream stream)
+        {
+            PdfDictionary dictionary = CloneDictionary(stream.Dictionary, 1, isStream: true);
+            var entries = new List<KeyValuePair<string, PdfObject>>(dictionary) { new("Length", new PdfInteger(stream.RawData.Length)) };
+            return new PdfStream(new PdfDictionary(entries), stream.RawData); // encoded bytes verbatim
+        }
+
+        /// <summary>
+        /// Returns the output reference for <paramref name="reference"/>: a carried-over page's reserved reference, the
+        /// copy already reserved for the object, or a newly reserved one (the copy is written by
+        /// <see cref="WritePendingAsync"/>); null for missing objects and for structural objects that are not copied.
+        /// </summary>
+        private PdfObject CloneReference(PdfIndirectReference reference)
         {
             if (_remap.TryGetValue(reference.Id, out PdfIndirectReference? existing))
             {
@@ -639,31 +776,19 @@ public static class PdfMerger
             {
                 case PdfNull:
                     return PdfNull.Instance;
-                case PdfDictionary dictionary when ReferenceEquals(dictionary, _currentPage):
-                    return _currentPageReference!;
+                case PdfDictionary dictionary when _pageReferences.TryGetValue(dictionary, out PdfIndirectReference? page):
+                    _remap[reference.Id] = page;
+                    return page;
                 case PdfDictionary dictionary when IsStructural(dictionary):
-                    // Another page, the page tree or the catalog: pulling it in would drag (part of) the source
-                    // document into this page. Not remapped, since a later page may be this one.
+                    // A page that is not carried over, the page tree or the catalog: pulling it in would drag (part of)
+                    // the source document into the output.
                     return PdfNull.Instance;
             }
 
-            // Reserved before the children are copied, so reference cycles end here.
+            // Reserved before the object is copied, so reference cycles end here.
             PdfIndirectReference destination = _writer.Allocate();
             _remap[reference.Id] = destination;
-
-            PdfObject copy;
-            if (target is PdfStream stream)
-            {
-                var dictionary = (PdfDictionary)await CloneDictionaryAsync(stream.Dictionary, depth, isStream: true).ConfigureAwait(false);
-                var entries = new List<KeyValuePair<string, PdfObject>>(dictionary) { new("Length", new PdfInteger(stream.RawData.Length)) };
-                copy = new PdfStream(new PdfDictionary(entries), stream.RawData); // encoded bytes verbatim
-            }
-            else
-            {
-                copy = await CloneAsync(target, depth + 1).ConfigureAwait(false);
-            }
-
-            await WriteAsync(destination, copy).ConfigureAwait(false);
+            _pending.Enqueue((reference, target is PdfStream ? null : target, destination));
             return destination;
         }
 
@@ -697,15 +822,14 @@ public static class PdfMerger
             return _source.Resolve(reference) switch
             {
                 PdfNull => true,
-                PdfDictionary dictionary when ReferenceEquals(dictionary, _currentPage) => false,
+                PdfDictionary dictionary when _pageReferences.ContainsKey(dictionary) => false,
                 PdfDictionary dictionary => IsStructural(dictionary),
                 _ => false,
             };
         }
 
         private bool IsStructural(PdfDictionary dictionary) =>
-            _pageDictionaries.Contains(dictionary)
-            || (dictionary.TryGetName("Type", out PdfName type, _source) && (type.Is("Page") || type.Is("Pages") || type.Is("Catalog")));
+            dictionary.TryGetName("Type", out PdfName type, _source) && (type.Is("Page") || type.Is("Pages") || type.Is("Catalog"));
 
         private ValueTask WriteAsync(PdfIndirectReference reference, PdfObject value) => _io.WriteAsync(_writer, reference, value);
     }

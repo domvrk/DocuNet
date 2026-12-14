@@ -4,6 +4,8 @@
     <IsAotCompatible>true</IsAotCompatible>
     <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
     <EnableAotAnalyzer>true</EnableAotAnalyzer>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <Description>Core types for DocuNet: RasterImage, multi-page Document and an explicit, Native AOT-safe CodecRegistry for format sniffing, decoding, encoding and conversion.</Description>
   </PropertyGroup>
 
   <ItemGroup>

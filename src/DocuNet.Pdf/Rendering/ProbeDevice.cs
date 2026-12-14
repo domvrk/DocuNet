@@ -4,6 +4,12 @@ namespace DocuNet.Pdf.Rendering;
 /// A device that paints nothing and only records what a page paints. The renderer runs it first to detect pages
 /// that are a single full-page image, which are returned losslessly at the image's native resolution.
 /// </summary>
+/// <remarks>
+/// Passthrough requires the page to end with the image; any marks painted before it are hidden when the image is
+/// opaque. The probe always runs to the end of the content, because a later full-page image can cover any number of
+/// earlier marks. Pages without a <c>/XObject</c> resource dictionary cannot paint an image XObject at all, so the
+/// renderer skips the probe pass for them.
+/// </remarks>
 internal sealed class ProbeDevice : IRenderDevice
 {
     /// <summary>The number of painting operations that could leave marks.</summary>

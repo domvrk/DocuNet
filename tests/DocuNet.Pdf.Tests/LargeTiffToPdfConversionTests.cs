@@ -22,8 +22,8 @@ namespace DocuNet.Pdf.Tests;
 /// <para>
 /// The input is four slightly-larger-than-Letter pages at 300 DPI (2600 x 3400), uncompressed RGB24: 4 x 26,520,000
 /// pixel bytes, about 106 MB (101.2 MiB) on disk. That fits <see cref="ImageDecodeLimits.Default"/> out of the box:
-/// 25.3 MiB per page is under <see cref="ImageDecodeLimits.MaxPixelBufferBytes"/> (128 MiB), 101 MiB in all is under
-/// <see cref="ImageDecodeLimits.MaxTotalPixelBytes"/> (512 MiB), and the file is under
+/// 25.3 MiB per page is under <see cref="ImageDecodeLimits.MaxPixelBufferBytes"/> (128 MiB) and
+/// <see cref="ImageDecodeLimits.MaxTotalPixelBytes"/> (512 MiB per page), and the file is under
 /// <see cref="ImageDecodeLimits.MaxInputBytes"/> (256 MiB). A single-page 100 MB image would also fit (one 5800 x 5800
 /// RGB24 page is 96 MiB), but anything over 128 MiB per page or 256 MiB per file needs custom limits.
 /// </para>

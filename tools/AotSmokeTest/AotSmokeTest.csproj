@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Native AOT smoke test: `dotnet publish tools/AotSmokeTest/AotSmokeTest.csproj -c Release` compiles the libraries
+    ahead of time (failing on any trim/AOT warning, as TreatWarningsAsErrors applies) and the published native binary
+    exercises Core, Imaging and PDF end to end, exiting 0 on success.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <PublishAot>true</PublishAot>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <TrimmerSingleWarn>false</TrimmerSingleWarn>
+    <IlcTreatWarningsAsErrors>true</IlcTreatWarningsAsErrors>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\DocuNet.Core\DocuNet.Core.csproj" />
+    <ProjectReference Include="..\..\src\DocuNet.Imaging\DocuNet.Imaging.csproj" />
+    <ProjectReference Include="..\..\src\DocuNet.Pdf\DocuNet.Pdf.csproj" />
+  </ItemGroup>
+
+</Project>

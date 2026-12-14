@@ -138,6 +138,10 @@ public static class CcittGroup4
     /// Decodes a Group 4 stream into a <c>Mono1</c> image (1 = white), checking <paramref name="limits"/> before
     /// allocating. Rows missing at the end of the data are left white.
     /// </summary>
+    /// <param name="input">The Group 4 encoded data.</param>
+    /// <param name="width">The image width in pixels.</param>
+    /// <param name="height">The image height in rows.</param>
+    /// <param name="limits">Decode budgets (default <see cref="ImageDecodeLimits.Default"/>).</param>
     /// <param name="options">Bit order and row alignment; <see cref="CcittGroup4Options.BlackIs1"/> is ignored
     /// because the result always uses the <c>Mono1</c> polarity.</param>
     /// <exception cref="ImageCodecException">The data is corrupt or the image exceeds the limits.</exception>
@@ -201,6 +205,7 @@ public static class CcittGroup4
     }
 
     /// <summary>Encodes an image (converted to <c>Mono1</c> first if needed) as a Group 4 stream.</summary>
+    /// <param name="image">The image to encode.</param>
     /// <param name="options">Bit order, row alignment and EOFB; <see cref="CcittGroup4Options.BlackIs1"/> is ignored
     /// because the image's own polarity is used.</param>
     public static byte[] Encode(RasterImage image, CcittGroup4Options? options = null)

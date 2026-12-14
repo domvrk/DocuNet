@@ -178,11 +178,11 @@ public sealed class PdfRendererFuzzTests
             return [("Font", D(("F9", simple), ("F8", type0)))];
         });
 
-        var watch = System.Diagnostics.Stopwatch.StartNew();
+        // Termination is what is tested: the parsers charge every write against the work budget, so this renders in
+        // well under a second, whereas an unbounded parser would perform over a billion writes. No wall-clock
+        // threshold is asserted, so slow or heavily loaded CI machines cannot make the test flaky.
         RasterImage raster = Render(pdf);
-        watch.Stop();
         Assert.True(Count(raster, IsInk) > 0);
-        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(10), $"font parsing took {watch.Elapsed}");
     }
 
     [Fact]

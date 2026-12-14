@@ -10,6 +10,9 @@ internal sealed class JpegEncoder
     /// <summary>The largest ICC profile chunk per APP2 segment: 65533 bytes of payload minus the 14-byte chunk header.</summary>
     internal const int MaxIccChunkBytes = 65533 - 14;
 
+    /// <summary>The quality used when <see cref="DocuNet.Core.Codecs.EncodeOptions.Quality"/> is not set.</summary>
+    internal const int DefaultQuality = 90;
+
     private readonly Stream _output;
     private uint _bitBuffer;
     private int _bitCount;

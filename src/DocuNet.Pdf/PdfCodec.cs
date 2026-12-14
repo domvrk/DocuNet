@@ -90,6 +90,7 @@ public sealed class PdfCodec : IFormatCodec
     /// <inheritdoc />
     /// <exception cref="ImageCodecException">The input exceeds <see cref="ImageDecodeLimits.MaxInputBytes"/>.</exception>
     /// <exception cref="PdfParseException">The input is not a readable PDF.</exception>
+    /// <exception cref="NotSupportedException">The input is an encrypted PDF (in strict and lenient mode alike).</exception>
     /// <exception cref="ArgumentOutOfRangeException">The requested page range is invalid.</exception>
     public Document Decode(Stream input, DecodeOptions? options = null)
     {
@@ -124,6 +125,7 @@ public sealed class PdfCodec : IFormatCodec
     /// </remarks>
     /// <exception cref="ImageCodecException">The input exceeds <see cref="ImageDecodeLimits.MaxInputBytes"/>.</exception>
     /// <exception cref="PdfParseException">The input is not a readable PDF.</exception>
+    /// <exception cref="NotSupportedException">The input is an encrypted PDF (in strict and lenient mode alike).</exception>
     /// <exception cref="ArgumentOutOfRangeException">The requested page range is invalid.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
     public ValueTask<Document> DecodeAsync(Stream input, DecodeOptions? options = null, CancellationToken cancellationToken = default)
@@ -195,8 +197,10 @@ public sealed class PdfCodec : IFormatCodec
             throw new ArgumentException("Cannot encode a document with no pages as PDF.", nameof(document));
         }
 
+        // An explicit EncodeOptions.Quality overrides the codec's configured JpegQuality; null keeps it.
         PdfImageEncodingOptions imageOptions = _imageOptions.Compression == PdfImageCompression.Jpeg
-            ? _imageOptions with { JpegQuality = options.Quality }
+            && options.Quality is { } quality
+            ? _imageOptions with { JpegQuality = quality }
             : _imageOptions;
 
         // Pages are rendered, encoded and written one at a time, so only one page's pixels and encoded image are alive
@@ -223,8 +227,10 @@ public sealed class PdfCodec : IFormatCodec
             throw new ArgumentException("Cannot encode a document with no pages as PDF.", nameof(document));
         }
 
+        // An explicit EncodeOptions.Quality overrides the codec's configured JpegQuality; null keeps it.
         PdfImageEncodingOptions imageOptions = _imageOptions.Compression == PdfImageCompression.Jpeg
-            ? _imageOptions with { JpegQuality = options.Quality }
+            && options.Quality is { } quality
+            ? _imageOptions with { JpegQuality = quality }
             : _imageOptions;
         return new ValueTask(new PdfDocumentBuilder().StreamImagePagesAsync(output, document.Pages, options.RenderDpi, imageOptions, cancellationToken));
     }

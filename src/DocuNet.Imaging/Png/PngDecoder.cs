@@ -21,6 +21,14 @@ namespace DocuNet.Imaging.Png;
 /// upper-left neighbours (bytes, not pixels, <c>bpp</c> bytes apart). Adam7 interlacing stores seven reduced
 /// sub-images one after another, each filtered independently.
 /// </para>
+/// <para>
+/// Like libpng, the decoder is strict about everything needed to reconstruct the pixels and tolerant of damaged
+/// optional data: a CRC mismatch in a critical chunk (<c>IHDR</c>, <c>PLTE</c>, <c>IDAT</c>, <c>IEND</c>) rejects the
+/// file, while an ancillary chunk (lowercase first letter, e.g. <c>tRNS</c>, <c>pHYs</c>, <c>iCCP</c>, <c>tEXt</c>)
+/// with a bad CRC is discarded as if absent. A <c>tRNS</c> chunk in a gray+alpha or RGBA image (color types 4 and 6,
+/// which already carry alpha and may not have one) is ignored; a malformed <c>tRNS</c> for the other color types is
+/// still rejected.
+/// </para>
 /// </remarks>
 internal static class PngDecoder
 {
@@ -83,12 +91,6 @@ internal static class PngDecoder
             uint storedCrc = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(pos + 8 + (int)length));
             uint actualCrc = Crc32.Compute(data.AsSpan(pos + 4, 4 + (int)length));
             ValidateChunkType(typeBytes);
-            if (storedCrc != actualCrc)
-            {
-                throw new ImageCodecException(
-                    $"PNG: CRC mismatch in chunk '{ChunkName(typeBytes)}' (stored 0x{storedCrc:X8}, computed 0x{actualCrc:X8})");
-            }
-
             if (first != (type == ChunkIhdr))
             {
                 throw new ImageCodecException("PNG: IHDR must be the first chunk and appear only once");
@@ -96,6 +98,16 @@ internal static class PngDecoder
 
             first = false;
             pos += 12 + (int)length;
+            if (storedCrc != actualCrc)
+            {
+                if (IsAncillary(typeBytes))
+                {
+                    continue; // damaged optional data (PNG §13.2, libpng's default): discard the chunk as if absent
+                }
+
+                throw new ImageCodecException(
+                    $"PNG: CRC mismatch in chunk '{ChunkName(typeBytes)}' (stored 0x{storedCrc:X8}, computed 0x{actualCrc:X8})");
+            }
             CheckChunkOrder(type, typeBytes, state);
 
             switch (type)
@@ -107,7 +119,12 @@ internal static class PngDecoder
                     ReadPalette(body, state);
                     break;
                 case ChunkTrns:
-                    if (state.Palette is null && state.Header!.Value.ColorType == 3)
+                    if (state.Header!.Value.ColorType is 4 or 6)
+                    {
+                        break; // prohibited with a full alpha channel (PNG §11.3.2.1); ignored as libpng does
+                    }
+
+                    if (state.Palette is null && state.Header.Value.ColorType == 3)
                     {
                         throw new ImageCodecException("PNG: tRNS chunk must follow the PLTE chunk");
                     }
@@ -132,7 +149,7 @@ internal static class PngDecoder
                     return;
                 default:
                     // Ancillary chunks (lowercase first letter) are safe to ignore; unknown critical ones are not.
-                    if ((typeBytes[0] & 0x20) == 0)
+                    if (!IsAncillary(typeBytes))
                     {
                         throw new ImageCodecException($"PNG: unsupported critical chunk '{ChunkName(typeBytes)}'");
                     }
@@ -175,6 +192,13 @@ internal static class PngDecoder
             throw new ImageCodecException($"PNG: '{ChunkName(typeBytes)}' chunk must appear before the image data");
         }
 
+        if (type == ChunkTrns && state.Header is { ColorType: 4 or 6 })
+        {
+            // Prohibited with a full alpha channel and ignored (see Decode): it takes no part in the duplicate and
+            // PLTE ordering rules, so an ignored tRNS cannot fail an otherwise valid image.
+            return;
+        }
+
         if (!state.SeenChunks.Add(type))
         {
             throw new ImageCodecException($"PNG: duplicate '{ChunkName(typeBytes)}' chunk");
@@ -196,6 +220,9 @@ internal static class PngDecoder
             }
         }
     }
+
+    /// <summary>True for an ancillary chunk type: bit 5 of the first byte set (a lowercase first letter).</summary>
+    private static bool IsAncillary(ReadOnlySpan<byte> type) => (type[0] & 0x20) != 0;
 
     private static string ChunkName(ReadOnlySpan<byte> type) => System.Text.Encoding.ASCII.GetString(type);
 

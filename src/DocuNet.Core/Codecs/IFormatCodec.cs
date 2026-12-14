@@ -9,11 +9,13 @@ namespace DocuNet.Core.Codecs;
 /// </summary>
 public interface IFormatCodec
 {
+    /// <summary>The format this codec reads and (when <see cref="CanEncode"/>) writes.</summary>
     DocumentFormat Format { get; }
 
     /// <summary>Canonical lowercase file extensions (including leading dot, e.g. ".pdf", ".tif", ".tiff").</summary>
     IReadOnlyList<string> FileExtensions { get; }
 
+    /// <summary>True when <see cref="Encode"/> is supported.</summary>
     bool CanEncode { get; }
 
     /// <summary>
@@ -21,8 +23,20 @@ public interface IFormatCodec
     /// </summary>
     bool CanDecode(ReadOnlySpan<byte> header);
 
+    /// <summary>Decodes a document from <paramref name="input"/>, starting at its current position.</summary>
+    /// <param name="input">The encoded input.</param>
+    /// <param name="options">The page range to decode (default all pages).</param>
+    /// <returns>The decoded document; dispose it to release any resource its lazily decoded pages read from.</returns>
     Document Decode(Stream input, DecodeOptions? options = null);
 
+    /// <summary>Encodes <paramref name="document"/> to <paramref name="output"/>.</summary>
+    /// <remarks>
+    /// Single-image formats (PNG, JPEG, BMP) write only the first page of a multi-page document; multi-page formats
+    /// (PDF, TIFF) write every page.
+    /// </remarks>
+    /// <param name="document">The document to encode.</param>
+    /// <param name="output">The output stream, written from its current position.</param>
+    /// <param name="options">Render DPI for vector pages and lossy quality (default <see cref="EncodeOptions.Default"/>).</param>
     void Encode(Document document, Stream output, EncodeOptions? options = null);
 
     /// <summary>

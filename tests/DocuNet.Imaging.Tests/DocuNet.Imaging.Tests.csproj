@@ -13,7 +13,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\DocuNet.Imaging\DocuNet.Imaging.csproj" />
-    <ProjectReference Include="..\..\src\DocuNet.Pdf\DocuNet.Pdf.csproj" />
   </ItemGroup>
 
 </Project>

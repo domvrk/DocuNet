@@ -19,6 +19,7 @@ public enum PixelFormat
     Mono1
 }
 
+/// <summary>Helpers describing the memory layout of a <see cref="PixelFormat"/>.</summary>
 public static class PixelFormatExtensions
 {
     /// <summary>Number of bits occupied by a single pixel.</summary>

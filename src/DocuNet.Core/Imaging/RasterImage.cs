@@ -1,3 +1,5 @@
+using DocuNet.Core.Internal;
+
 namespace DocuNet.Core.Imaging;
 
 /// <summary>
@@ -11,16 +13,36 @@ public sealed class RasterImage
     /// <summary>The embedded ICC profile, never mutated once assigned (so instances may share it), or null.</summary>
     private byte[]? IccProfileData { get; init; }
 
+    /// <summary>Width in pixels.</summary>
     public int Width { get; }
+
+    /// <summary>Height in pixels.</summary>
     public int Height { get; }
+
+    /// <summary>The pixel layout of <see cref="Data"/>.</summary>
     public PixelFormat Format { get; }
+
+    /// <summary>Bytes per row in <see cref="Data"/> (rows are padded to whole bytes for <see cref="PixelFormat.Mono1"/>).</summary>
     public int Stride { get; }
 
     /// <summary>Horizontal resolution in dots per inch (defaults to 72 DPI, matching PDF points).</summary>
-    public double DpiX { get; init; } = 72.0;
+    /// <exception cref="ArgumentOutOfRangeException">The value is not a finite number greater than zero.</exception>
+    public double DpiX
+    {
+        get => _dpiX;
+        init => _dpiX = Guard.ThrowIfNotFinitePositive(value);
+    }
 
     /// <summary>Vertical resolution in dots per inch (defaults to 72 DPI, matching PDF points).</summary>
-    public double DpiY { get; init; } = 72.0;
+    /// <exception cref="ArgumentOutOfRangeException">The value is not a finite number greater than zero.</exception>
+    public double DpiY
+    {
+        get => _dpiY;
+        init => _dpiY = Guard.ThrowIfNotFinitePositive(value);
+    }
+
+    private readonly double _dpiX = 72.0;
+    private readonly double _dpiY = 72.0;
 
     /// <summary>Physical width in PDF points (1/72 inch).</summary>
     public double WidthPoints => Width * 72.0 / DpiX;
@@ -49,17 +71,42 @@ public sealed class RasterImage
     /// <summary>Returns a copy of the embedded ICC profile bytes, or null when the image has none.</summary>
     public byte[]? GetIccProfileBytes() => IccProfileData is { } profile ? (byte[])profile.Clone() : null;
 
+    /// <summary>Creates a blank image (all bytes zero) with a newly allocated pixel buffer.</summary>
+    /// <param name="width">Width in pixels (greater than zero).</param>
+    /// <param name="height">Height in pixels (greater than zero).</param>
+    /// <param name="format">The pixel layout.</param>
+    /// <param name="dpiX">Horizontal resolution (finite, greater than zero).</param>
+    /// <param name="dpiY">Vertical resolution (finite, greater than zero).</param>
+    /// <exception cref="ArgumentOutOfRangeException">A size or resolution is out of range.</exception>
     public RasterImage(int width, int height, PixelFormat format, double dpiX = 72.0, double dpiY = 72.0)
         : this(width, height, format, new byte[format.CalculateBufferSize(width, height)], dpiX, dpiY)
     {
     }
 
+    /// <summary>Creates an image over an existing pixel buffer.</summary>
+    /// <remarks>
+    /// <b>The buffer is aliased, not copied:</b> the image uses <paramref name="pixelBuffer"/> itself as its storage, so
+    /// writes through <see cref="Data"/> or <see cref="SetPixel"/> change the caller's array, and any later change the
+    /// caller makes to the array changes the image. Do not modify (or reuse, e.g. return to a pool) the array after
+    /// handing it over unless that sharing is intended; pass a copy (<c>(byte[])buffer.Clone()</c>) to keep them independent.
+    /// </remarks>
+    /// <param name="width">Width in pixels (greater than zero).</param>
+    /// <param name="height">Height in pixels (greater than zero).</param>
+    /// <param name="format">The pixel layout.</param>
+    /// <param name="pixelBuffer">
+    /// Row-major pixels laid out per <see cref="PixelFormat"/> and <see cref="Stride"/>; at least
+    /// <see cref="PixelFormatExtensions.CalculateBufferSize"/> bytes. Used directly as the image's storage.
+    /// </param>
+    /// <param name="dpiX">Horizontal resolution (finite, greater than zero).</param>
+    /// <param name="dpiY">Vertical resolution (finite, greater than zero).</param>
+    /// <exception cref="ArgumentOutOfRangeException">A size or resolution is out of range.</exception>
+    /// <exception cref="ArgumentException"><paramref name="pixelBuffer"/> is too small.</exception>
     public RasterImage(int width, int height, PixelFormat format, byte[] pixelBuffer, double dpiX = 72.0, double dpiY = 72.0)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(height);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(dpiX);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(dpiY);
+        Guard.ThrowIfNotFinitePositive(dpiX);
+        Guard.ThrowIfNotFinitePositive(dpiY);
         ArgumentNullException.ThrowIfNull(pixelBuffer);
 
         int expectedSize = format.CalculateBufferSize(width, height);

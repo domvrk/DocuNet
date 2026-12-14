@@ -23,7 +23,7 @@ namespace DocuNet.Imaging.Jpeg;
 /// </para>
 /// <para>
 /// Encoding writes the first page as a baseline JFIF file using the Annex K Huffman tables and IJG quality
-/// scaling of the Annex K quantization tables (<see cref="EncodeOptions.Quality"/>). <c>Gray8</c> pages become
+/// scaling of the Annex K quantization tables (<see cref="EncodeOptions.Quality"/>, default 90). <c>Gray8</c> pages become
 /// single-component files; everything else is converted to YCbCr, with alpha composited onto white.
 /// </para>
 /// </remarks>
@@ -72,7 +72,7 @@ public sealed class JpegCodec : IFormatCodec
     {
         ArgumentNullException.ThrowIfNull(output);
         options ??= EncodeOptions.Default;
-        JpegEncoder.Encode(ImageIO.RenderFirstPage(document, options.RenderDpi, "JPEG"), output, options.Quality, _encoderOptions);
+        JpegEncoder.Encode(ImageIO.RenderFirstPage(document, options.RenderDpi, "JPEG"), output, options.Quality ?? JpegEncoder.DefaultQuality, _encoderOptions);
     }
 
     /// <inheritdoc />
@@ -94,6 +94,6 @@ public sealed class JpegCodec : IFormatCodec
         ArgumentNullException.ThrowIfNull(document);
         ArgumentNullException.ThrowIfNull(output);
         options ??= EncodeOptions.Default;
-        return ImageIO.EncodeBufferedAsync(output, buffer => JpegEncoder.Encode(ImageIO.RenderFirstPage(document, options.RenderDpi, "JPEG"), buffer, options.Quality, _encoderOptions), cancellationToken);
+        return ImageIO.EncodeBufferedAsync(output, buffer => JpegEncoder.Encode(ImageIO.RenderFirstPage(document, options.RenderDpi, "JPEG"), buffer, options.Quality ?? JpegEncoder.DefaultQuality, _encoderOptions), cancellationToken);
     }
 }

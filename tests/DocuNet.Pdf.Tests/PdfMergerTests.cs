@@ -177,7 +177,7 @@ public sealed class PdfMergerTests
     }
 
     [Fact]
-    public void Annotation_P_Is_Rewritten_And_Stray_Page_And_Catalog_References_Are_Dropped()
+    public void Cross_Page_Links_Are_Remapped_And_Stray_Catalog_References_Are_Dropped()
     {
         byte[] merged = MergeBytes([CrossReferencingPdf(), Fixture("07-xref-stream-pdf15.pdf")]);
 
@@ -188,31 +188,167 @@ public sealed class PdfMergerTests
         Assert.True(result.Catalog.TryGetDictionary("Pages", out PdfDictionary root, result));
         Assert.True(root.TryGetArray("Kids", out PdfArray kids, result));
         Assert.True(kids.TryGetReference(0, out PdfIndirectReference page1Reference));
+        Assert.True(kids.TryGetReference(1, out PdfIndirectReference page2Reference));
 
         Assert.True(page1.TryGetArray("Annots", out PdfArray annots, result));
         Assert.True(annots.TryGetDictionary(0, out PdfDictionary link, result));
         Assert.True(link.TryGetReference("P", out PdfIndirectReference p));
         Assert.Equal(page1Reference, p);
 
-        // The link's destination pointed at another source page: not pulled into this page, and dropped as a whole
-        // rather than left as [null /Fit].
-        Assert.False(link.ContainsKey("Dest"));
+        // The link's destination points at the other source page, which is carried over: it is kept and remapped to
+        // that page's new reference (written after this page), not pulled in as a second copy of the page.
+        Assert.True(link.TryGetArray("Dest", out PdfArray dest, result));
+        Assert.True(dest.TryGetReference(0, out PdfIndirectReference destTarget));
+        Assert.Equal(page2Reference, destTarget);
+        Assert.Same(result.Pages[1].Dictionary, result.Resolve(destTarget));
+        Assert.True(dest.TryGetName(1, out PdfName fit, result) && fit.Is("Fit"));
 
-        // Likewise a /GoTo action to the other page is dropped, while one to the page itself is kept.
+        // Likewise a /GoTo action to the other page, and one to the page itself, are kept with remapped targets.
         Assert.True(annots.TryGetDictionary(1, out PdfDictionary goToOther, result));
-        Assert.False(goToOther.ContainsKey("A"));
+        Assert.True(goToOther.TryGetDictionary("A", out PdfDictionary otherAction, result));
+        Assert.True(otherAction.TryGetArray("D", out PdfArray otherDestination, result));
+        Assert.True(otherDestination.TryGetReference(0, out PdfIndirectReference otherTarget));
+        Assert.Equal(page2Reference, otherTarget);
         Assert.True(annots.TryGetDictionary(2, out PdfDictionary goToSelf, result));
         Assert.True(goToSelf.TryGetDictionary("A", out PdfDictionary action, result));
         Assert.True(action.TryGetArray("D", out PdfArray selfDestination, result));
         Assert.True(selfDestination.TryGetReference(0, out PdfIndirectReference selfTarget));
         Assert.Equal(page1Reference, selfTarget);
 
-        // Stray references from page 2 to page 1 and to the source catalog are dropped.
-        Assert.False(page2.ContainsKey("Neighbour"));
+        // A reference from page 2 to page 1 points at page 1's copy; the one to the source catalog is dropped.
+        Assert.True(page2.TryGetReference("Neighbour", out PdfIndirectReference neighbour));
+        Assert.Equal(page1Reference, neighbour);
         Assert.False(page2.ContainsKey("Root"));
         Assert.Equal(1, CountObjects(result, d => d.IsName("Type", "Catalog")));
         Assert.Equal(1, CountObjects(result, d => d.IsName("Type", "Pages")));
         Assert.Equal(3, CountObjects(result, d => d.IsName("Type", "Page")));
+    }
+
+    [Fact]
+    public void Links_To_Pages_That_Are_Not_Carried_Over_Are_Still_Dropped()
+    {
+        // Page 1 links to an orphan /Type /Page object that is not in the page tree (so it is not merged), with a /Dest
+        // and with a /GoTo action, next to a link to page 1 itself.
+        using var source = new MemoryStream();
+        var writer = new PdfWriter(source);
+        PdfIndirectReference catalog = writer.Allocate();
+        PdfIndirectReference root = writer.Allocate();
+        PdfIndirectReference page1 = writer.Allocate();
+        PdfIndirectReference orphan = writer.WriteObject(D(("Type", N("Page")), ("MediaBox", A(I(0), I(0), I(50), I(50)))));
+        PdfIndirectReference toOrphan = writer.WriteObject(D(
+            ("Type", N("Annot")), ("Subtype", N("Link")), ("Rect", A(I(0), I(0), I(10), I(10))), ("Dest", A(orphan, N("Fit")))));
+        PdfIndirectReference goToOrphan = writer.WriteObject(D(
+            ("Type", N("Annot")), ("Subtype", N("Link")), ("Rect", A(I(10), I(10), I(20), I(20))),
+            ("A", D(("S", N("GoTo")), ("D", A(orphan, N("Fit")))))));
+        PdfIndirectReference toSelf = writer.WriteObject(D(
+            ("Type", N("Annot")), ("Subtype", N("Link")), ("Rect", A(I(20), I(20), I(30), I(30))), ("Dest", A(page1, N("Fit")))));
+        writer.WriteObject(page1, D(
+            ("Type", N("Page")), ("Parent", root), ("MediaBox", A(I(0), I(0), I(100), I(100))),
+            ("Annots", A(toOrphan, goToOrphan, toSelf)), ("Orphan", orphan)));
+        writer.WriteObject(root, D(("Type", N("Pages")), ("Kids", A(page1)), ("Count", I(1))));
+        writer.WriteObject(catalog, D(("Type", N("Catalog")), ("Pages", root)));
+        writer.Finish(catalog);
+
+        using PdfDocument result = PdfDocument.Open(MergeBytes([source.ToArray()]));
+        Assert.Equal(1, result.PageCount);
+        PdfDictionary page = result.Pages[0].Dictionary;
+        Assert.True(page.TryGetArray("Annots", out PdfArray annots, result));
+        Assert.True(annots.TryGetDictionary(0, out PdfDictionary first, result));
+        Assert.False(first.ContainsKey("Dest")); // dropped as a whole, not left as [null /Fit]
+        Assert.True(annots.TryGetDictionary(1, out PdfDictionary second, result));
+        Assert.False(second.ContainsKey("A"));
+        Assert.True(annots.TryGetDictionary(2, out PdfDictionary third, result));
+        Assert.True(third.TryGetArray("Dest", out PdfArray selfDest, result));
+        Assert.True(selfDest.TryGetReference(0, out PdfIndirectReference selfTarget));
+        Assert.Same(page, result.Resolve(selfTarget));
+
+        // The orphan page itself is never copied.
+        Assert.False(page.ContainsKey("Orphan"));
+        Assert.Equal(1, CountObjects(result, d => d.IsName("Type", "Page")));
+    }
+
+    [Fact]
+    public void Next_And_Additional_Actions_To_Pages_That_Are_Not_Carried_Over_Are_Dropped()
+    {
+        using var source = new MemoryStream();
+        var writer = new PdfWriter(source);
+        PdfIndirectReference catalog = writer.Allocate();
+        PdfIndirectReference root = writer.Allocate();
+        PdfIndirectReference page1 = writer.Allocate();
+        PdfIndirectReference orphan = writer.WriteObject(D(("Type", N("Page")), ("MediaBox", A(I(0), I(0), I(50), I(50)))));
+        PdfDictionary ToOrphan() => D(("S", N("GoTo")), ("D", A(orphan, N("Fit"))));
+        PdfDictionary ToSelf() => D(("S", N("GoTo")), ("D", A(page1, N("Fit"))));
+        PdfDictionary Uri() => D(("S", N("URI")), ("URI", new PdfString("https://example.com"u8.ToArray())));
+        PdfDictionary WithNext(PdfDictionary action, PdfObject next) => D([.. action.Select(e => (e.Key, e.Value)), ("Next", next)]);
+        PdfIndirectReference Link(params (string Key, PdfObject Value)[] entries) =>
+            writer.WriteObject(D([("Type", N("Annot")), ("Subtype", N("Link")), ("Rect", A(I(0), I(0), I(10), I(10))), .. entries]));
+
+        PdfIndirectReference[] links =
+        [
+            Link(("A", WithNext(ToSelf(), ToOrphan()))),                                          // 0: single /Next, dropped
+            Link(("A", WithNext(Uri(), ToSelf()))),                                               // 1: single /Next, kept
+            Link(("A", WithNext(ToSelf(), A(ToOrphan(), ToSelf(), writer.WriteObject(ToOrphan()), Uri())))), // 2: array, partly dropped
+            Link(("A", WithNext(ToSelf(), A(ToOrphan(), writer.WriteObject(ToOrphan()))))),           // 3: array, all dropped
+            Link(("A", WithNext(ToSelf(), writer.WriteObject(A(ToSelf(), Uri()))))),                 // 4: indirect array, all kept
+            Link(("AA", D(("E", ToOrphan()), ("X", ToSelf()), ("D", writer.WriteObject(ToOrphan()))))), // 5: /AA, partly dropped
+            Link(("AA", D(("E", ToOrphan())))),                                                    // 6: /AA, all dropped
+            Link(("AA", writer.WriteObject(D(("E", ToSelf()), ("X", Uri()))))),                    // 7: indirect /AA, all kept
+        ];
+        writer.WriteObject(page1, D(
+            ("Type", N("Page")), ("Parent", root), ("MediaBox", A(I(0), I(0), I(100), I(100))),
+            ("Annots", A([.. links])), ("AA", D(("O", ToOrphan()), ("C", WithNext(ToSelf(), ToOrphan()))))));
+        writer.WriteObject(root, D(("Type", N("Pages")), ("Kids", A(page1)), ("Count", I(1))));
+        writer.WriteObject(catalog, D(("Type", N("Catalog")), ("Pages", root)));
+        writer.Finish(catalog);
+
+        using PdfDocument result = PdfDocument.Open(MergeBytes([source.ToArray()]));
+        PdfDictionary page = result.Pages[0].Dictionary;
+        Assert.True(page.TryGetArray("Annots", out PdfArray annots, result));
+        PdfDictionary Annot(int i) => Assert.IsType<PdfDictionary>(result.Resolve(annots[i]));
+        PdfDictionary Action(int i) => Assert.IsType<PdfDictionary>(result.Resolve(Annot(i).Get("A", result)!));
+        void AssertGoToSelf(PdfObject action)
+        {
+            PdfDictionary goTo = Assert.IsType<PdfDictionary>(result.Resolve(action));
+            Assert.True(goTo.IsName("S", "GoTo", result));
+            Assert.True(goTo.TryGetArray("D", out PdfArray destination, result));
+            Assert.True(destination.TryGetReference(0, out PdfIndirectReference target));
+            Assert.Same(page, result.Resolve(target));
+        }
+
+        void AssertUri(PdfObject action) => Assert.True(Assert.IsType<PdfDictionary>(result.Resolve(action)).IsName("S", "URI", result));
+
+        // /Next: a single dropped action is omitted, a kept one is copied.
+        AssertGoToSelf(Action(0));
+        Assert.False(Action(0).ContainsKey("Next"));
+        AssertUri(Action(1));
+        AssertGoToSelf(Action(1).Get("Next", result)!);
+
+        // /Next arrays keep only the actions whose target is carried over, and disappear when none is.
+        Assert.True(Action(2).TryGetArray("Next", out PdfArray partial, result));
+        Assert.Equal(2, partial.Count);
+        AssertGoToSelf(partial[0]);
+        AssertUri(partial[1]);
+        Assert.False(Action(3).ContainsKey("Next"));
+        Assert.True(Action(4).TryGetArray("Next", out PdfArray kept, result));
+        Assert.Equal(2, kept.Count);
+        AssertGoToSelf(kept[0]);
+        AssertUri(kept[1]);
+
+        // /AA keeps only the triggers whose action is carried over, and disappears when none is.
+        Assert.True(Annot(5).TryGetDictionary("AA", out PdfDictionary partialTriggers, result));
+        Assert.Equal(new[] { "X" }, partialTriggers.Keys);
+        AssertGoToSelf(partialTriggers.Get("X", result)!);
+        Assert.False(Annot(6).ContainsKey("AA"));
+        Assert.True(Annot(7).TryGetDictionary("AA", out PdfDictionary keptTriggers, result));
+        Assert.Equal(new[] { "E", "X" }, keptTriggers.Keys.Order());
+        AssertGoToSelf(keptTriggers.Get("E", result)!);
+
+        // The page's own /AA, including a kept trigger whose /Next is dropped.
+        Assert.True(page.TryGetDictionary("AA", out PdfDictionary pageTriggers, result));
+        Assert.Equal(new[] { "C" }, pageTriggers.Keys);
+        AssertGoToSelf(pageTriggers.Get("C", result)!);
+        Assert.False(Assert.IsType<PdfDictionary>(result.Resolve(pageTriggers.Get("C", result)!)).ContainsKey("Next"));
+        Assert.Equal(1, CountObjects(result, d => d.IsName("Type", "Page")));
     }
 
     [Fact]
@@ -234,17 +370,58 @@ public sealed class PdfMergerTests
     }
 
     [Fact]
-    public void Pathologically_Deep_Object_Graphs_Are_Rejected_Without_Overflowing_The_Stack()
+    public async Task Long_Reference_Chains_Do_Not_Count_Against_The_Nesting_Limit()
     {
-        byte[] deep = SinglePagePdf((writer, entries) =>
+        // A /Next chain far longer than MaxCloneDepth: each hop is an indirect reference, copied iteratively.
+        const int Length = 5000;
+        Assert.True(Length > PdfMerger.MaxCloneDepth);
+        byte[] chained = SinglePagePdf((writer, entries) =>
         {
             PdfObject next = PdfNull.Instance;
-            for (int i = 0; i < 1000; i++)
+            for (int i = 0; i < Length; i++)
             {
-                next = writer.WriteObject(D(("Next", next)));
+                next = writer.WriteObject(D(("Index", I(Length - 1 - i)), ("Next", next)));
             }
 
-            entries.Add(("Deep", next));
+            entries.Add(("Chain", next));
+        });
+
+        byte[] merged = MergeBytes([chained]);
+        using var asyncOutput = new MemoryStream();
+        await PdfMerger.MergeAsync([new MemoryStream(chained)], asyncOutput);
+        Assert.Equal(merged, asyncOutput.ToArray());
+
+        using PdfDocument result = PdfDocument.Open(merged);
+        Assert.True(result.Pages[0].Dictionary.TryGetReference("Chain", out PdfIndirectReference node));
+        int count = 0;
+        while (true)
+        {
+            var dictionary = result.Resolve<PdfDictionary>(node)!;
+            Assert.True(dictionary.TryGetInt("Index", out int index));
+            Assert.Equal(count, index);
+            count++;
+            if (!dictionary.TryGetReference("Next", out node))
+            {
+                break;
+            }
+        }
+
+        Assert.Equal(Length, count);
+    }
+
+    [Fact]
+    public void Deeply_Nested_Direct_Objects_Are_Rejected_Without_Overflowing_The_Stack()
+    {
+        // Direct arrays nested deeper than MaxCloneDepth (but within the parser's own limit) inside one object.
+        byte[] deep = SinglePagePdf((writer, entries) =>
+        {
+            PdfObject nested = I(0);
+            for (int i = 0; i < PdfMerger.MaxCloneDepth + 20; i++)
+            {
+                nested = A(nested);
+            }
+
+            entries.Add(("Deep", writer.WriteObject(D(("Value", nested)))));
         });
 
         using var output = new MemoryStream();
@@ -406,8 +583,14 @@ public sealed class PdfMergerTests
         using var partial = new MemoryStream();
         Assert.Throws<ArgumentException>(() => PdfMerger.Merge([new MemoryStream(pdf), partial], partial));
 
-        Assert.Throws<ArgumentException>(() => PdfMerger.Merge([PdfDocument.Open(EmptyPdf())], output));
-        Assert.Throws<ArgumentException>(() => PdfMerger.Merge([new MemoryStream(EmptyPdf())], new MemoryStream()));
+        // Inputs without pages open no output: a merge of only page-less inputs writes nothing at all.
+        Assert.Contains("contain no pages", Assert.Throws<ArgumentException>(() => PdfMerger.Merge([PdfDocument.Open(EmptyPdf())], output)).Message, StringComparison.Ordinal);
+        Assert.Equal(0, output.Length);
+        using var emptyOutput = new MemoryStream();
+        Assert.Equal(
+            "The input PDFs contain no pages. (Parameter 'inputs')",
+            Assert.Throws<ArgumentException>(() => PdfMerger.Merge([new MemoryStream(EmptyPdf()), new MemoryStream(EmptyPdf())], emptyOutput)).Message);
+        Assert.Equal(0, emptyOutput.Length);
 
         Assert.Throws<ArgumentOutOfRangeException>(() => new PdfMergeOptions { MaxPages = 0 });
         Assert.Throws<ArgumentOutOfRangeException>(() => new PdfMergeOptions { MaxInputBytes = -1 });
@@ -608,7 +791,7 @@ public sealed class PdfMergerTests
     }
 
     [Fact]
-    public void Any_Declared_Encrypt_Entry_Is_Rejected_Even_If_It_Does_Not_Resolve()
+    public async Task Any_Declared_Encrypt_Entry_Is_Rejected_Even_If_It_Does_Not_Resolve()
     {
         var pdf = new PdfTestBuilder();
         pdf.Object(1, "<< /Type /Catalog /Pages 2 0 R >>");
@@ -617,8 +800,37 @@ public sealed class PdfMergerTests
         pdf.XrefTable(4, "/Root 1 0 R /Encrypt 99 0 R");
         byte[] bytes = pdf.ToArray();
 
-        Assert.Throws<NotSupportedException>(() => PdfMerger.Merge([new MemoryStream(bytes)], new MemoryStream()));
-        Assert.Throws<NotSupportedException>(() => PdfMerger.Merge([PdfDocument.Open(bytes)], new MemoryStream()));
+        // The first input is opened and validated before the writer exists: a rejected first input writes nothing,
+        // not even the %PDF- header.
+        using var output = new MemoryStream();
+        Assert.Throws<NotSupportedException>(() => PdfMerger.Merge([new MemoryStream(bytes)], output));
+        Assert.Equal(0, output.Length);
+        using var asyncOutput = new MemoryStream();
+        await Assert.ThrowsAsync<NotSupportedException>(() => PdfMerger.MergeAsync([new MemoryStream(bytes)], asyncOutput));
+        Assert.Equal(0, asyncOutput.Length);
+
+        // Encrypted documents cannot even be opened, so they never reach the merger.
+        Assert.Throws<NotSupportedException>(() => PdfDocument.Open(bytes));
+    }
+
+    [Fact]
+    public void A_Rejected_First_Input_Writes_Nothing()
+    {
+        byte[] valid = Fixture("07-xref-stream-pdf15.pdf");
+        byte[] notPdf = TestHelpers.Latin1("this is not a PDF file at all");
+        byte[] layered = OptionalContentPdf("/BaseState /OFF");
+
+        using var garbage = new MemoryStream();
+        Assert.Throws<PdfParseException>(() => PdfMerger.Merge([new MemoryStream(notPdf), new MemoryStream(valid)], garbage));
+        Assert.Equal(0, garbage.Length);
+
+        using var unsupported = new MemoryStream();
+        Assert.Throws<NotSupportedException>(() => PdfMerger.Merge([new MemoryStream(layered), new MemoryStream(valid)], unsupported));
+        Assert.Equal(0, unsupported.Length);
+
+        using var tooLarge = new MemoryStream();
+        Assert.Throws<ImageCodecException>(() => PdfMerger.Merge([new MemoryStream(valid)], tooLarge, new PdfMergeOptions { MaxInputBytes = 10 }));
+        Assert.Equal(0, tooLarge.Length);
     }
 
     [Theory]

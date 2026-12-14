@@ -4,6 +4,8 @@
     <IsAotCompatible>true</IsAotCompatible>
     <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
     <EnableAotAnalyzer>true</EnableAotAnalyzer>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <Description>Pure managed, Native AOT-compatible PDF parser, writer, lossless merger, image extractor and 2D software renderer for DocuNet, with a PdfCodec for PDF/image conversion.</Description>
   </PropertyGroup>
 
   <ItemGroup>

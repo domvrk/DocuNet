@@ -50,7 +50,7 @@ public sealed class PdfGenerationTests
         byte[] pdf = new PdfDocumentBuilder()
             .AddTextPage("Test PDF Page 1")
             .AddTextPage("Test PDF Page 2")
-            .ToByteArray();
+            .ToArray();
 
         string raw = Encoding.Latin1.GetString(pdf);
         Assert.StartsWith("%PDF-1.4", raw, StringComparison.Ordinal);
@@ -91,7 +91,7 @@ public sealed class PdfGenerationTests
     [Fact]
     public void Two_Text_Pages_Render_Dark_Text_In_The_Top_Left_Margin_And_Differ()
     {
-        byte[] pdf = new PdfDocumentBuilder().AddTextPage("Test PDF Page 1").AddTextPage("Test PDF Page 2").ToByteArray();
+        byte[] pdf = new PdfDocumentBuilder().AddTextPage("Test PDF Page 1").AddTextPage("Test PDF Page 2").ToArray();
         PdfDocument document = OpenStrict(pdf);
 
         RasterImage first = RenderStrict(document.Pages[0]);
@@ -134,10 +134,10 @@ public sealed class PdfGenerationTests
     }
 
     [Fact]
-    public void ToByteArray_Equals_ToArray_And_Output_Is_Deterministic()
+    public void ToArray_Output_Is_Deterministic()
     {
         static PdfDocumentBuilder Build() => new PdfDocumentBuilder().AddTextPage("Hello").AddPage(p => p.DrawRectangle(10, 10, 50, 50, HalfRed));
-        Assert.Equal(Build().ToArray(), Build().ToByteArray());
+        Assert.Equal(Build().ToArray(), Build().ToArray());
     }
 
     [Fact]

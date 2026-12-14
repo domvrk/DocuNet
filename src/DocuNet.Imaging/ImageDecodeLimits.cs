@@ -14,19 +14,64 @@ public sealed record ImageDecodeLimits
     public static readonly ImageDecodeLimits Default = new();
 
     /// <summary>Largest accepted image width in pixels.</summary>
-    public int MaxWidth { get; init; } = 65_535;
+    /// <exception cref="ArgumentOutOfRangeException">The value is zero or negative.</exception>
+    public int MaxWidth
+    {
+        get => _maxWidth;
+        init
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(value);
+            _maxWidth = value;
+        }
+    }
 
     /// <summary>Largest accepted image height in pixels.</summary>
-    public int MaxHeight { get; init; } = 65_535;
+    /// <exception cref="ArgumentOutOfRangeException">The value is zero or negative.</exception>
+    public int MaxHeight
+    {
+        get => _maxHeight;
+        init
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(value);
+            _maxHeight = value;
+        }
+    }
 
     /// <summary>
     /// Largest single decoded buffer in bytes: both the final pixel buffer and any intermediate
     /// buffer (e.g. decompressed scanlines, JPEG component planes) must fit in this budget.
     /// </summary>
-    public long MaxPixelBufferBytes { get; init; } = 128L * 1024 * 1024;
+    /// <exception cref="ArgumentOutOfRangeException">The value is zero or negative.</exception>
+    public long MaxPixelBufferBytes
+    {
+        get => _maxPixelBufferBytes;
+        init
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(value);
+            _maxPixelBufferBytes = value;
+        }
+    }
 
-    /// <summary>Largest total of all decoded page buffers in one document (multi-page TIFF).</summary>
-    public long MaxTotalPixelBytes { get; init; } = 512L * 1024 * 1024;
+    /// <summary>
+    /// Largest total pixel-buffer bytes allowed for a single decoded or rendered page (across all buffers allocated
+    /// while rendering or extracting images from a PDF page, or the decoded buffer of a single TIFF page), in bytes;
+    /// defaults to 512 MiB.
+    /// </summary>
+    /// <remarks>
+    /// Because multi-page TIFF and PDF pages are decoded lazily one at a time and released after use, this budget is
+    /// enforced per page rather than summed across every page in a document, so large multi-page scans stream with
+    /// memory bounded by one page. Total page count is bounded separately by <see cref="MaxPages"/>.
+    /// </remarks>
+    /// <exception cref="ArgumentOutOfRangeException">The value is zero or negative.</exception>
+    public long MaxTotalPixelBytes
+    {
+        get => _maxTotalPixelBytes;
+        init
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(value);
+            _maxTotalPixelBytes = value;
+        }
+    }
 
     /// <summary>
     /// Largest accepted encoded input, in bytes (zero accepts only empty inputs). Inputs that are buffered whole (PNG,
@@ -43,8 +88,17 @@ public sealed record ImageDecodeLimits
         }
     }
 
-    /// <summary>Largest number of pages (TIFF IFDs) followed in one file.</summary>
-    public int MaxPages { get; init; } = 10_000;
+    /// <summary>Largest number of pages (TIFF IFDs, PDF pages) followed in one file.</summary>
+    /// <exception cref="ArgumentOutOfRangeException">The value is zero or negative.</exception>
+    public int MaxPages
+    {
+        get => _maxPages;
+        init
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(value);
+            _maxPages = value;
+        }
+    }
 
     /// <summary>
     /// Largest embedded ICC color profile accepted, in bytes (after decompression); defaults to 4 MiB. A larger
@@ -78,6 +132,11 @@ public sealed record ImageDecodeLimits
         }
     }
 
+    private readonly int _maxWidth = 65_535;
+    private readonly int _maxHeight = 65_535;
+    private readonly long _maxPixelBufferBytes = 128L * 1024 * 1024;
+    private readonly long _maxTotalPixelBytes = 512L * 1024 * 1024;
+    private readonly int _maxPages = 10_000;
     private readonly long _maxInputBytes = 256L * 1024 * 1024;
     private readonly int _maxIccProfileBytes = 4 * 1024 * 1024;
     private readonly long _maxTotalIccProfileBytes = 16L * 1024 * 1024;

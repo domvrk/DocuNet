@@ -1,6 +1,7 @@
 using DocuNet.Core.Imaging;
 using DocuNet.Imaging;
 using DocuNet.Pdf.Filters;
+using DocuNet.Pdf.Objects;
 using DocuNet.Pdf.Parsing;
 
 namespace DocuNet.Pdf.Rendering;
@@ -153,6 +154,13 @@ internal static class PdfPageRenderer
         long canvasPixels,
         RenderCache cache)
     {
+        // Image and form XObjects are both named in the page's /XObject resources: without any, no image XObject can
+        // be painted, so text-only and vector-only pages skip the probe pass entirely.
+        if (!HasXObjects(page))
+        {
+            return null;
+        }
+
         var probe = new ProbeDevice();
         var context = new RenderContext(cache, probe, new RenderBudget(limits, canvasPixels));
         new ContentInterpreter(context, page.Resources, new GraphicsState(), formDepth: 0).Run(content);
@@ -193,8 +201,21 @@ internal static class PdfPageRenderer
                 $"PDF: the {decoded.Width}x{decoded.Height} page image of {outputBytes} bytes exceeds the {limits.MaxTotalPixelBytes} byte total pixel limit");
         }
 
-        return Native(decoded, box);
+        // A degenerate (tiny but positive) page box can imply a non-finite DPI: render such a page normally instead.
+        double dpiX = decoded.Width * 72.0 / box.Width;
+        double dpiY = decoded.Height * 72.0 / box.Height;
+        if (!double.IsFinite(dpiX) || dpiX <= 0 || !double.IsFinite(dpiY) || dpiY <= 0)
+        {
+            return null;
+        }
+
+        // Tag the freshly decoded (so owned) full-page image with the DPI implied by the page size, without copying it.
+        return decoded.WithResolutionSharingBuffer(dpiX, dpiY);
     }
+
+    /// <summary>True when the page's resources name at least one XObject.</summary>
+    private static bool HasXObjects(PdfPage page) =>
+        page.Resources.TryGetDictionary("XObject", out PdfDictionary xobjects, page.Document) && xobjects.Count > 0;
 
     /// <summary>
     /// True for an error that skips just the element that raised it: malformed syntax or stream data in any mode, and
@@ -210,13 +231,10 @@ internal static class PdfPageRenderer
 
     /// <summary>True when the image's unit square maps exactly (upright, unflipped) onto <paramref name="box"/>.</summary>
     private static bool CoversBox(PdfMatrix m, PdfRectangle box) =>
-        Math.Abs(m.B) < Tolerance && Math.Abs(m.C) < Tolerance
+        m.A > 0 && m.D > 0
+        && Math.Abs(m.B) < Tolerance && Math.Abs(m.C) < Tolerance
         && Math.Abs(m.A - box.Width) < Tolerance && Math.Abs(m.D - box.Height) < Tolerance
         && Math.Abs(m.E - box.Left) < Tolerance && Math.Abs(m.F - box.Bottom) < Tolerance;
-
-    /// <summary>Tags a freshly decoded (so owned) full-page image with the DPI implied by the page size, without copying it.</summary>
-    private static RasterImage Native(RasterImage image, PdfRectangle box) =>
-        image.WithResolutionSharingBuffer(image.Width * 72.0 / box.Width, image.Height * 72.0 / box.Height);
 
     private static RasterImage Composite(
         PdfPage page,

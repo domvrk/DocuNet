@@ -80,6 +80,10 @@ internal sealed class JpegDecoder
     /// Leniency covers only the entropy-coded data. The headers (SOF, DQT, DHT, SOS) are validated as strictly as
     /// ever, and every <see cref="ImageDecodeLimits"/> budget is enforced before anything is allocated.
     /// </remarks>
+    /// <param name="data">The complete JPEG file.</param>
+    /// <param name="limits">Decode budgets.</param>
+    /// <param name="colorTransform">An explicit Adobe color transform (0 or 1) overriding the file's, or null.</param>
+    /// <param name="lenient">True to keep the MCUs decoded before damaged entropy-coded data.</param>
     /// <param name="recovery">Describes what was recovered from, or null when the data was intact.</param>
     internal static RasterImage Decode(byte[] data, ImageDecodeLimits limits, int? colorTransform, bool lenient, out string? recovery)
     {

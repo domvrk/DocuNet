@@ -14,27 +14,73 @@ public sealed class CodecRegistry
     private readonly Dictionary<DocumentFormat, IFormatCodec> _byFormat = [];
     private readonly Dictionary<string, IFormatCodec> _byExtension = new(StringComparer.OrdinalIgnoreCase);
 
+    // The registered codecs, least recently registered first: extension lookups resolve to the latest claimant.
+    private readonly List<IFormatCodec> _registrationOrder = [];
+
+    /// <summary>The registered codecs, at most one per <see cref="DocumentFormat"/>, in registration order (the order format sniffing tries them in).</summary>
     public IReadOnlyList<IFormatCodec> Codecs => _codecs;
 
+    /// <summary>
+    /// Registers <paramref name="codec"/> for its <see cref="IFormatCodec.Format"/> and file extensions.
+    /// </summary>
+    /// <remarks>
+    /// Registering a codec for a format that already has one replaces the earlier codec everywhere: it keeps the
+    /// earlier codec's position in <see cref="Codecs"/> (and so in format sniffing), and is used for decoding, encoding
+    /// and extension lookups alike. An extension the replaced codec claimed falls back to the most recently registered
+    /// other codec that claims it, or is removed when none does.
+    /// </remarks>
+    /// <param name="codec">The codec to register.</param>
+    /// <returns>This registry, for chaining.</returns>
     public CodecRegistry Register(IFormatCodec codec)
     {
         ArgumentNullException.ThrowIfNull(codec);
 
-        _codecs.Add(codec);
-        _byFormat[codec.Format] = codec;
+        if (_byFormat.TryGetValue(codec.Format, out IFormatCodec? previous))
+        {
+            // By reference: a codec's own Equals must not make the lookup hit another registered codec.
+            _codecs[_codecs.FindIndex(c => ReferenceEquals(c, previous))] = codec;
+            _registrationOrder.RemoveAt(_registrationOrder.FindIndex(c => ReferenceEquals(c, previous)));
+            _registrationOrder.Add(codec);
+            _byFormat[codec.Format] = codec;
 
+            // Rebuilt from scratch, so an extension the replaced codec had taken over falls back to the most recently
+            // registered remaining codec that claims it.
+            _byExtension.Clear();
+            foreach (IFormatCodec registered in _registrationOrder)
+            {
+                AddExtensions(registered);
+            }
+
+            return this;
+        }
+
+        _codecs.Add(codec);
+        _registrationOrder.Add(codec);
+        _byFormat[codec.Format] = codec;
+        AddExtensions(codec);
+        return this;
+    }
+
+    private void AddExtensions(IFormatCodec codec)
+    {
         foreach (string ext in codec.FileExtensions)
         {
             string normalized = ext.StartsWith('.') ? ext : "." + ext;
             _byExtension[normalized] = codec;
         }
-
-        return this;
     }
 
+    /// <summary>Looks up the codec registered for <paramref name="format"/>.</summary>
+    /// <param name="format">The format.</param>
+    /// <param name="codec">The codec, when one is registered.</param>
+    /// <returns>True when a codec is registered for <paramref name="format"/>.</returns>
     public bool TryGetCodec(DocumentFormat format, out IFormatCodec codec) =>
         _byFormat.TryGetValue(format, out codec!);
 
+    /// <summary>Looks up a codec by file extension (case-insensitive), given a path or an extension with or without its dot.</summary>
+    /// <param name="filePathOrExtension">A file path (<c>scan.tif</c>) or extension (<c>.tif</c> or <c>tif</c>).</param>
+    /// <param name="codec">The codec, when one is registered for the extension.</param>
+    /// <returns>True when a codec is registered for the extension.</returns>
     public bool TryGetCodecByExtension(string filePathOrExtension, out IFormatCodec codec)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(filePathOrExtension);

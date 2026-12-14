@@ -4,6 +4,8 @@
     <IsAotCompatible>true</IsAotCompatible>
     <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
     <EnableAotAnalyzer>true</EnableAotAnalyzer>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <Description>Pure managed, Native AOT-compatible PNG, JPEG, multi-page TIFF (incl. CCITT Group 4), BMP codecs and ICC Matrix/TRC to sRGB color conversion for DocuNet.</Description>
   </PropertyGroup>
 
   <ItemGroup>

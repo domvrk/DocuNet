@@ -1,0 +1,190 @@
+using DocuNet.Core.Codecs;
+using DocuNet.Core.Documents;
+using DocuNet.Core.Imaging;
+using DocuNet.Imaging;
+using DocuNet.Pdf;
+using DocuNet.Pdf.Writing;
+
+// Native AOT smoke test: every public entry point used here must work after ahead-of-time compilation and trimming.
+// Exits with 0 when every check passes, 1 otherwise.
+var failures = new List<string>();
+CodecRegistry registry = new CodecRegistry().RegisterDefaultImageCodecs().RegisterPdfCodec();
+
+Check("registry has the five built-in codecs", () =>
+    Require(registry.Codecs.Count == 5, $"{registry.Codecs.Count} codecs registered"));
+
+RasterImage rgb = Gradient(64, 48, PixelFormat.Rgb24);
+RasterImage rgba = Gradient(40, 30, PixelFormat.Rgba32);
+
+foreach (DocumentFormat format in new[] { DocumentFormat.Png, DocumentFormat.Jpeg, DocumentFormat.Tiff, DocumentFormat.Bmp })
+{
+    Check($"{format} encode/decode round trip", () =>
+    {
+        byte[] encoded = Encode(Document.FromRaster(rgb), format);
+        Require(registry.DetectFormat(encoded.AsSpan(0, Math.Min(16, encoded.Length))) == format, "format not detected");
+        using Document decoded = registry.Decode(new MemoryStream(encoded));
+        RasterImage page = decoded.Pages[0].RenderToRaster();
+        Require(page.Width == rgb.Width && page.Height == rgb.Height, $"decoded {page.Width}x{page.Height}");
+        if (format != DocumentFormat.Jpeg)
+        {
+            Require(page.ConvertTo(PixelFormat.Rgb24).ReadOnlyData.SequenceEqual(rgb.ReadOnlyData), "lossless pixels differ");
+        }
+    });
+}
+
+Check("PNG keeps alpha", () =>
+{
+    using Document decoded = registry.Decode(new MemoryStream(Encode(Document.FromRaster(rgba), DocumentFormat.Png)));
+    RasterImage page = decoded.Pages[0].RenderToRaster();
+    Require(page.GetPixel(5, 7) == rgba.GetPixel(5, 7), "alpha pixel differs");
+});
+
+Check("multi-page TIFF", () =>
+{
+    var document = new Document([DocumentPage.FromRaster(rgb), DocumentPage.FromRaster(rgba), DocumentPage.FromRaster(rgb.ConvertTo(PixelFormat.Mono1))]);
+    using Document decoded = registry.Decode(new MemoryStream(Encode(document, DocumentFormat.Tiff)));
+    Require(decoded.PageCount == 3, $"{decoded.PageCount} pages");
+    Require(decoded.Pages[1].RenderToRaster().Width == rgba.Width, "page 2 size");
+});
+
+byte[] generated = [];
+Check("PdfDocumentBuilder text, vector and image pages", () =>
+{
+    generated = new PdfDocumentBuilder { Title = "AOT smoke test" }
+        .AddTextPage("Hello from Native AOT")
+        .AddPage(page => page
+            .DrawText("Report", 72, page.Height - 72, fontSize: 24, font: PdfStandardFont.HelveticaBold)
+            .DrawRectangle(72, 400, 200, 80, fillColor: new RgbaColor(0, 102, 204, 128), strokeColor: RgbaColor.Black)
+            .DrawImage(rgba, 300, 400, 100, 75))
+        .AddImagePage(rgb)
+        .ToArray();
+    Require(generated.AsSpan().StartsWith("%PDF-"u8), "no PDF header");
+});
+
+Check("PdfDocument open, extract and render", () =>
+{
+    using PdfDocument pdf = PdfDocument.Open(new MemoryStream(generated));
+    Require(pdf.PageCount == 3, $"{pdf.PageCount} pages");
+    RasterImage page1 = pdf.Pages[0].Render(dpi: 72);
+    Require(page1.Width == 612 && page1.Height == 792, $"page 1 rendered {page1.Width}x{page1.Height}");
+    Require(CountDark(page1) > 0, "no text was drawn");
+    Require(pdf.Pages[2].ExtractImages().Count == 1, "image page has no image");
+    RasterImage native = pdf.Pages[2].Render(dpi: 300);
+    Require(native.Width == rgb.Width && native.Height == rgb.Height, "full-page image did not pass through losslessly");
+});
+
+Check("PdfDocument streaming open", () =>
+{
+    using PdfDocument pdf = PdfDocument.OpenStreaming(new MemoryStream(generated), PdfOpenOptions.LenientMode, maxInputBytes: 64L << 20);
+    Require(pdf.Pages[1].Render(dpi: 36).Width == 306, "streaming render size");
+});
+
+Check("PdfMerger sync and async", () =>
+{
+    byte[] second = new PdfDocumentBuilder().AddTextPage("Appendix").ToArray();
+    using var merged = new MemoryStream();
+    PdfMerger.Merge([new MemoryStream(generated), new MemoryStream(second)], merged, new PdfMergeOptions { Title = "Merged" });
+    using PdfDocument result = PdfDocument.Open(merged.ToArray());
+    Require(result.PageCount == 4, $"{result.PageCount} merged pages");
+
+    using var mergedAsync = new MemoryStream();
+    PdfMerger.MergeAsync([new MemoryStream(generated), new MemoryStream(second)], mergedAsync, new PdfMergeOptions { Title = "Merged" })
+        .GetAwaiter().GetResult();
+    Require(mergedAsync.ToArray().AsSpan().SequenceEqual(merged.ToArray()), "async merge differs from sync merge");
+});
+
+Check("PDF <-> image conversion through the registry", () =>
+{
+    using var pdfOut = new MemoryStream();
+    registry.Convert(new MemoryStream(Encode(Document.FromRaster(rgb), DocumentFormat.Tiff)), pdfOut, DocumentFormat.Pdf);
+    using var pngOut = new MemoryStream();
+    registry.Convert(new MemoryStream(generated), pngOut, DocumentFormat.Png,
+        new DecodeOptions { StartPage = 0, PageCount = 1 }, new EncodeOptions { RenderDpi = 50 });
+    using Document png = registry.Decode(new MemoryStream(pngOut.ToArray()));
+    RasterImage page = png.Pages[0].RenderToRaster();
+    Require(page.Width == 425 && page.Height == 550, $"PDF -> PNG gave {page.Width}x{page.Height}");
+
+    using var tiffOut = new MemoryStream();
+    registry.ConvertAsync(new MemoryStream(generated), tiffOut, DocumentFormat.Tiff, encodeOptions: new EncodeOptions { RenderDpi = 30 })
+        .GetAwaiter().GetResult();
+    using Document tiff = registry.Decode(new MemoryStream(tiffOut.ToArray()));
+    Require(tiff.PageCount == 3, $"PDF -> TIFF gave {tiff.PageCount} pages");
+});
+
+Check("limits are enforced", () =>
+{
+    try
+    {
+        PdfDocument.Open(new MemoryStream(generated), maxInputBytes: 10).Dispose();
+        Require(false, "the input limit was not enforced");
+    }
+    catch (ImageCodecException ex) when (ex.IsLimitExceeded)
+    {
+        // expected
+    }
+});
+
+foreach (string failure in failures)
+{
+    await Console.Error.WriteLineAsync($"FAIL: {failure}");
+}
+
+await Console.Out.WriteLineAsync(failures.Count == 0 ? "AOT smoke test passed." : $"AOT smoke test failed: {failures.Count} check(s).");
+return failures.Count == 0 ? 0 : 1;
+
+void Check(string name, Action check)
+{
+    try
+    {
+        check();
+        Console.WriteLine($"ok   {name}");
+    }
+    catch (Exception ex)
+    {
+        failures.Add($"{name}: {ex.GetType().Name}: {ex.Message}");
+    }
+}
+
+byte[] Encode(Document document, DocumentFormat format)
+{
+    using var output = new MemoryStream();
+    registry.Encode(document, format, output);
+    return output.ToArray();
+}
+
+static void Require(bool condition, string message)
+{
+    if (!condition)
+    {
+        throw new InvalidOperationException(message);
+    }
+}
+
+static RasterImage Gradient(int width, int height, PixelFormat format)
+{
+    var image = new RasterImage(width, height, format, 96, 96);
+    for (int y = 0; y < height; y++)
+    {
+        for (int x = 0; x < width; x++)
+        {
+            image.SetPixel(x, y, new RgbaColor((byte)(x * 255 / width), (byte)(y * 255 / height), (byte)((x + y) * 7), (byte)(255 - (x * 3))));
+        }
+    }
+
+    return image;
+}
+
+static int CountDark(RasterImage image)
+{
+    int count = 0;
+    for (int y = 0; y < image.Height; y++)
+    {
+        for (int x = 0; x < image.Width; x++)
+        {
+            RgbaColor c = image.GetPixel(x, y);
+            count += c.R < 128 && c.G < 128 && c.B < 128 ? 1 : 0;
+        }
+    }
+
+    return count;
+}

@@ -133,7 +133,7 @@ public sealed class PdfDocumentBuilder
     /// byte[] pdf = new PdfDocumentBuilder()
     ///     .AddTextPage("Test PDF Page 1")
     ///     .AddTextPage("Test PDF Page 2")
-    ///     .ToByteArray();
+    ///     .ToArray();
     /// </code>
     /// </example>
     /// <param name="text">The text; line breaks start new lines and blank lines are kept.</param>
@@ -397,9 +397,6 @@ public sealed class PdfDocumentBuilder
         Save(buffer);
         return buffer.ToArray();
     }
-
-    /// <summary>Returns the document as a byte array (same as <see cref="ToArray"/>).</summary>
-    public byte[] ToByteArray() => ToArray();
 
     /// <summary>
     /// Encodes <paramref name="image"/> as an image XObject (with <c>/SMask</c> for alpha and an ICC profile when it
