@@ -194,7 +194,7 @@ public sealed class ImagingFuzzTests
         try
         {
             using var input = new MemoryStream(data);
-            Document document = codec.Decode(input);
+            using Document document = codec.Decode(input);
             foreach (DocumentPage page in document.Pages)
             {
                 RasterImage image = page.RenderToRaster();

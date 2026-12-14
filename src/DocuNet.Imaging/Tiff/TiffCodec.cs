@@ -1,6 +1,5 @@
 using DocuNet.Core.Codecs;
 using DocuNet.Core.Documents;
-using DocuNet.Imaging.Internal;
 
 namespace DocuNet.Imaging.Tiff;
 
@@ -58,11 +57,26 @@ public sealed class TiffCodec : IFormatCodec
         header.StartsWith("II*\0"u8) || header.StartsWith("MM\0*"u8);
 
     /// <inheritdoc />
+    /// <remarks>
+    /// <para>
+    /// The header, the IFD chain and the structure of every requested page are validated (and the pixel budgets
+    /// charged) here; each page's strips are read and decompressed only when the page is rendered, so a conversion
+    /// holds one page's pixels at a time. Corrupt compressed strip data is therefore reported by
+    /// <see cref="DocumentPage.RenderToRaster"/>, not by this method.
+    /// </para>
+    /// <para>
+    /// A seekable <paramref name="input"/> is read in place, starting at its current position: it must stay open
+    /// until the returned document is disposed, and it is not disposed with the document. A non-seekable input is
+    /// copied first, into memory up to 4 MiB and into a temporary file (deleted on close) beyond that; that copy is
+    /// owned by the document. Dispose the document to release it; rendering a page afterwards throws
+    /// <see cref="ObjectDisposedException"/>.
+    /// </para>
+    /// </remarks>
     /// <exception cref="ImageCodecException">The data is not a supported TIFF, or exceeds the decode limits.</exception>
     public Document Decode(Stream input, DecodeOptions? options = null)
     {
-        byte[] data = ImageIO.ReadAll(input, _limits, "TIFF");
-        return TiffDecoder.Decode(data, options ?? DecodeOptions.Default, _limits);
+        ArgumentNullException.ThrowIfNull(input);
+        return TiffDecoder.Decode(input, options ?? DecodeOptions.Default, _limits);
     }
 
     /// <inheritdoc />

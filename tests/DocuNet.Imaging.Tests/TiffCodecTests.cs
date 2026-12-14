@@ -304,17 +304,17 @@ public sealed class TiffCodecTests
     public void Rejects_Compressed_Strips_That_Do_Not_Decode_To_The_Exact_Size()
     {
         // LZW: "7777" encodes as 7, 258 ("77"), 7, so a 2-byte strip would need to clip the string 258.
-        AssertRejected(GrayPage(2, 1, LzwEncode([7, 7, 7, 7]), 5), "LZW");
+        AssertRejectedOnRender(GrayPage(2, 1, LzwEncode([7, 7, 7, 7]), 5), "LZW");
         Assert.Equal([7, 7, 7, 7], DecodeSingle(_codec, TiffTestWriter.Write(false, GrayPage(4, 1, LzwEncode([7, 7, 7, 7]), 5))).ReadOnlyData.ToArray());
 
         // PackBits: a literal longer than the remaining input, and a run crossing from row 0 into row 1.
-        AssertRejected(GrayPage(6, 1, [5, 1, 2], 32773), "remaining data");
-        AssertRejected(GrayPage(2, 2, [0xFD, 9], 32773), "row boundary");
-        AssertRejected(GrayPage(2, 1, [0xFF], 32773), "value byte");
+        AssertRejectedOnRender(GrayPage(6, 1, [5, 1, 2], 32773), "remaining data");
+        AssertRejectedOnRender(GrayPage(2, 2, [0xFD, 9], 32773), "row boundary");
+        AssertRejectedOnRender(GrayPage(2, 1, [0xFF], 32773), "value byte");
 
         // Deflate: overlong output, missing Adler-32 trailer.
-        AssertRejected(GrayPage(2, 1, Zlib([1, 2, 3]), 8), "more data");
-        AssertRejected(GrayPage(2, 1, Zlib([1, 2])[..^4], 8), "TIFF");
+        AssertRejectedOnRender(GrayPage(2, 1, Zlib([1, 2, 3]), 8), "more data");
+        AssertRejectedOnRender(GrayPage(2, 1, Zlib([1, 2])[..^4], 8), "TIFF");
     }
 
     [Fact]
@@ -534,19 +534,19 @@ public sealed class TiffCodecTests
         AssertRejected(Replace(Fax(), 258, Short, 8), "CCITT Group 4 needs");
         AssertRejected(Replace(Fax(), 262, Short, 3), "CCITT Group 4 needs");
         AssertRejected(Replace(Fax(), 259, Short, 3), "Group 3");
-        AssertRejected(new TiffTestPage { Strips = [strip[..2]] } // cut mid-row or at a row end: either way rejected
+        AssertRejectedOnRender(new TiffTestPage { Strips = [strip[..2]] } // cut mid-row or at a row end: either way rejected
             .Field(256, Long, 16).Field(257, Long, 4).Field(258, Short, 1).Field(259, Short, 4).Field(262, Short, 0), "TIFF");
-        AssertRejected(new TiffTestPage { Strips = [[0x02, 0x13, 0x37, 0x00]] }
+        AssertRejectedOnRender(new TiffTestPage { Strips = [[0x02, 0x13, 0x37, 0x00]] }
             .Field(256, Long, 16).Field(257, Long, 4).Field(258, Short, 1).Field(259, Short, 4).Field(262, Short, 0), "CCITT");
 
         // A stream that runs out of data before the strip's rows, without EOFB, is a truncated strip.
         byte[] twoRows = CcittGroup4.Encode(Pattern(16, 2, PixelFormat.Mono1), new CcittGroup4Options { EndOfBlock = false });
-        AssertRejected(new TiffTestPage { Strips = [twoRows] }
+        AssertRejectedOnRender(new TiffTestPage { Strips = [twoRows] }
             .Field(256, Long, 16).Field(257, Long, 4).Field(258, Short, 1).Field(259, Short, 4).Field(262, Short, 0), "truncated");
 
         // ... and so is one cut in the middle of the EOFB marker.
         byte[] withEofb = CcittGroup4.Encode(Pattern(16, 2, PixelFormat.Mono1));
-        AssertRejected(new TiffTestPage { Strips = [withEofb[..^2]] }
+        AssertRejectedOnRender(new TiffTestPage { Strips = [withEofb[..^2]] }
             .Field(256, Long, 16).Field(257, Long, 4).Field(258, Short, 1).Field(259, Short, 4).Field(262, Short, 0), "TIFF");
     }
 
@@ -647,9 +647,22 @@ public sealed class TiffCodecTests
         throw new Xunit.Sdk.XunitException($"tag {tag} not found");
     }
 
+    /// <summary>Asserts that the file is rejected by <c>Decode</c> itself (header, IFD or page structure errors).</summary>
     private void AssertRejected(TiffTestPage page, string messagePart)
     {
         var ex = Assert.Throws<ImageCodecException>(() => Decode(_codec, TiffTestWriter.Write(false, page)));
+        Assert.Contains(messagePart, ex.Message);
+    }
+
+    /// <summary>
+    /// Asserts that the file's structure is accepted by <c>Decode</c> but its compressed strip data is rejected when the
+    /// page is rendered: TIFF pages are decoded lazily, so corrupt pixel data surfaces from <c>RenderToRaster</c>.
+    /// </summary>
+    private void AssertRejectedOnRender(TiffTestPage page, string messagePart)
+    {
+        using Document document = Decode(_codec, TiffTestWriter.Write(false, page));
+        DocumentPage single = Assert.Single(document.Pages);
+        var ex = Assert.Throws<ImageCodecException>(() => single.RenderToRaster());
         Assert.Contains(messagePart, ex.Message);
     }
 

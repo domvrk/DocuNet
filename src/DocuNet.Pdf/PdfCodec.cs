@@ -21,7 +21,9 @@ namespace DocuNet.Pdf;
 /// </para>
 /// <para>
 /// Encoding: raster pages are embedded as they are; vector pages are rendered at
-/// <see cref="EncodeOptions.RenderDpi"/> first. Each page keeps its physical size.
+/// <see cref="EncodeOptions.RenderDpi"/> first. Each page keeps its physical size. Pages are rendered, encoded and
+/// written one at a time through a forward-only writer, so the output stream need not be seekable and memory use is
+/// bounded by one page; if a page fails to render, the output holds an incomplete PDF.
 /// </para>
 /// </remarks>
 public sealed class PdfCodec : IFormatCodec
@@ -135,14 +137,10 @@ public sealed class PdfCodec : IFormatCodec
             ? _imageOptions with { JpegQuality = options.Quality }
             : _imageOptions;
 
-        var builder = new PdfDocumentBuilder();
-        foreach (DocumentPage page in document.Pages)
-        {
-            RasterImage image = page.RenderToRaster(options.RenderDpi);
-            builder.AddImagePage(image, imageOptions);
-        }
-
-        builder.Save(output);
+        // Pages are rendered, encoded and written one at a time, so only one page's pixels and encoded image are alive
+        // at once (lazily decoded sources such as TIFF never hold more than that); the output need not be seekable.
+        double dpi = options.RenderDpi;
+        new PdfDocumentBuilder().StreamImagePages(output, document.Pages, dpi, imageOptions);
     }
 
     private DocumentPage CreatePage(PdfPage page)

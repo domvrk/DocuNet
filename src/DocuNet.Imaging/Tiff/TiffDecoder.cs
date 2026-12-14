@@ -7,7 +7,7 @@ using DocuNet.Imaging.Internal;
 
 namespace DocuNet.Imaging.Tiff;
 
-/// <summary>Decodes a (multi-page) baseline TIFF held in memory.</summary>
+/// <summary>Decodes a (multi-page) baseline TIFF read through a <see cref="TiffByteSource"/>.</summary>
 /// <remarks>
 /// <para>File layout (TIFF 6.0 §2):</para>
 /// <code>
@@ -19,17 +19,28 @@ namespace DocuNet.Imaging.Tiff;
 /// <c>RowsPerStrip</c> rows, each compressed separately and located by <c>StripOffsets</c>/<c>StripByteCounts</c>.
 /// With <c>PlanarConfiguration</c> 2 every sample (R, G, B, ...) has its own set of strips.
 /// </para>
+/// <para>
+/// Decoding is split in two. <see cref="Decode"/> eagerly reads and validates the header, the IFD chain and every
+/// requested page's structure (layout, strip table and strip bounds, compression, color map, resolution, ICC profile)
+/// and charges each page's pixel buffer against the budgets, so malformed or oversized files fail up front without
+/// touching pixel data. Each page's strips are then read and decompressed only when the page is rendered, so a
+/// conversion holds one page's pixels at a time. The decoder is the document's backing resource: rendering is
+/// serialised by a lock, and fails with <see cref="ObjectDisposedException"/> once the document is disposed.
+/// </para>
 /// </remarks>
-internal sealed class TiffDecoder
+internal sealed class TiffDecoder : IDisposable
 {
     private const string Fmt = "TIFF";
     private const int CcittGroup4Compression = 4;
 
-    private readonly byte[] _data;
+    private readonly TiffByteSource _source;
     private readonly bool _bigEndian;
     private readonly ImageDecodeLimits _limits;
+    private readonly Lock _lock = new();
     private TiffLzw.Scratch? _lzwScratch;
     private CcittGroup4.LineBuffers? _ccittScratch;
+    private byte[]? _stripScratch;
+    private bool _disposed;
 
     /// <summary>
     /// The ICC profiles read so far, by the <c>(offset, count)</c> of their tag 34675 payload: pages referencing the same
@@ -38,22 +49,76 @@ internal sealed class TiffDecoder
     private readonly Dictionary<(long Offset, uint Count), byte[]?> _iccProfiles = [];
     private long _iccBytes;
 
-    private TiffDecoder(byte[] data, bool bigEndian, ImageDecodeLimits limits)
+    private TiffDecoder(TiffByteSource source, bool bigEndian, ImageDecodeLimits limits)
     {
-        _data = data;
+        _source = source;
         _bigEndian = bigEndian;
         _limits = limits;
     }
 
-    public static Document Decode(byte[] data, DecodeOptions options, ImageDecodeLimits limits)
+    /// <summary>
+    /// Decodes <paramref name="input"/> into a document of lazily decoded pages that owns this decoder (and, for a
+    /// non-seekable input, its spilled copy). A seekable input is read in place and must stay open until the document
+    /// is disposed; it is never disposed here.
+    /// </summary>
+    public static Document Decode(Stream input, DecodeOptions options, ImageDecodeLimits limits)
     {
-        if (data.Length < 8 || !(data.AsSpan().StartsWith("II"u8) || data.AsSpan().StartsWith("MM"u8)))
+        TiffByteSource source = TiffByteSource.Open(input, limits);
+        TiffDecoder? decoder = null;
+        try
         {
-            throw new ImageCodecException("TIFF: missing byte-order mark");
-        }
+            Span<byte> header = stackalloc byte[8];
+            if (source.Length < 8)
+            {
+                throw new ImageCodecException("TIFF: missing byte-order mark");
+            }
 
-        var decoder = new TiffDecoder(data, data[0] == (byte)'M', limits);
-        ushort magic = decoder.ReadUInt16(2);
+            source.Read(0, header);
+            if (!(header.StartsWith("II"u8) || header.StartsWith("MM"u8)))
+            {
+                throw new ImageCodecException("TIFF: missing byte-order mark");
+            }
+
+            decoder = new TiffDecoder(source, header[0] == (byte)'M', limits);
+            List<DocumentPage> pages = decoder.ReadPages(options);
+            return new Document(pages, DocumentFormat.Tiff, decoder);
+        }
+        catch
+        {
+            if (decoder is not null)
+            {
+                decoder.Dispose();
+            }
+            else
+            {
+                source.Dispose();
+            }
+
+            throw;
+        }
+    }
+
+    /// <summary>Marks the decoder disposed (waiting for a page being rendered) and releases the owned source.</summary>
+    public void Dispose()
+    {
+        lock (_lock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            _lzwScratch = null;
+            _ccittScratch = null;
+            _stripScratch = null;
+            _source.Dispose();
+        }
+    }
+
+    private List<DocumentPage> ReadPages(DecodeOptions options)
+    {
+        ushort magic = ReadUInt16(2);
         if (magic == 43)
         {
             throw new ImageCodecException("TIFF: BigTIFF files are not supported");
@@ -64,7 +129,7 @@ internal sealed class TiffDecoder
             throw new ImageCodecException($"TIFF: invalid magic number {magic}");
         }
 
-        List<long> ifdOffsets = decoder.ReadIfdChain(decoder.ReadUInt32(4));
+        List<long> ifdOffsets = ReadIfdChain(ReadUInt32(4));
 
         int start = options.StartPage ?? 0;
         if (start < 0 || options.PageCount < 0)
@@ -83,100 +148,41 @@ internal sealed class TiffDecoder
         long totalBytes = 0;
         for (int i = start; i < start + count; i++)
         {
-            Dictionary<ushort, Entry> ifd = decoder.ReadIfd(ifdOffsets[i]);
+            Dictionary<ushort, Entry> ifd = ReadIfd(ifdOffsets[i]);
             if (ifd.ContainsKey(TiffTags.TileWidth))
             {
                 throw new ImageCodecException("TIFF: tiled images are not supported");
             }
 
-            PageLayout page = PageLayout.Read(decoder, ifd);
+            PageLayout layout = PageLayout.Read(this, ifd);
 
             // Charge the page's pixel buffer against the document budget before anything is allocated or decoded.
-            int pixelBytes = ImageIO.CheckPixelBuffer(page.Width, page.Height, page.OutputFormat, limits, Fmt);
+            // Pages are decoded one at a time, but the budget still bounds what a caller holding every page may keep.
+            int pixelBytes = ImageIO.CheckPixelBuffer(layout.Width, layout.Height, layout.OutputFormat, _limits, Fmt);
             totalBytes += pixelBytes;
-            if (totalBytes > limits.MaxTotalPixelBytes)
+            if (totalBytes > _limits.MaxTotalPixelBytes)
             {
-                throw ImageCodecException.LimitExceeded($"TIFF: decoded pages exceed the {limits.MaxTotalPixelBytes} byte document limit");
+                throw ImageCodecException.LimitExceeded($"TIFF: decoded pages exceed the {_limits.MaxTotalPixelBytes} byte document limit");
             }
 
-            pages.Add(DocumentPage.FromRaster(decoder.DecodePage(ifd, page, pixelBytes)));
+            PageInfo info = ReadPageInfo(ifd, layout, pixelBytes);
+            pages.Add(DocumentPage.FromVector(
+                layout.Width * 72.0 / info.DpiX,
+                layout.Height * 72.0 / info.DpiY,
+                _ => RenderPage(info)));
         }
 
-        return new Document(pages, DocumentFormat.Tiff);
+        return pages;
     }
 
-    private List<long> ReadIfdChain(long offset)
-    {
-        var offsets = new List<long>();
-        var seen = new HashSet<long>();
-        while (offset != 0 && seen.Add(offset)) // a repeated offset is a loop: stop there
-        {
-            if (offsets.Count >= _limits.MaxPages)
-            {
-                throw ImageCodecException.LimitExceeded($"TIFF: more than {_limits.MaxPages} pages");
-            }
-
-            if (offset + 2 > _data.Length)
-            {
-                throw new ImageCodecException($"TIFF: IFD offset {offset} is outside the file");
-            }
-
-            int entries = ReadUInt16((int)offset);
-            long nextPointer = offset + 2 + (entries * 12L);
-            if (nextPointer + 4 > _data.Length)
-            {
-                throw new ImageCodecException($"TIFF: IFD at offset {offset} is truncated");
-            }
-
-            offsets.Add(offset);
-            offset = ReadUInt32((int)nextPointer);
-        }
-
-        if (offsets.Count == 0)
-        {
-            throw new ImageCodecException("TIFF: the file contains no images");
-        }
-
-        return offsets;
-    }
-
-    private Dictionary<ushort, Entry> ReadIfd(long offset)
-    {
-        int pos = (int)offset;
-        int count = ReadUInt16(pos);
-        var entries = new Dictionary<ushort, Entry>(count);
-        for (int i = 0; i < count; i++)
-        {
-            int e = pos + 2 + (i * 12);
-            ushort tag = ReadUInt16(e);
-            ushort type = ReadUInt16(e + 2);
-            uint valueCount = ReadUInt32(e + 4);
-            int size = TiffTags.TypeSize(type);
-            if (size == 0)
-            {
-                continue; // unknown field type: the spec says to ignore the entry
-            }
-
-            long byteLength = (long)size * valueCount;
-            long valueOffset = byteLength <= 4 ? e + 8 : ReadUInt32(e + 8);
-            entries.TryAdd(tag, new Entry(type, valueCount, valueOffset, byteLength));
-        }
-
-        return entries;
-    }
-
-    private RasterImage DecodePage(Dictionary<ushort, Entry> ifd, PageLayout page, int pixelBytes)
+    /// <summary>
+    /// Validates everything about a page except its compressed data: color map, strip tables, the bounds of every
+    /// strip, the intermediate buffer budgets and the compression scheme; reads its resolution and ICC profile.
+    /// </summary>
+    private PageInfo ReadPageInfo(Dictionary<ushort, Entry> ifd, PageLayout page, int pixelBytes)
     {
         ushort[]? colorMap = page.Photometric == 3 ? ReadColorMap(ifd, page.BitsPerSample) : null;
-        byte[][] planes = DecodePlanes(ifd, page);
-        (double dpiX, double dpiY) = ReadResolution(ifd);
-        var image = new RasterImage(page.Width, page.Height, page.OutputFormat, new byte[pixelBytes], dpiX, dpiY);
-        new PixelConverter(page, planes, colorMap, image).Convert();
-        return ImageIO.AttachIccProfile(image, ReadIccProfile(ifd), sourceGray: page.Photometric is 0 or 1);
-    }
 
-    private byte[][] DecodePlanes(Dictionary<ushort, Entry> ifd, PageLayout page)
-    {
         int planeCount = page.Planar ? page.SamplesPerPixel : 1;
         long stripsPerPlane = ((long)page.Height + page.RowsPerStrip - 1) / page.RowsPerStrip;
         long required = stripsPerPlane * planeCount;
@@ -194,40 +200,250 @@ internal sealed class TiffDecoder
             ImageIO.CheckBuffer(CcittGroup4.ScratchBytes(page.Width), _limits, Fmt, "CCITT change-position buffers");
         }
 
+        CheckCompression(page.Compression);
+
+        // The two tables are read in sequential batches (not one value at a time through the shared window), so a
+        // many-strip page costs a handful of reads rather than ping-ponging between StripOffsets and StripByteCounts.
+        long maxEncodedStrip = MaxEncodedStripBytes;
+        var offsetTable = new StripTable(this, offsets);
+        StripTable? countTable = byteCounts is { } bc ? new StripTable(this, bc) : null;
+        for (long index = 0; index < required; index++)
+        {
+            int firstRow = (int)(index % stripsPerPlane) * page.RowsPerStrip;
+            long expected = Math.Min(page.RowsPerStrip, page.Height - firstRow) * page.RowBytes;
+            long stripLength = countTable is { } counts ? counts.Get(index) : expected;
+            long stripOffset = offsetTable.Get(index);
+            CheckStrip(page, index, stripOffset, stripLength, expected, maxEncodedStrip);
+        }
+
+        (double dpiX, double dpiY) = ReadResolution(ifd);
+        return new PageInfo(page, offsets, byteCounts, colorMap, dpiX, dpiY, ReadIccProfile(ifd), pixelBytes);
+    }
+
+    /// <summary>
+    /// The largest compressed strip accepted: twice the pixel buffer limit plus 4 KiB to cover worst-case
+    /// per-row codec expansion (PackBits is 2x for 1-byte rows), capped by the input limit and
+    /// <see cref="Array.MaxLength"/>.
+    /// </summary>
+    private long MaxEncodedStripBytes
+    {
+        get
+        {
+            long limit = _limits.MaxPixelBufferBytes > (long.MaxValue - 4096) / 2
+                ? long.MaxValue
+                : (_limits.MaxPixelBufferBytes * 2) + 4096;
+            return Math.Min(Math.Min(limit, _limits.MaxInputBytes), Array.MaxLength);
+        }
+    }
+
+    /// <summary>
+    /// Validates one strip's location and size: it must lie inside the file, an uncompressed strip must hold all its
+    /// rows, and a compressed strip must fit the encoded-strip limit. Run eagerly by <see cref="Decode"/> and again
+    /// when the strip is read.
+    /// </summary>
+    private void CheckStrip(PageLayout page, long index, long stripOffset, long stripLength, long expected, long maxEncodedStrip)
+    {
+        if (stripOffset > _source.Length || stripLength > _source.Length - stripOffset)
+        {
+            throw new ImageCodecException($"TIFF: strip {index} lies outside the file");
+        }
+
+        if (page.Compression == 1)
+        {
+            if (stripLength < expected)
+            {
+                throw new ImageCodecException($"TIFF: strip {index} is truncated");
+            }
+        }
+        else if (stripLength > maxEncodedStrip)
+        {
+            throw ImageCodecException.LimitExceeded(
+                $"{Fmt}: compressed strip of {stripLength} bytes exceeds the {maxEncodedStrip} byte limit");
+        }
+    }
+
+    private static void CheckCompression(int compression)
+    {
+        switch (compression)
+        {
+            case 1 or 5 or 8 or 32946 or 32773 or CcittGroup4Compression:
+                return;
+            case 2 or 3:
+                throw new ImageCodecException($"TIFF: CCITT Group 3 compression ({compression}) is not supported");
+            default:
+                throw new ImageCodecException($"TIFF: unsupported compression {compression}");
+        }
+    }
+
+    /// <summary>Decodes one page's pixels; the only place strip data is read. Serialised with <see cref="Dispose"/>.</summary>
+    private RasterImage RenderPage(PageInfo info)
+    {
+        lock (_lock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, typeof(Document));
+            _source.EnsureReadable();
+            return DecodePage(info);
+        }
+    }
+
+    private List<long> ReadIfdChain(long offset)
+    {
+        var offsets = new List<long>();
+        var seen = new HashSet<long>();
+        while (offset != 0 && seen.Add(offset)) // a repeated offset is a loop: stop there
+        {
+            if (offsets.Count >= _limits.MaxPages)
+            {
+                throw ImageCodecException.LimitExceeded($"TIFF: more than {_limits.MaxPages} pages");
+            }
+
+            if (offset + 2 > _source.Length)
+            {
+                throw new ImageCodecException($"TIFF: IFD offset {offset} is outside the file");
+            }
+
+            int entries = ReadUInt16(offset);
+            long nextPointer = offset + 2 + (entries * 12L);
+            if (nextPointer + 4 > _source.Length)
+            {
+                throw new ImageCodecException($"TIFF: IFD at offset {offset} is truncated");
+            }
+
+            offsets.Add(offset);
+            offset = ReadUInt32(nextPointer);
+        }
+
+        if (offsets.Count == 0)
+        {
+            throw new ImageCodecException("TIFF: the file contains no images");
+        }
+
+        return offsets;
+    }
+
+    private Dictionary<ushort, Entry> ReadIfd(long offset)
+    {
+        int count = ReadUInt16(offset);
+        var entries = new Dictionary<ushort, Entry>(count);
+        for (int i = 0; i < count; i++)
+        {
+            long e = offset + 2 + (i * 12L);
+            ushort tag = ReadUInt16(e);
+            ushort type = ReadUInt16(e + 2);
+            uint valueCount = ReadUInt32(e + 4);
+            int size = TiffTags.TypeSize(type);
+            if (size == 0)
+            {
+                continue; // unknown field type: the spec says to ignore the entry
+            }
+
+            long byteLength = (long)size * valueCount;
+            long valueOffset = byteLength <= 4 ? e + 8 : ReadUInt32(e + 8);
+            entries.TryAdd(tag, new Entry(type, valueCount, valueOffset, byteLength));
+        }
+
+        return entries;
+    }
+
+    private RasterImage DecodePage(PageInfo info)
+    {
+        PageLayout page = info.Layout;
+        RasterImage image;
+        if (IsDirectLayout(page))
+        {
+            // The stored samples already are the output pixels: decode the strips straight into the pixel buffer.
+            byte[] pixels = new byte[info.PixelBytes];
+            DecodePlane(info, 0, pixels);
+            image = new RasterImage(page.Width, page.Height, page.OutputFormat, pixels, info.DpiX, info.DpiY);
+        }
+        else
+        {
+            byte[][] planes = DecodePlanes(info);
+            image = new RasterImage(page.Width, page.Height, page.OutputFormat, new byte[info.PixelBytes], info.DpiX, info.DpiY);
+            new PixelConverter(page, planes, info.ColorMap, image).Convert();
+        }
+
+        return ImageIO.AttachIccProfile(image, info.IccProfile, sourceGray: page.Photometric is 0 or 1);
+    }
+
+    /// <summary>
+    /// True when the decoded (and post-processed) chunky samples are byte-for-byte the output pixel rows: 8-bit RGB,
+    /// 8-bit BlackIsZero gray, or 8-bit RGB with unassociated alpha as the fourth sample.
+    /// </summary>
+    private static bool IsDirectLayout(PageLayout page) =>
+        !page.Planar && page.BitsPerSample == 8 && (page.Photometric, page.SamplesPerPixel, page.AlphaSample) switch
+        {
+            (2, 3, -1) => true,
+            (1, 1, -1) => true,
+            (2, 4, 3) => !page.PremultipliedAlpha,
+            _ => false,
+        };
+
+    private byte[][] DecodePlanes(PageInfo info)
+    {
+        PageLayout page = info.Layout;
+        int planeCount = page.Planar ? page.SamplesPerPixel : 1;
         byte[][] planes = new byte[planeCount][];
         for (int p = 0; p < planeCount; p++)
         {
             planes[p] = new byte[page.RowBytes * page.Height];
-            for (int s = 0; s < stripsPerPlane; s++)
-            {
-                int index = (int)((p * stripsPerPlane) + s);
-                int firstRow = s * page.RowsPerStrip;
-                int rows = Math.Min(page.RowsPerStrip, page.Height - firstRow);
-                Span<byte> target = planes[p].AsSpan((int)(firstRow * page.RowBytes), (int)(rows * page.RowBytes));
-                long stripLength = byteCounts is { } bc ? ReadValue(bc, index) : target.Length;
-                long stripOffset = ReadValue(offsets, index);
-                if (stripOffset > _data.Length || stripLength > _data.Length - stripOffset)
-                {
-                    throw new ImageCodecException($"TIFF: strip {index} lies outside the file");
-                }
-
-                ReadOnlyMemory<byte> source = _data.AsMemory((int)stripOffset, (int)stripLength);
-                if (page.LsbFirst && page.Compression != CcittGroup4Compression)
-                {
-                    ImageIO.CheckBuffer(stripLength, _limits, "TIFF", "FillOrder 2 strip");
-                    source = CcittGroup4.ReverseBits(source.Span); // the CCITT decoder does this itself
-                }
-
-                if (Decompress(page, source, target) < target.Length)
-                {
-                    throw new ImageCodecException($"TIFF: strip {index} is truncated");
-                }
-
-                PostProcess(target, page);
-            }
+            DecodePlane(info, p, planes[p]);
         }
 
         return planes;
+    }
+
+    /// <summary>Reads and decompresses the strips of plane <paramref name="plane"/> into <paramref name="buffer"/>.</summary>
+    private void DecodePlane(PageInfo info, int plane, byte[] buffer)
+    {
+        PageLayout page = info.Layout;
+        long stripsPerPlane = ((long)page.Height + page.RowsPerStrip - 1) / page.RowsPerStrip;
+        long maxEncodedStrip = MaxEncodedStripBytes;
+
+        // Strip locations are read in batches that bypass the source's window, which is left to the strip data.
+        var offsetTable = new StripTable(this, info.Offsets);
+        StripTable? countTable = info.ByteCounts is { } bc ? new StripTable(this, bc) : null;
+        for (int s = 0; s < stripsPerPlane; s++)
+        {
+            long index = (plane * stripsPerPlane) + s;
+            int firstRow = s * page.RowsPerStrip;
+            int rows = Math.Min(page.RowsPerStrip, page.Height - firstRow);
+            Span<byte> target = buffer.AsSpan((int)(firstRow * page.RowBytes), (int)(rows * page.RowBytes));
+            long stripLength = countTable is { } counts ? counts.Get(index) : target.Length;
+            long stripOffset = offsetTable.Get(index);
+            CheckStrip(page, index, stripOffset, stripLength, target.Length, maxEncodedStrip);
+
+            int produced;
+            if (page.Compression == 1 && !page.LsbFirst)
+            {
+                // Uncompressed: read straight into the target rows, no intermediate copy.
+                produced = (int)Math.Min(stripLength, target.Length);
+                _source.Read(stripOffset, target[..produced]);
+            }
+            else
+            {
+                if (page.Compression == 1)
+                {
+                    stripLength = Math.Min(stripLength, target.Length); // bytes past the rows are never used
+                }
+
+                int length = (int)stripLength; // bounded by CheckStrip (compressed) or by the target (uncompressed)
+                ReadOnlyMemory<byte> source = _source.GetBytes(stripOffset, length, ref _stripScratch);
+                if (page.LsbFirst && page.Compression != CcittGroup4Compression)
+                {
+                    source = CcittGroup4.ReverseBits(source.Span); // the CCITT decoder does this itself
+                }
+
+                produced = Decompress(page, source, target);
+            }
+
+            if (produced < target.Length)
+            {
+                throw new ImageCodecException($"TIFF: strip {index} is truncated");
+            }
+
+            PostProcess(target, page);
+        }
     }
 
     /// <summary>Decompresses one strip into exactly <paramref name="target"/>; returns the bytes produced.</summary>
@@ -249,9 +465,8 @@ internal sealed class TiffDecoder
                 return TiffPackBits.Decode(source.Span, target, (int)page.RowBytes);
             case CcittGroup4Compression:
                 return DecompressCcitt(page, source.Span, target);
-            case 2 or 3:
-                throw new ImageCodecException($"TIFF: CCITT Group 3 compression ({page.Compression}) is not supported");
             default:
+                CheckCompression(page.Compression);
                 throw new ImageCodecException($"TIFF: unsupported compression {page.Compression}");
         }
     }
@@ -357,7 +572,7 @@ internal sealed class TiffDecoder
         if (!ifd.TryGetValue(TiffTags.InterColorProfile, out Entry entry)
             || entry.Type is not (TiffTags.TypeUndefined or TiffTags.TypeByte)
             || entry.Count == 0 || entry.Count > _limits.MaxIccProfileBytes
-            || entry.Offset < 0 || entry.Offset + entry.ByteLength > _data.Length)
+            || entry.Offset < 0 || entry.Offset + entry.ByteLength > _source.Length)
         {
             return null;
         }
@@ -371,10 +586,11 @@ internal sealed class TiffDecoder
         byte[]? profile = null;
         if (_iccBytes + entry.ByteLength <= _limits.MaxTotalIccProfileBytes)
         {
-            ReadOnlySpan<byte> bytes = _data.AsSpan((int)entry.Offset, (int)entry.ByteLength);
+            byte[] bytes = new byte[(int)entry.ByteLength];
+            _source.Read(entry.Offset, bytes);
             if (Color.IccProfile.IsStructurallyValid(bytes, out _))
             {
-                profile = bytes.ToArray();
+                profile = bytes;
                 _iccBytes += profile.Length;
             }
         }
@@ -437,10 +653,10 @@ internal sealed class TiffDecoder
     /// <summary>Reads value <paramref name="index"/> of an integer field already checked by <see cref="CheckIntegerEntry"/>.</summary>
     internal uint ReadValue(Entry entry, long index)
     {
-        int pos = (int)(entry.Offset + (index * TiffTags.TypeSize(entry.Type)));
+        long pos = entry.Offset + (index * TiffTags.TypeSize(entry.Type));
         return entry.Type switch
         {
-            TiffTags.TypeByte => _data[pos],
+            TiffTags.TypeByte => ReadByte(pos),
             TiffTags.TypeShort => ReadUInt16(pos),
             _ => ReadUInt32(pos),
         };
@@ -467,8 +683,8 @@ internal sealed class TiffDecoder
         if (entry.Type == TiffTags.TypeRational)
         {
             CheckEntryBounds(tag, entry);
-            uint numerator = ReadUInt32((int)entry.Offset);
-            uint denominator = ReadUInt32((int)entry.Offset + 4);
+            uint numerator = ReadUInt32(entry.Offset);
+            uint denominator = ReadUInt32(entry.Offset + 4);
             if (denominator == 0)
             {
                 return null;
@@ -488,22 +704,94 @@ internal sealed class TiffDecoder
 
     private void CheckEntryBounds(ushort tag, Entry entry)
     {
-        if (entry.Offset + entry.ByteLength > _data.Length)
+        if (entry.Offset + entry.ByteLength > _source.Length)
         {
             throw new ImageCodecException($"TIFF: the value of tag {tag} lies outside the file");
         }
     }
 
-    private ushort ReadUInt16(int pos) => _bigEndian
-        ? BinaryPrimitives.ReadUInt16BigEndian(_data.AsSpan(pos))
-        : BinaryPrimitives.ReadUInt16LittleEndian(_data.AsSpan(pos));
+    private byte ReadByte(long pos)
+    {
+        Span<byte> buffer = stackalloc byte[1];
+        _source.Read(pos, buffer);
+        return buffer[0];
+    }
 
-    private uint ReadUInt32(int pos) => _bigEndian
-        ? BinaryPrimitives.ReadUInt32BigEndian(_data.AsSpan(pos))
-        : BinaryPrimitives.ReadUInt32LittleEndian(_data.AsSpan(pos));
+    private ushort ReadUInt16(long pos)
+    {
+        Span<byte> buffer = stackalloc byte[2];
+        _source.Read(pos, buffer);
+        return _bigEndian ? BinaryPrimitives.ReadUInt16BigEndian(buffer) : BinaryPrimitives.ReadUInt16LittleEndian(buffer);
+    }
+
+    private uint ReadUInt32(long pos)
+    {
+        Span<byte> buffer = stackalloc byte[4];
+        _source.Read(pos, buffer);
+        return _bigEndian ? BinaryPrimitives.ReadUInt32BigEndian(buffer) : BinaryPrimitives.ReadUInt32LittleEndian(buffer);
+    }
+
+    /// <summary>
+    /// Sequential access to a strip table (<c>StripOffsets</c> or <c>StripByteCounts</c>): values are read in batches
+    /// of up to <see cref="BatchValues"/> with <see cref="TiffByteSource.ReadUncached"/>, so walking the table costs one
+    /// read per batch and never evicts the source's window (which the strip data or the other table is using).
+    /// </summary>
+    private sealed class StripTable(TiffDecoder decoder, Entry entry)
+    {
+        internal const int BatchValues = 1024;
+
+        private readonly int _valueSize = TiffTags.TypeSize(entry.Type);
+        private byte[]? _bytes;
+        private long _start;
+        private int _count;
+
+        public uint Get(long index)
+        {
+            if (_bytes is null || index < _start || index >= _start + _count)
+            {
+                Fill(index);
+            }
+
+            ReadOnlySpan<byte> value = _bytes.AsSpan((int)(index - _start) * _valueSize, _valueSize);
+            return _valueSize switch
+            {
+                1 => value[0],
+                2 => decoder._bigEndian ? BinaryPrimitives.ReadUInt16BigEndian(value) : BinaryPrimitives.ReadUInt16LittleEndian(value),
+                _ => decoder._bigEndian ? BinaryPrimitives.ReadUInt32BigEndian(value) : BinaryPrimitives.ReadUInt32LittleEndian(value),
+            };
+        }
+
+        [System.Diagnostics.CodeAnalysis.MemberNotNull(nameof(_bytes))]
+        private void Fill(long index)
+        {
+            if (index < 0 || index >= entry.Count)
+            {
+                throw new ArgumentOutOfRangeException(nameof(index));
+            }
+
+            _bytes ??= new byte[BatchValues * 4];
+            int count = (int)Math.Min(BatchValues, entry.Count - index);
+            _count = 0; // invalid until the read succeeds
+            decoder._source.ReadUncached(entry.Offset + (index * _valueSize), _bytes.AsSpan(0, count * _valueSize));
+            _start = index;
+            _count = count;
+        }
+    }
 
     /// <summary>One IFD entry: field type, value count and the absolute offset of the value bytes.</summary>
     internal readonly record struct Entry(ushort Type, uint Count, long Offset, long ByteLength);
+
+    /// <summary>A validated page, ready to be decoded on demand.</summary>
+    /// <param name="Layout">The page's image structure.</param>
+    /// <param name="Offsets">The <c>StripOffsets</c> field (bounds already checked for every strip).</param>
+    /// <param name="ByteCounts">The <c>StripByteCounts</c> field, or null for an uncompressed image without one.</param>
+    /// <param name="ColorMap">The palette of a palette image, or null.</param>
+    /// <param name="DpiX">Horizontal resolution.</param>
+    /// <param name="DpiY">Vertical resolution.</param>
+    /// <param name="IccProfile">The embedded ICC profile, or null.</param>
+    /// <param name="PixelBytes">The size of the output pixel buffer (already charged against the budgets).</param>
+    private sealed record PageInfo(
+        PageLayout Layout, Entry Offsets, Entry? ByteCounts, ushort[]? ColorMap, double DpiX, double DpiY, byte[]? IccProfile, int PixelBytes);
 
     /// <summary>The image structure described by one IFD.</summary>
     private sealed class PageLayout

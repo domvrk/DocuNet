@@ -126,7 +126,14 @@ public sealed class CodecRegistry
         DecodeOptions? decodeOptions = null,
         EncodeOptions? encodeOptions = null)
     {
-        Document doc = Decode(input, decodeOptions);
+        ArgumentNullException.ThrowIfNull(input);
+        ArgumentNullException.ThrowIfNull(output);
+        if (ReferenceEquals(input, output))
+        {
+            throw new ArgumentException("Input and output streams must be distinct.", nameof(output));
+        }
+
+        using Document doc = Decode(input, decodeOptions);
         Encode(doc, targetFormat, output, encodeOptions);
     }
 

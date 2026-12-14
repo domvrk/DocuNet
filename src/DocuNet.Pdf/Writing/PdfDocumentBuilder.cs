@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.IO.Compression;
+using System.Numerics;
 using System.Security.Cryptography;
 using System.Text;
 using DocuNet.Core.Codecs;
@@ -76,9 +77,14 @@ public sealed class PdfDocumentBuilder
     public PdfDocumentBuilder AddImagePage(RasterImage image, PdfImageEncodingOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(image);
-        ImageEntry entry = EncodeImage(image, options);
-        _pages.Add(new ImagePage(PageSize(image.WidthPoints), PageSize(image.HeightPoints), entry));
+        _pages.Add(CreateImagePage(image, options));
         return this;
+    }
+
+    private static ImagePage CreateImagePage(RasterImage image, PdfImageEncodingOptions? options)
+    {
+        ImageEntry entry = EncodeImage(image, options);
+        return new ImagePage(PageSize(image.WidthPoints), PageSize(image.HeightPoints), entry);
     }
 
     /// <summary>
@@ -236,31 +242,75 @@ public sealed class PdfDocumentBuilder
             throw new InvalidOperationException("A PDF document needs at least one page.");
         }
 
-        var writer = new PdfWriter(output);
-        PdfIndirectReference catalog = writer.Allocate();
-        PdfIndirectReference pagesRoot = writer.Allocate();
-
-        var kids = new List<PdfObject>(_pages.Count);
-        var resources = new SharedResources();
+        var stream = new PageStream(output);
         foreach (IPageEntry page in _pages)
         {
-            kids.Add(page switch
-            {
-                ImagePage image => WriteImagePage(writer, image, pagesRoot, resources),
-                DrawnPage drawn => WriteDrawnPage(writer, drawn, pagesRoot, resources),
-                _ => throw new InvalidOperationException("Unknown page kind."),
-            });
+            WritePage(stream, page);
         }
 
-        writer.WriteObject(pagesRoot, Dict(
+        Finish(stream, BuildInfo());
+    }
+
+    /// <summary>
+    /// Writes image pages straight to <paramref name="output"/> as they are produced, holding only the current page's
+    /// encoded image: the forward-only counterpart of <see cref="AddImagePage"/> followed by <see cref="Save"/>, with
+    /// identical output (same objects, ICC profile deduplication, and this builder's <c>/Info</c> metadata).
+    /// </summary>
+    /// <param name="output">The destination; it need not be seekable.</param>
+    /// <param name="pages">The pages, rendered in order: each is rendered, encoded and written (and its raster dropped)
+    /// before the next is rendered.</param>
+    /// <param name="dpi">The resolution vector pages are rendered at.</param>
+    /// <param name="options">How the images are compressed.</param>
+    /// <returns>The number of pages written.</returns>
+    /// <exception cref="InvalidOperationException">There are no pages (nothing has been written then).</exception>
+    internal int StreamImagePages(Stream output, IReadOnlyList<DocumentPage> pages, double dpi, PdfImageEncodingOptions? options)
+    {
+        ArgumentNullException.ThrowIfNull(output);
+        ArgumentNullException.ThrowIfNull(pages);
+        if (pages.Count == 0)
+        {
+            throw new InvalidOperationException("A PDF document needs at least one page.");
+        }
+
+        var stream = new PageStream(output);
+        for (int i = 0; i < pages.Count; i++)
+        {
+            WritePage(stream, RenderImagePage(pages[i], dpi, options));
+        }
+
+        Finish(stream, BuildInfo());
+        return stream.Kids.Count;
+    }
+
+    /// <summary>
+    /// Renders and encodes one page. Kept out of line so the page's <see cref="RasterImage"/> is only referenced from
+    /// this frame and becomes unreachable as soon as its encoded image exists.
+    /// </summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static ImagePage RenderImagePage(DocumentPage page, double dpi, PdfImageEncodingOptions? options) =>
+        CreateImagePage(page.RenderToRaster(dpi), options);
+
+    /// <summary>Writes one page (and the resources it needs that are not written yet) and records it in the page tree.</summary>
+    private static void WritePage(PageStream stream, IPageEntry page) => stream.Kids.Add(page switch
+    {
+        ImagePage image => WriteImagePage(stream.Writer, image, stream.PagesRoot, stream.Resources),
+        DrawnPage drawn => WriteDrawnPage(stream.Writer, drawn, stream.PagesRoot, stream.Resources),
+        _ => throw new InvalidOperationException("Unknown page kind."),
+    });
+
+    /// <summary>Writes the page tree, the catalog, the optional <c>/Info</c> dictionary and the trailer.</summary>
+    private static void Finish(PageStream stream, PdfDictionary? info)
+    {
+        PdfWriter writer = stream.Writer;
+        writer.WriteObject(stream.PagesRoot, Dict(
             ("Type", new PdfName("Pages")),
-            ("Kids", new PdfArray(kids)),
-            ("Count", new PdfInteger(_pages.Count))));
+            ("Kids", new PdfArray(stream.Kids)),
+            ("Count", new PdfInteger(stream.Kids.Count))));
 
-        writer.WriteObject(catalog, Dict(("Type", new PdfName("Catalog")), ("Pages", pagesRoot)));
+        writer.WriteObject(stream.Catalog, Dict(("Type", new PdfName("Catalog")), ("Pages", stream.PagesRoot)));
 
-        PdfIndirectReference? info = BuildInfo() is { } infoDictionary ? writer.WriteObject(infoDictionary) : null;
-        writer.Finish(catalog, info);
+        PdfIndirectReference? infoReference = info is not null ? writer.WriteObject(info) : null;
+        writer.Finish(stream.Catalog, infoReference);
     }
 
     /// <summary>Returns the document as a byte array.</summary>
@@ -625,7 +675,7 @@ public sealed class PdfDocumentBuilder
         byte[] data;
         if (options.UsePngPredictor)
         {
-            data = ZlibCompress(ApplyPngUpPredictor(samples, rowBytes, image.Height), options.FlateLevel);
+            data = ZlibCompressUpPredicted(samples, rowBytes, image.Height, options.FlateLevel);
             entries.Add(new("DecodeParms", Dict(
                 ("Predictor", new PdfInteger(12)),
                 ("Colors", new PdfInteger(colors)),
@@ -640,29 +690,63 @@ public sealed class PdfDocumentBuilder
         return new ImageEntry(entries, data, SoftMask: null);
     }
 
-    /// <summary>Prefixes every row with PNG filter type 2 ("Up") and stores each byte as the difference to the byte above.</summary>
-    private static byte[] ApplyPngUpPredictor(ReadOnlySpan<byte> samples, int rowBytes, int height)
+    /// <summary>
+    /// Zlib-compresses the samples with every row prefixed by PNG filter type 2 ("Up") and stored as the difference to
+    /// the row above. Rows are filtered one at a time straight into the compressor, so no filtered copy of the whole
+    /// image is ever allocated.
+    /// </summary>
+    private static byte[] ZlibCompressUpPredicted(ReadOnlySpan<byte> samples, int rowBytes, int height, CompressionLevel level)
     {
-        byte[] output = new byte[checked((rowBytes + 1) * height)];
-        for (int y = 0; y < height; y++)
-        {
-            int outRow = y * (rowBytes + 1);
-            output[outRow] = 2;
-            ReadOnlySpan<byte> row = samples.Slice(y * rowBytes, rowBytes);
-            if (y == 0)
-            {
-                row.CopyTo(output.AsSpan(outRow + 1));
-                continue;
-            }
+        // Filtered rows are batched into a buffer of about 1 MiB so the compressor sees large writes.
+        int filteredRowBytes = rowBytes + 1;
+        int rowsPerBatch = Math.Clamp((1024 * 1024) / filteredRowBytes, 1, height);
+        byte[] batch = new byte[filteredRowBytes * rowsPerBatch];
 
-            ReadOnlySpan<byte> above = samples.Slice((y - 1) * rowBytes, rowBytes);
-            for (int x = 0; x < rowBytes; x++)
+        using var output = new MemoryStream();
+        using (var zlib = new ZLibStream(output, level, leaveOpen: true))
+        {
+            int used = 0;
+            for (int y = 0; y < height; y++)
             {
-                output[outRow + 1 + x] = (byte)(row[x] - above[x]);
+                Span<byte> filtered = batch.AsSpan(used, filteredRowBytes);
+                filtered[0] = 2;
+                FilterUp(samples, rowBytes, y, filtered[1..]);
+                used += filteredRowBytes;
+                if (used == batch.Length || y == height - 1)
+                {
+                    zlib.Write(batch, 0, used);
+                    used = 0;
+                }
             }
         }
 
-        return output;
+        return output.ToArray();
+    }
+
+    /// <summary>Writes row <paramref name="y"/> as the bytewise difference to the row above (the first row as is).</summary>
+    private static void FilterUp(ReadOnlySpan<byte> samples, int rowBytes, int y, Span<byte> target)
+    {
+        ReadOnlySpan<byte> row = samples.Slice(y * rowBytes, rowBytes);
+        if (y == 0)
+        {
+            row.CopyTo(target);
+            return;
+        }
+
+        ReadOnlySpan<byte> above = samples.Slice((y - 1) * rowBytes, rowBytes);
+        int x = 0;
+        if (Vector.IsHardwareAccelerated)
+        {
+            for (; x <= rowBytes - Vector<byte>.Count; x += Vector<byte>.Count)
+            {
+                (new Vector<byte>(row[x..]) - new Vector<byte>(above[x..])).CopyTo(target[x..]);
+            }
+        }
+
+        for (; x < rowBytes; x++)
+        {
+            target[x] = (byte)(row[x] - above[x]);
+        }
     }
 
     private static byte[] ZlibCompress(ReadOnlySpan<byte> data, CompressionLevel level)
@@ -772,6 +856,31 @@ public sealed class PdfDocumentBuilder
         IReadOnlyList<PdfStandardFont> Fonts,
         IReadOnlyList<(string Name, PdfPageBuilder.AlphaState State)> ExtGStates,
         IReadOnlyList<(string Name, ImageEntry Image)> Images) : IPageEntry;
+
+    /// <summary>
+    /// The state of a document being written page by page through a forward-only <see cref="PdfWriter"/>: the catalog
+    /// and page tree root are allocated up front, pages are written as they arrive, and only their references are kept
+    /// until <see cref="Finish"/> writes the page tree.
+    /// </summary>
+    private sealed class PageStream
+    {
+        public PageStream(Stream output)
+        {
+            Writer = new PdfWriter(output);
+            Catalog = Writer.Allocate();
+            PagesRoot = Writer.Allocate();
+        }
+
+        public PdfWriter Writer { get; }
+
+        public PdfIndirectReference Catalog { get; }
+
+        public PdfIndirectReference PagesRoot { get; }
+
+        public List<PdfObject> Kids { get; } = [];
+
+        public SharedResources Resources { get; } = new();
+    }
 
     /// <summary>Objects written once per document and shared by every page that uses them.</summary>
     private sealed class SharedResources

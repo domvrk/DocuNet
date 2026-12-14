@@ -246,12 +246,16 @@ public sealed class PdfIccTests
         {
             using var buffer = new MemoryStream();
             codec.Encode(document, buffer);
-            buffer.Position = 0;
-            document = codec.Decode(buffer);
+            document.Dispose();
+
+            // Lazily decoded formats (TIFF) read a seekable input in place, so the decoded document gets its own copy.
+            document = codec.Decode(new MemoryStream(buffer.ToArray(), writable: false));
             RasterImage page = document.Pages[0].RenderToRaster(72);
             Assert.True(page.HasIccProfile, $"{codec.Format} lost the profile");
             Assert.Equal(profile, page.IccProfile.ToArray());
         }
+
+        document.Dispose();
     }
 
     // ---- Helpers ----------------------------------------------------------------------------------------------------

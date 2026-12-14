@@ -63,11 +63,12 @@ internal static class TestImages
         return output.ToArray();
     }
 
-    public static Document Decode(IFormatCodec codec, byte[] data, DecodeOptions? options = null)
-    {
-        using var input = new MemoryStream(data);
-        return codec.Decode(input, options);
-    }
+    /// <remarks>
+    /// The input stream is deliberately left open (a <see cref="MemoryStream"/> holds no unmanaged resources): lazily
+    /// decoded documents such as TIFF read a seekable input in place until the document is disposed.
+    /// </remarks>
+    public static Document Decode(IFormatCodec codec, byte[] data, DecodeOptions? options = null) =>
+        codec.Decode(new MemoryStream(data, writable: false), options);
 
     public static RasterImage DecodeSingle(IFormatCodec codec, byte[] data) =>
         Assert.Single(Decode(codec, data).Pages).RenderToRaster();

@@ -129,11 +129,12 @@ internal static class PdfImageTestHelpers
         return output.ToArray();
     }
 
-    public static Document Decode(IFormatCodec codec, byte[] data, DecodeOptions? options = null)
-    {
-        using var input = new MemoryStream(data, writable: false);
-        return codec.Decode(input, options);
-    }
+    /// <remarks>
+    /// The input stream is deliberately left open (a <see cref="MemoryStream"/> holds no unmanaged resources): lazily
+    /// decoded documents such as TIFF read a seekable input in place until the document is disposed.
+    /// </remarks>
+    public static Document Decode(IFormatCodec codec, byte[] data, DecodeOptions? options = null) =>
+        codec.Decode(new MemoryStream(data, writable: false), options);
 
     public static byte[] Convert(CodecRegistry registry, byte[] input, DocumentFormat target, EncodeOptions? options = null)
     {
