@@ -36,11 +36,26 @@ internal static class Stroker
 
     private const double Epsilon = 1e-9;
 
+    /// <summary>
+    /// Work charged per outline point: producing one (dash splitting, joins, caps, list copies and the caller's
+    /// transform to device space, allocations included) costs about as much as this many units of rasterizer work.
+    /// </summary>
+    private const long StrokePointWork = 48;
+
+    /// <summary>Work charged per input point copied and deduplicated before stroking.</summary>
+    private const long InputPointWork = 2;
+
+    /// <summary>Work charged per point produced while splitting a path into dashes.</summary>
+    private const long DashPointWork = 4;
+
     /// <summary>Strokes <paramref name="paths"/> (already flattened, in the space of <paramref name="style"/>).</summary>
     /// <param name="paths">The subpaths.</param>
     /// <param name="style">Width, caps, joins and dash pattern.</param>
     /// <param name="tolerance">Maximum deviation of round joins and caps from true circles.</param>
-    /// <param name="budget">Charged for every polygon point produced.</param>
+    /// <param name="budget">
+    /// Charged as the outline is built (input copies, dash points and every polygon point produced, including
+    /// degenerate polygons that are then discarded), so a crafted stroke fails before its full outline is allocated.
+    /// </param>
     /// <exception cref="ImageCodecException">The stroke outline exceeds the path budget.</exception>
     public static List<Polyline> Stroke(List<Polyline> paths, StrokeStyle style, double tolerance, RenderBudget budget)
     {
@@ -51,10 +66,11 @@ internal static class Stroker
             return output;
         }
 
-        var context = new StrokeContext(style, halfWidth, CircleSegments(halfWidth, tolerance), output);
+        var context = new StrokeContext(style, halfWidth, CircleSegments(halfWidth, tolerance), output, budget);
         bool dashed = IsDashed(style.Dash) && DashCountWithinLimit(paths, style.Dash);
         foreach (Polyline path in paths)
         {
+            budget.AddWork(path.Count * InputPointWork);
             var raw = new List<(double X, double Y)>(path.Count);
             for (int i = 0; i < path.Count; i++)
             {
@@ -64,7 +80,7 @@ internal static class Stroker
             List<(double X, double Y)> points = Deduplicate(raw, path.Closed);
             if (dashed)
             {
-                foreach (List<(double X, double Y)> dash in ApplyDash(points, path.Closed, style.Dash, style.DashPhase))
+                foreach (List<(double X, double Y)> dash in ApplyDash(points, path.Closed, style.Dash, style.DashPhase, budget))
                 {
                     StrokePolyline(context, Deduplicate(dash, closed: false), closed: false);
                 }
@@ -75,7 +91,6 @@ internal static class Stroker
             }
         }
 
-        budget.AddWork(context.Points);
         return output;
     }
 
@@ -166,7 +181,8 @@ internal static class Stroker
     }
 
     /// <summary>Splits a polyline into its dashes (§8.4.3.6).</summary>
-    private static List<List<(double X, double Y)>> ApplyDash(List<(double X, double Y)> points, bool closed, double[] dash, double phase)
+    private static List<List<(double X, double Y)>> ApplyDash(
+        List<(double X, double Y)> points, bool closed, double[] dash, double phase, RenderBudget budget)
     {
         var result = new List<List<(double X, double Y)>>();
         if (points.Count < 2)
@@ -223,6 +239,7 @@ internal static class Stroker
             double position = 0;
             while (length - position > left)
             {
+                budget.AddWork(DashPointWork); // one cut point (ending one dash or starting the next)
                 position += left;
                 double t = position / length;
                 (double X, double Y) cut = (x0 + ((x1 - x0) * t), y0 + ((y1 - y0) * t));
@@ -247,7 +264,11 @@ internal static class Stroker
             }
 
             left -= length - position;
-            current?.Add((x1, y1));
+            if (current is not null)
+            {
+                budget.AddWork(DashPointWork);
+                current.Add((x1, y1));
+            }
         }
 
         if (on && current is { Count: > 1 })
@@ -371,8 +392,8 @@ internal static class Stroker
         return Math.Sqrt((dx * dx) + (dy * dy));
     }
 
-    /// <summary>Collects the stroke polygons and counts their points.</summary>
-    private sealed class StrokeContext(StrokeStyle style, double halfWidth, int circleSegments, List<Polyline> output)
+    /// <summary>Collects the stroke polygons, counts their points and charges every polygon produced to the budget.</summary>
+    private sealed class StrokeContext(StrokeStyle style, double halfWidth, int circleSegments, List<Polyline> output, RenderBudget budget)
     {
         public StrokeStyle Style { get; } = style;
 
@@ -405,6 +426,8 @@ internal static class Stroker
 
         private void Add(Polyline polygon)
         {
+            // Charged before the area check: discarded (degenerate) polygons cost as much to build as kept ones.
+            budget.AddWork(polygon.Count * StrokePointWork);
             double area = polygon.SignedArea();
             if (!double.IsFinite(area) || Math.Abs(area) < 1e-12)
             {

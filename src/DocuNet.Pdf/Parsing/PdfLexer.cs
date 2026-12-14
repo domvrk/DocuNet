@@ -259,10 +259,11 @@ internal sealed class PdfLexer
 
         Position = end;
         ReadOnlyMemory<byte> raw = _data[start..end];
-        return new PdfToken(PdfTokenKind.Name, start, raw, bytes: hasEscape ? DecodeNameEscapes(data[(start + 1)..end]) : null);
+        return new PdfToken(PdfTokenKind.Name, start, raw, bytes: hasEscape ? DecodeNameEscapes(data[(start + 1)..end], start) : null);
     }
 
-    private static byte[] DecodeNameEscapes(ReadOnlySpan<byte> name)
+    /// <exception cref="PdfParseException">The name contains the escape <c>#00</c>: names cannot contain NUL (§7.3.5).</exception>
+    private static byte[] DecodeNameEscapes(ReadOnlySpan<byte> name, int start)
     {
         byte[] decoded = new byte[name.Length]; // escapes only ever shrink the name
         int count = 0;
@@ -272,6 +273,13 @@ internal sealed class PdfLexer
             byte b = name[pos];
             if (b == (byte)'#' && pos + 2 < name.Length && TryHexValue(name[pos + 1], out int hi) && TryHexValue(name[pos + 2], out int lo))
             {
+                if ((hi | lo) == 0)
+                {
+                    // Names cannot contain NUL (§7.3.5). Keeping "#00" literally would make /A#00B decode to the same
+                    // key as the valid /A#2300B, so a malformed key could overwrite a valid dictionary entry.
+                    throw new PdfParseException("Invalid name escape #00: PDF names cannot contain NUL", start + 1 + pos);
+                }
+
                 decoded[count++] = (byte)((hi << 4) | lo);
                 pos += 3;
             }

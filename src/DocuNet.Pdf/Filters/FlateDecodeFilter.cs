@@ -65,8 +65,9 @@ public sealed class FlateDecodeFilter : IPdfStreamFilter
                 output.Add(buffer[..read]);
             }
         }
-        catch (InvalidDataException ex)
+        catch (Exception ex) when (ex is InvalidDataException or IOException)
         {
+            // IOException: System.IO.Compression.ZLibException (e.g. Z_NEED_DICT for a zlib header with FDICT set).
             if (context.Strict || output.Count == 0)
             {
                 throw new PdfFilterException($"FlateDecode: data is not valid {(rawDeflate ? "deflate" : "zlib")} data", ex);

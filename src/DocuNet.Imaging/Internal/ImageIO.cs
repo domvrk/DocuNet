@@ -204,8 +204,9 @@ internal static class ImageIO
                 throw new ImageCodecException($"{format}: {what} holds more data than the expected {output.Length} bytes");
             }
         }
-        catch (InvalidDataException ex)
+        catch (Exception ex) when (ex is InvalidDataException or IOException)
         {
+            // IOException: System.IO.Compression.ZLibException (e.g. Z_NEED_DICT for a zlib header with FDICT set).
             throw new ImageCodecException($"{format}: corrupt deflate data in {what} ({ex.Message})", ex);
         }
 
@@ -283,7 +284,7 @@ internal static class ImageIO
             uint stored = BinaryPrimitives.ReadUInt32BigEndian(compressed.Span[^4..]);
             return stored == Adler32(data) ? data : null;
         }
-        catch (InvalidDataException)
+        catch (Exception ex) when (ex is InvalidDataException or IOException)
         {
             return null;
         }
