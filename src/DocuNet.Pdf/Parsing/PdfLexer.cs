@@ -32,11 +32,40 @@ public sealed class PdfLexer
         Position = position;
     }
 
+    /// <summary>
+    /// Creates a lexer over a window of a larger file. When <paramref name="truncated"/>, the file continues past the
+    /// window: reaching the window's end throws <see cref="PdfWindowExhaustedException"/> instead of treating it as
+    /// the end of input, so the caller can retry with a larger window (see <see cref="PdfByteSource.Parse{T}"/>).
+    /// </summary>
+    internal PdfLexer(ReadOnlyMemory<byte> data, int position, bool truncated)
+        : this(data, position)
+    {
+        IsTruncated = truncated;
+    }
+
+    /// <summary>True when the data is a window that does not reach the end of the file.</summary>
+    internal bool IsTruncated { get; }
+
     /// <summary>The complete input.</summary>
     public ReadOnlyMemory<byte> Data => _data;
 
     /// <summary>The offset of the next byte to be read.</summary>
     public int Position { get; set; }
+
+    /// <summary>
+    /// True when <paramref name="pos"/> is inside the data. At the end of a truncated window this throws instead of
+    /// answering false, since the byte exists in the file but has not been read.
+    /// </summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private bool InRange(int pos, int length)
+    {
+        if (pos < length)
+        {
+            return true;
+        }
+
+        return IsTruncated ? throw new PdfWindowExhaustedException() : false;
+    }
 
     /// <summary>PDF whitespace: NUL, HT, LF, FF, CR, SP (Table 1).</summary>
     public static bool IsWhitespace(byte b) => b is 0x00 or 0x09 or 0x0A or 0x0C or 0x0D or 0x20;
@@ -53,7 +82,7 @@ public sealed class PdfLexer
     {
         ReadOnlySpan<byte> data = _data.Span;
         int pos = Position;
-        while (pos < data.Length)
+        while (InRange(pos, data.Length))
         {
             byte b = data[pos];
             if (IsWhitespace(b))
@@ -63,7 +92,7 @@ public sealed class PdfLexer
             else if (b == (byte)'%')
             {
                 // A comment runs to (but not including) the next CR or LF.
-                while (pos < data.Length && data[pos] is not ((byte)'\r' or (byte)'\n'))
+                while (InRange(pos, data.Length) && data[pos] is not ((byte)'\r' or (byte)'\n'))
                 {
                     pos++;
                 }
@@ -93,7 +122,7 @@ public sealed class PdfLexer
         SkipWhitespaceAndComments();
         ReadOnlySpan<byte> data = _data.Span;
         int start = Position;
-        if (start >= data.Length)
+        if (!InRange(start, data.Length))
         {
             return new PdfToken(PdfTokenKind.EndOfInput, start, ReadOnlyMemory<byte>.Empty);
         }
@@ -111,7 +140,7 @@ public sealed class PdfLexer
                 Position++;
                 return Simple(PdfTokenKind.Keyword, start);
             case (byte)'<':
-                if (start + 1 < data.Length && data[start + 1] == (byte)'<')
+                if (InRange(start + 1, data.Length) && data[start + 1] == (byte)'<')
                 {
                     Position += 2;
                     return Simple(PdfTokenKind.DictionaryStart, start);
@@ -119,7 +148,7 @@ public sealed class PdfLexer
 
                 return ReadHexString(start);
             case (byte)'>':
-                if (start + 1 < data.Length && data[start + 1] == (byte)'>')
+                if (InRange(start + 1, data.Length) && data[start + 1] == (byte)'>')
                 {
                     Position += 2;
                     return Simple(PdfTokenKind.DictionaryEnd, start);
@@ -147,7 +176,7 @@ public sealed class PdfLexer
     {
         ReadOnlySpan<byte> data = _data.Span;
         int end = start;
-        while (end < data.Length && IsRegular(data[end]))
+        while (InRange(end, data.Length) && IsRegular(data[end]))
         {
             end++;
         }
@@ -214,7 +243,7 @@ public sealed class PdfLexer
         ReadOnlySpan<byte> data = _data.Span;
         int end = start + 1; // skip '/'
         bool hasEscape = false;
-        while (end < data.Length && IsRegular(data[end]))
+        while (InRange(end, data.Length) && IsRegular(data[end]))
         {
             hasEscape |= data[end] == (byte)'#';
             end++;
@@ -263,7 +292,7 @@ public sealed class PdfLexer
 
         while (true)
         {
-            if (pos >= data.Length)
+            if (!InRange(pos, data.Length))
             {
                 throw new PdfParseException("Unterminated literal string", start);
             }
@@ -288,7 +317,7 @@ public sealed class PdfLexer
 
                 case (byte)'\r':
                     // Unescaped end-of-line (CR or CR LF) becomes a single LF.
-                    if (pos < data.Length && data[pos] == (byte)'\n')
+                    if (InRange(pos, data.Length) && data[pos] == (byte)'\n')
                     {
                         pos++;
                     }
@@ -308,9 +337,9 @@ public sealed class PdfLexer
     }
 
     /// <summary>Decodes one escape sequence; <paramref name="pos"/> points just past the backslash.</summary>
-    private static int ReadEscape(ReadOnlySpan<byte> data, int pos, List<byte> output)
+    private int ReadEscape(ReadOnlySpan<byte> data, int pos, List<byte> output)
     {
-        if (pos >= data.Length)
+        if (!InRange(pos, data.Length))
         {
             return pos; // A trailing lone backslash; the caller will report the unterminated string.
         }
@@ -327,7 +356,7 @@ public sealed class PdfLexer
 
             case (byte)'\r':
                 // Line continuation: backslash + EOL (CR, LF or CR LF) produces nothing.
-                if (pos < data.Length && data[pos] == (byte)'\n')
+                if (InRange(pos, data.Length) && data[pos] == (byte)'\n')
                 {
                     pos++;
                 }
@@ -339,7 +368,7 @@ public sealed class PdfLexer
             case >= (byte)'0' and <= (byte)'7':
                 // Octal \d, \dd or \ddd. High-order overflow (e.g. \777) is ignored per the spec.
                 int value = e - '0';
-                for (int digits = 1; digits < 3 && pos < data.Length && data[pos] is >= (byte)'0' and <= (byte)'7'; digits++)
+                for (int digits = 1; digits < 3 && InRange(pos, data.Length) && data[pos] is >= (byte)'0' and <= (byte)'7'; digits++)
                 {
                     value = (value << 3) | (data[pos++] - '0');
                 }
@@ -369,7 +398,7 @@ public sealed class PdfLexer
 
         while (true)
         {
-            if (pos >= data.Length)
+            if (!InRange(pos, data.Length))
             {
                 throw new PdfParseException("Unterminated hex string", start);
             }

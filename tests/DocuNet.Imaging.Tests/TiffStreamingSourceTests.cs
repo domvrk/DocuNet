@@ -132,7 +132,10 @@ public sealed class TiffStreamingSourceTests
         byte[] tiff = TiffTestWriter.Write(false, GrayPage(64, 64, pixels, 1));
 
         using var input = new BlockingStream(tiff);
+        // Decoded synchronously: Decode reads any seekable stream in place (DecodeAsync would copy this custom stream).
+#pragma warning disable S6966 // deliberately synchronous, see above
         Document document = new TiffCodec().Decode(input);
+#pragma warning restore S6966
         DocumentPage page = Assert.Single(document.Pages);
 
         input.Block = true;
@@ -174,7 +177,9 @@ public sealed class TiffStreamingSourceTests
     {
         byte[] tiff = TiffTestWriter.Write(false, GrayPage(4, 1, [1, 2, 3, 4], 1));
         var input = new MemoryStream(tiff, writable: false);
+#pragma warning disable S6966 // deliberately synchronous, see above
         Document document = new TiffCodec().Decode(input);
+#pragma warning restore S6966
         return (document, new WeakReference(input));
     }
 

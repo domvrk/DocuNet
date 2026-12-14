@@ -61,4 +61,26 @@ public sealed class BmpCodec : IFormatCodec
         options ??= EncodeOptions.Default;
         BmpEncoder.Encode(ImageIO.RenderFirstPage(document, options.RenderDpi, "BMP"), output);
     }
+
+    /// <inheritdoc />
+    /// <remarks>The input is read with asynchronous reads only (it is read whole into memory, as by <see cref="Decode"/>).</remarks>
+    /// <exception cref="ImageCodecException">The data is not a valid BMP, or exceeds the decode limits.</exception>
+    public async ValueTask<Document> DecodeAsync(Stream input, DecodeOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        byte[] data = await ImageIO.ReadAllAsync(input, _limits, "BMP", cancellationToken).ConfigureAwait(false);
+        return Document.FromRaster(BmpDecoder.Decode(data, _limits), DocumentFormat.Bmp);
+    }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// The image is encoded into memory and then written to <paramref name="output"/> with one asynchronous write; the
+    /// output never sees a synchronous write or flush.
+    /// </remarks>
+    public ValueTask EncodeAsync(Document document, Stream output, EncodeOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        ArgumentNullException.ThrowIfNull(output);
+        options ??= EncodeOptions.Default;
+        return ImageIO.EncodeBufferedAsync(output, buffer => BmpEncoder.Encode(ImageIO.RenderFirstPage(document, options.RenderDpi, "BMP"), buffer), cancellationToken);
+    }
 }

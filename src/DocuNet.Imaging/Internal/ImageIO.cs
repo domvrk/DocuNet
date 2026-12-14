@@ -8,34 +8,117 @@ namespace DocuNet.Imaging.Internal;
 /// <summary>Shared helpers for reading inputs, enforcing budgets and inflating zlib data.</summary>
 internal static class ImageIO
 {
-    /// <summary>Reads the remainder of <paramref name="input"/> into memory, refusing inputs over the budget.</summary>
+    /// <summary>
+    /// The byte budget for an input read whole into one array: <see cref="ImageDecodeLimits.MaxInputBytes"/>, capped at
+    /// <see cref="Array.MaxLength"/>.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">The limit is negative.</exception>
+    internal static long BufferedInputBudget(ImageDecodeLimits limits)
+    {
+        ArgumentNullException.ThrowIfNull(limits);
+        if (limits.MaxInputBytes < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(limits), limits.MaxInputBytes, "MaxInputBytes must not be negative.");
+        }
+        return Math.Min(limits.MaxInputBytes, Array.MaxLength);
+    }
+
+    /// <summary>
+    /// Reads the remainder of <paramref name="input"/> into memory, refusing inputs over the budget (see
+    /// <see cref="BufferedInputBudget"/>); at most one byte past it is ever read.
+    /// </summary>
+    /// <exception cref="ImageCodecException">The input exceeds the budget.</exception>
     public static byte[] ReadAll(Stream input, ImageDecodeLimits limits, string format)
     {
         ArgumentNullException.ThrowIfNull(input);
-
-        if (input.CanSeek)
-        {
-            long remaining = input.Length - input.Position;
-            if (remaining > limits.MaxInputBytes)
-            {
-                throw ImageCodecException.LimitExceeded($"{format}: input of {remaining} bytes exceeds the {limits.MaxInputBytes} byte limit");
-            }
-        }
+        long maxBytes = BufferedInputBudget(limits);
+        CheckSeekableRemaining(input, maxBytes, format);
 
         using var buffer = new MemoryStream();
         byte[] chunk = new byte[81920];
-        int read;
-        while ((read = input.Read(chunk, 0, chunk.Length)) > 0)
+        while (true)
         {
-            if (buffer.Length + read > limits.MaxInputBytes)
+            int read = input.Read(chunk, 0, ReadSize(maxBytes - buffer.Length, chunk.Length));
+            if (read <= 0)
             {
-                throw ImageCodecException.LimitExceeded($"{format}: input exceeds the {limits.MaxInputBytes} byte limit");
+                break;
             }
 
+            CheckRead(read, maxBytes - buffer.Length, maxBytes, format);
             buffer.Write(chunk, 0, read);
         }
 
         return buffer.ToArray();
+    }
+
+    /// <summary>
+    /// Reads the remainder of <paramref name="input"/> into memory with asynchronous reads only, refusing inputs over
+    /// the budget (see <see cref="BufferedInputBudget"/>); at most one byte past it is ever read.
+    /// </summary>
+    /// <exception cref="ImageCodecException">The input exceeds the budget.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public static async ValueTask<byte[]> ReadAllAsync(Stream input, ImageDecodeLimits limits, string format, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        long maxBytes = BufferedInputBudget(limits);
+        cancellationToken.ThrowIfCancellationRequested();
+        CheckSeekableRemaining(input, maxBytes, format);
+
+        using var buffer = new MemoryStream();
+        byte[] chunk = new byte[81920];
+        while (true)
+        {
+            int read = await input.ReadAsync(chunk.AsMemory(0, ReadSize(maxBytes - buffer.Length, chunk.Length)), cancellationToken).ConfigureAwait(false);
+            if (read <= 0)
+            {
+                break;
+            }
+
+            CheckRead(read, maxBytes - buffer.Length, maxBytes, format);
+            await buffer.WriteAsync(chunk.AsMemory(0, read), cancellationToken).ConfigureAwait(false); // in memory: completes synchronously
+        }
+
+        return buffer.ToArray();
+    }
+
+    private static void CheckSeekableRemaining(Stream input, long maxBytes, string format)
+    {
+        if (input.CanSeek)
+        {
+            long remaining = input.Length - input.Position;
+            if (remaining > maxBytes)
+            {
+                throw ImageCodecException.LimitExceeded($"{format}: input of {remaining} bytes exceeds the {maxBytes} byte limit");
+            }
+        }
+    }
+
+    /// <summary>How much to ask for: a full chunk, or one byte past the remaining <paramref name="budget"/> to detect a longer input.</summary>
+    private static int ReadSize(long budget, int chunkLength) => budget >= chunkLength ? chunkLength : (int)(budget + 1);
+
+    /// <summary>Rejects a read larger than the remaining budget (compared before adding, so nothing can overflow).</summary>
+    private static void CheckRead(int read, long budget, long maxBytes, string format)
+    {
+        if (read > budget)
+        {
+            throw ImageCodecException.LimitExceeded($"{format}: input exceeds the {maxBytes} byte limit");
+        }
+    }
+
+    /// <summary>
+    /// Runs a synchronous encoder against an in-memory buffer and copies the result to <paramref name="output"/> with
+    /// one asynchronous write (then an asynchronous flush), so the caller's stream sees no synchronous I/O. For the
+    /// single-image formats, whose encoded size is bounded by one page.
+    /// </summary>
+    public static async ValueTask EncodeBufferedAsync(Stream output, Action<Stream> encode, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(output);
+        cancellationToken.ThrowIfCancellationRequested();
+        using var buffer = new MemoryStream();
+        encode(buffer);
+        cancellationToken.ThrowIfCancellationRequested();
+        await output.WriteAsync(buffer.GetBuffer().AsMemory(0, (int)buffer.Length), cancellationToken).ConfigureAwait(false);
+        await output.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Validates image dimensions against the limits.</summary>

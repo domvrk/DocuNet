@@ -242,7 +242,7 @@ public sealed class PdfDocumentBuilder
             throw new InvalidOperationException("A PDF document needs at least one page.");
         }
 
-        var stream = new PageStream(output);
+        var stream = new PageStream(new PdfWriter(output));
         foreach (IPageEntry page in _pages)
         {
             WritePage(stream, page);
@@ -272,13 +272,90 @@ public sealed class PdfDocumentBuilder
             throw new InvalidOperationException("A PDF document needs at least one page.");
         }
 
-        var stream = new PageStream(output);
+        var stream = new PageStream(new PdfWriter(output));
         for (int i = 0; i < pages.Count; i++)
         {
             WritePage(stream, RenderImagePage(pages[i], dpi, options));
         }
 
         Finish(stream, BuildInfo());
+        return stream.Kids.Count;
+    }
+
+    /// <summary>
+    /// Asynchronously writes the document to <paramref name="output"/> (which need not be seekable), with the same bytes
+    /// as <see cref="Save"/> but only asynchronous writes and flushes, so async-only streams (ASP.NET Core response bodies
+    /// with <c>AllowSynchronousIO = false</c>, blob upload streams) work. Each page is written before the next is
+    /// serialized, and cancellation is checked between pages; a cancelled save leaves an incomplete PDF on the output.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">No pages were added.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public Task SaveAsync(Stream output, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(output);
+        if (_pages.Count == 0)
+        {
+            throw new InvalidOperationException("A PDF document needs at least one page.");
+        }
+
+        return SaveCoreAsync(output, cancellationToken);
+    }
+
+    private async Task SaveCoreAsync(Stream output, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var stream = new PageStream(PdfWriter.CreateDeferred(output));
+        await stream.Writer.WritePendingAsync(cancellationToken).ConfigureAwait(false);
+        foreach (IPageEntry page in _pages)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            WritePage(stream, page);
+            await stream.Writer.WritePendingAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        Finish(stream, BuildInfo());
+        await stream.Writer.FlushAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Asynchronous counterpart of <see cref="StreamImagePages"/>, with identical output: each page is rendered, encoded
+    /// and written with asynchronous writes only (its raster dropped) before the next is rendered, and cancellation is
+    /// checked between pages. The output is flushed asynchronously at the end.
+    /// </summary>
+    /// <returns>The number of pages written.</returns>
+    /// <exception cref="InvalidOperationException">There are no pages (nothing has been written then).</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    internal Task<int> StreamImagePagesAsync(
+        Stream output, IReadOnlyList<DocumentPage> pages, double dpi, PdfImageEncodingOptions? options, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(output);
+        ArgumentNullException.ThrowIfNull(pages);
+        if (pages.Count == 0)
+        {
+            throw new InvalidOperationException("A PDF document needs at least one page.");
+        }
+
+        return StreamImagePagesCoreAsync(output, pages, dpi, options, cancellationToken);
+    }
+
+    private async Task<int> StreamImagePagesCoreAsync(
+        Stream output, IReadOnlyList<DocumentPage> pages, double dpi, PdfImageEncodingOptions? options, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var stream = new PageStream(PdfWriter.CreateDeferred(output));
+        await stream.Writer.WritePendingAsync(cancellationToken).ConfigureAwait(false);
+        for (int i = 0; i < pages.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // Rendered and encoded out of line, so no reference to the raster is captured by this state machine; only
+            // the page's serialized objects are queued, then written.
+            WritePage(stream, RenderImagePage(pages[i], dpi, options));
+            await stream.Writer.WritePendingAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        Finish(stream, BuildInfo());
+        await stream.Writer.FlushAsync(cancellationToken).ConfigureAwait(false);
         return stream.Kids.Count;
     }
 
@@ -864,9 +941,9 @@ public sealed class PdfDocumentBuilder
     /// </summary>
     private sealed class PageStream
     {
-        public PageStream(Stream output)
+        public PageStream(PdfWriter writer)
         {
-            Writer = new PdfWriter(output);
+            Writer = writer;
             Catalog = Writer.Allocate();
             PagesRoot = Writer.Allocate();
         }

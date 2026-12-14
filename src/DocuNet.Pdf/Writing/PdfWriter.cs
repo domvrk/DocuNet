@@ -18,8 +18,17 @@ namespace DocuNet.Pdf.Writing;
 /// the writer started).
 /// </para>
 /// <para>
-/// If writing to the output throws, the writer becomes faulted and refuses all further writes, because the bytes on
-/// the stream no longer match its offset bookkeeping.
+/// For outputs that only allow asynchronous I/O (ASP.NET Core response bodies with <c>AllowSynchronousIO = false</c>,
+/// blob upload streams), create the writer with <see cref="CreateAsync"/> and use <see cref="WriteObjectAsync(PdfObject, CancellationToken)"/>,
+/// <see cref="FinishAsync"/> and <see cref="FlushAsync"/>. Such a writer never writes synchronously: the synchronous
+/// <see cref="WriteObject(PdfObject)"/> and <see cref="Finish"/> only queue their bytes in memory, and the next
+/// asynchronous call writes them. A writer made with the constructor may use the asynchronous methods too.
+/// </para>
+/// <para>
+/// If writing to the output throws (or an asynchronous write is cancelled once started), the writer becomes faulted,
+/// drops any queued bytes and refuses all further writes, because the bytes on the stream no longer match its offset
+/// bookkeeping. The writer is not thread-safe, and calls must not overlap: while an asynchronous method is writing,
+/// every other call (synchronous or asynchronous) throws <see cref="InvalidOperationException"/>.
 /// </para>
 /// <para>Typical use:</para>
 /// <code>
@@ -39,9 +48,21 @@ public sealed class PdfWriter
 
     private readonly Stream _output;
     private readonly List<long> _offsets = [0]; // index = object number; -1 = allocated but not yet written
-    private readonly MemoryStream _scratch = new();
+    private MemoryStream _scratch = new();
     private bool _finished;
     private bool _faulted;
+
+    /// <summary>True while an asynchronous method is writing <see cref="_pending"/>; every other operation is refused meanwhile.</summary>
+    private bool _draining;
+
+    /// <summary>
+    /// True while output is queued in <see cref="_pending"/> instead of written: always for a writer made by
+    /// <see cref="CreateAsync"/>, and during the synchronous part of each asynchronous method.
+    /// </summary>
+    private bool _deferOutput;
+
+    /// <summary>Bytes already counted in <see cref="Position"/> but not yet written to the output, in order.</summary>
+    private readonly List<ReadOnlyMemory<byte>> _pending = [];
 
     /// <summary>Creates a writer and immediately writes the <c>%PDF-x.y</c> header and the binary marker comment.</summary>
     /// <param name="output">The destination; it is written forward only and is not disposed.</param>
@@ -52,6 +73,36 @@ public sealed class PdfWriter
     /// seekable stream, whose <see cref="Stream.Position"/> is used instead.
     /// </param>
     public PdfWriter(Stream output, string version = "1.4", long initialOffset = 0)
+        : this(output, version, initialOffset, deferOutput: false)
+    {
+    }
+
+    /// <summary>
+    /// Creates a writer that only ever writes <paramref name="output"/> asynchronously, and writes the <c>%PDF-x.y</c>
+    /// header and binary marker comment with <see cref="Stream.WriteAsync(ReadOnlyMemory{byte}, CancellationToken)"/>.
+    /// </summary>
+    /// <remarks>
+    /// Synchronous <see cref="WriteObject(PdfObject)"/> and <see cref="Finish"/> calls on the returned writer only queue
+    /// bytes; they reach the output with the next <see cref="WriteObjectAsync(PdfObject, CancellationToken)"/>,
+    /// <see cref="FinishAsync"/> or <see cref="FlushAsync"/>.
+    /// </remarks>
+    /// <param name="output">The destination; it is written forward only and is not disposed.</param>
+    /// <param name="version">The PDF version written in the header (default <c>1.4</c>).</param>
+    /// <param name="initialOffset">As for the constructor: bytes already written to a non-seekable output.</param>
+    /// <param name="cancellationToken">Cancels writing the header.</param>
+    public static async ValueTask<PdfWriter> CreateAsync(
+        Stream output, string version = "1.4", long initialOffset = 0, CancellationToken cancellationToken = default)
+    {
+        PdfWriter writer = CreateDeferred(output, version, initialOffset);
+        await writer.WritePendingAsync(cancellationToken).ConfigureAwait(false);
+        return writer;
+    }
+
+    /// <summary>A writer that queues all output (its header included) until <see cref="WritePendingAsync"/> or <see cref="FlushAsync"/>.</summary>
+    internal static PdfWriter CreateDeferred(Stream output, string version = "1.4", long initialOffset = 0) =>
+        new(output, version, initialOffset, deferOutput: true);
+
+    private PdfWriter(Stream output, string version, long initialOffset, bool deferOutput)
     {
         ArgumentNullException.ThrowIfNull(output);
         ArgumentException.ThrowIfNullOrWhiteSpace(version);
@@ -70,6 +121,7 @@ public sealed class PdfWriter
         }
 
         _output = output;
+        _deferOutput = deferOutput;
         Position = output.CanSeek ? output.Position : initialOffset;
         WriteRaw(Encoding.ASCII.GetBytes($"%PDF-{version}\n"));
         WriteRaw(BinaryComment);
@@ -97,22 +149,27 @@ public sealed class PdfWriter
 
     /// <summary>Allocates a new object number and writes <paramref name="value"/> as that indirect object.</summary>
     /// <remarks>The object is serialized before its number is committed, so a value that cannot be serialized leaves no allocated-but-unwritten object behind.</remarks>
-    public PdfIndirectReference WriteObject(PdfObject value)
+    public PdfIndirectReference WriteObject(PdfObject value) => WriteNewObject(value, CancellationToken.None);
+
+    /// <summary>Writes <paramref name="value"/> as the indirect object previously reserved with <see cref="Allocate"/>.</summary>
+    /// <exception cref="InvalidOperationException">The object was not allocated by this writer or was already written.</exception>
+    public void WriteObject(PdfIndirectReference reference, PdfObject value) => WriteReservedObject(reference, value, CancellationToken.None);
+
+    private PdfIndirectReference WriteNewObject(PdfObject value, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(value);
         EnsureNotFinished();
 
         int number = _offsets.Count;
         SerializeIndirect(number, value);
+        cancellationToken.ThrowIfCancellationRequested(); // serializing can take a while; nothing is committed yet
         EnsureOffsetFits(number);
         _offsets.Add(-1);
         Commit(number);
         return new PdfIndirectReference(number, 0);
     }
 
-    /// <summary>Writes <paramref name="value"/> as the indirect object previously reserved with <see cref="Allocate"/>.</summary>
-    /// <exception cref="InvalidOperationException">The object was not allocated by this writer or was already written.</exception>
-    public void WriteObject(PdfIndirectReference reference, PdfObject value)
+    private void WriteReservedObject(PdfIndirectReference reference, PdfObject value, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(reference);
         ArgumentNullException.ThrowIfNull(value);
@@ -130,7 +187,149 @@ public sealed class PdfWriter
         }
 
         SerializeIndirect(number, value);
+        cancellationToken.ThrowIfCancellationRequested(); // serializing can take a while; nothing is committed yet
         Commit(number);
+    }
+
+    /// <summary>
+    /// Asynchronously allocates a new object number and writes <paramref name="value"/> as that indirect object (see
+    /// <see cref="WriteObject(PdfObject)"/>), writing the output with asynchronous I/O only.
+    /// </summary>
+    /// <remarks>
+    /// Cancellation is checked before anything is committed: a token that is already cancelled leaves the writer
+    /// untouched. Once the object is committed, a failure or cancellation while writing it faults the writer.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">Another asynchronous operation on this writer is still writing.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public async ValueTask<PdfIndirectReference> WriteObjectAsync(PdfObject value, CancellationToken cancellationToken = default)
+    {
+        EnsureNotFinished();
+        cancellationToken.ThrowIfCancellationRequested();
+        PdfIndirectReference reference = Deferred(() => WriteNewObject(value, cancellationToken));
+        await DrainAsync(flush: false, cancellationToken).ConfigureAwait(false);
+        return reference;
+    }
+
+    /// <summary>
+    /// Asynchronously writes <paramref name="value"/> as the indirect object previously reserved with
+    /// <see cref="Allocate"/> (see <see cref="WriteObject(PdfIndirectReference, PdfObject)"/>).
+    /// </summary>
+    /// <remarks>As for <see cref="WriteObjectAsync(PdfObject, CancellationToken)"/>.</remarks>
+    /// <exception cref="InvalidOperationException">Another asynchronous operation on this writer is still writing.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public async ValueTask WriteObjectAsync(PdfIndirectReference reference, PdfObject value, CancellationToken cancellationToken = default)
+    {
+        EnsureNotFinished();
+        cancellationToken.ThrowIfCancellationRequested();
+        Deferred(() =>
+        {
+            WriteReservedObject(reference, value, cancellationToken);
+            return true;
+        });
+        await DrainAsync(flush: false, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Asynchronously writes the cross-reference table and trailer (see <see cref="Finish"/>) and flushes the output,
+    /// with asynchronous I/O only.
+    /// </summary>
+    /// <remarks>
+    /// Cancellation is checked before the trailer is committed; once it is, a failure or cancellation while writing or
+    /// flushing faults the writer.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">Another asynchronous operation on this writer is still writing.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public async ValueTask FinishAsync(PdfIndirectReference root, PdfIndirectReference? info = null, CancellationToken cancellationToken = default)
+    {
+        EnsureNotFinished();
+        cancellationToken.ThrowIfCancellationRequested();
+        Deferred(() =>
+        {
+            FinishCore(root, info, cancellationToken);
+            return true;
+        });
+        await DrainAsync(flush: true, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Writes any queued bytes and flushes the output, asynchronously.</summary>
+    /// <remarks>
+    /// A token that is already cancelled leaves the queue intact (nothing has been written); a write or flush that fails
+    /// or is cancelled once started faults the writer.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">
+    /// A previous write to the output failed, or another asynchronous operation on this writer is still writing.
+    /// </exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public async ValueTask FlushAsync(CancellationToken cancellationToken = default)
+    {
+        EnsureUsable();
+        cancellationToken.ThrowIfCancellationRequested();
+        await DrainAsync(flush: true, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Writes the queued bytes to the output asynchronously (without flushing it). Cancellation before the first write
+    /// leaves the queue intact; a write that fails or is cancelled part-way faults the writer.
+    /// </summary>
+    internal async ValueTask WritePendingAsync(CancellationToken cancellationToken)
+    {
+        EnsureUsable();
+        cancellationToken.ThrowIfCancellationRequested();
+        await DrainAsync(flush: false, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Writes <see cref="_pending"/> to the output (and flushes it when <paramref name="flush"/>), rejecting any other
+    /// operation on the writer while it runs. Any exception once it has started (a failed or cancelled write or flush)
+    /// faults the writer and drops the queue: the output may hold part of the queued bytes, so neither retrying nor
+    /// keeping the buffers would help.
+    /// </summary>
+    private async ValueTask DrainAsync(bool flush, CancellationToken cancellationToken)
+    {
+        if (_pending.Count == 0 && !flush)
+        {
+            return;
+        }
+
+        _draining = true;
+        try
+        {
+            foreach (ReadOnlyMemory<byte> pending in _pending)
+            {
+                await _output.WriteAsync(pending, cancellationToken).ConfigureAwait(false);
+            }
+
+            _pending.Clear();
+            if (flush)
+            {
+                await _output.FlushAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            _faulted = true;
+            _pending.Clear();
+            throw;
+        }
+        finally
+        {
+            _draining = false;
+        }
+    }
+
+    /// <summary>Runs <paramref name="operation"/> with output queued rather than written.</summary>
+    private T Deferred<T>(Func<T> operation)
+    {
+        bool previous = _deferOutput;
+        _deferOutput = true;
+        try
+        {
+            return operation();
+        }
+        finally
+        {
+            _deferOutput = previous;
+        }
     }
 
     /// <summary>Serializes <c>n 0 obj ... endobj</c> into the scratch buffer without touching the output.</summary>
@@ -156,7 +355,18 @@ public sealed class PdfWriter
     {
         EnsureOffsetFits(number);
         long offset = Position;
-        WriteRaw(_scratch.GetBuffer().AsSpan(0, (int)_scratch.Length));
+        if (_deferOutput)
+        {
+            // Hand the serialized object over to the queue as it is (a page image is not copied again).
+            _pending.Add(_scratch.GetBuffer().AsMemory(0, (int)_scratch.Length));
+            Position += _scratch.Length;
+            _scratch = new MemoryStream();
+        }
+        else
+        {
+            WriteRaw(_scratch.GetBuffer().AsSpan(0, (int)_scratch.Length));
+        }
+
         _offsets[number] = offset;
     }
 
@@ -165,7 +375,9 @@ public sealed class PdfWriter
     /// <c>startxref</c> and <c>%%EOF</c>, then flushes the output. No further objects may be written.
     /// </summary>
     /// <exception cref="InvalidOperationException">An allocated object was never written, or the writer is finished.</exception>
-    public void Finish(PdfIndirectReference root, PdfIndirectReference? info = null)
+    public void Finish(PdfIndirectReference root, PdfIndirectReference? info = null) => FinishCore(root, info, CancellationToken.None);
+
+    private void FinishCore(PdfIndirectReference root, PdfIndirectReference? info, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(root);
         EnsureNotFinished();
@@ -208,14 +420,25 @@ public sealed class PdfWriter
         }
 
         builder.Append("trailer\n");
-        WriteRaw(Encoding.ASCII.GetBytes(builder.ToString()));
+        byte[] xref = Encoding.ASCII.GetBytes(builder.ToString());
 
         _scratch.SetLength(0);
         WriteDirect(_scratch, new PdfDictionary(trailer), depth: 0);
         WriteAscii(_scratch, "\nstartxref\n");
         WriteAscii(_scratch, xrefOffset.ToString(CultureInfo.InvariantCulture));
         WriteAscii(_scratch, "\n%%EOF\n");
+
+        // Building the table can take a while for large documents; nothing is committed yet.
+        cancellationToken.ThrowIfCancellationRequested();
+        WriteRaw(xref);
         WriteRaw(_scratch.GetBuffer().AsSpan(0, (int)_scratch.Length));
+
+        if (_deferOutput)
+        {
+            // Queued: the asynchronous caller (FinishAsync, or FlushAsync for a CreateAsync writer) writes and flushes.
+            _finished = true;
+            return;
+        }
 
         try
         {
@@ -273,15 +496,88 @@ public sealed class PdfWriter
         return text == "-0" ? "0" : text;
     }
 
+    /// <summary>
+    /// Formats a real number object for PDF with full <see cref="double"/> precision: the shortest decimal that reads back
+    /// as exactly <paramref name="value"/>, invariant culture, never exponent notation (which PDF does not allow).
+    /// </summary>
+    /// <remarks>
+    /// Used for <see cref="PdfReal"/> objects, so copied page boxes and resource numbers keep their exact values;
+    /// <see cref="FormatReal"/> (6 decimals) is for generated content-stream operands.
+    /// </remarks>
+    /// <exception cref="ArgumentOutOfRangeException">The value is NaN or infinite.</exception>
+    internal static string FormatRealExact(double value)
+    {
+        if (!double.IsFinite(value))
+        {
+            throw new ArgumentOutOfRangeException(nameof(value), value, "PDF real numbers must be finite.");
+        }
+
+        // "R" gives the shortest round-trippable digits, but may use exponent notation: expand it.
+        string text = value.ToString("R", CultureInfo.InvariantCulture);
+        int e = text.IndexOfAny(['E', 'e']);
+        if (e < 0)
+        {
+            return text == "-0" ? "0" : text;
+        }
+
+        int exponent = int.Parse(text.AsSpan(e + 1), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture);
+        ReadOnlySpan<char> mantissa = text.AsSpan(0, e);
+        bool negative = mantissa.Length > 0 && mantissa[0] == '-';
+        if (negative)
+        {
+            mantissa = mantissa[1..];
+        }
+
+        int dot = mantissa.IndexOf('.');
+        string digits = dot < 0 ? mantissa.ToString() : string.Concat(mantissa[..dot], mantissa[(dot + 1)..]);
+        int integerDigits = (dot < 0 ? mantissa.Length : dot) + exponent; // digits before the decimal point
+
+        var result = new StringBuilder(digits.Length + Math.Abs(exponent) + 3);
+        if (negative)
+        {
+            result.Append('-');
+        }
+
+        if (integerDigits <= 0)
+        {
+            result.Append("0.").Append('0', -integerDigits).Append(digits);
+        }
+        else if (integerDigits >= digits.Length)
+        {
+            result.Append(digits).Append('0', integerDigits - digits.Length);
+        }
+        else
+        {
+            result.Append(digits, 0, integerDigits).Append('.').Append(digits, integerDigits, digits.Length - integerDigits);
+        }
+
+        return result.ToString();
+    }
+
     private void WriteRaw(ReadOnlySpan<byte> bytes)
     {
+        if (_deferOutput)
+        {
+            _pending.Add(bytes.ToArray());
+            Position += bytes.Length;
+            return;
+        }
+
         try
         {
+            // Bytes queued by an asynchronous call that was cancelled before writing them come first.
+            foreach (ReadOnlyMemory<byte> pending in _pending)
+            {
+                _output.Write(pending.Span);
+            }
+
+            _pending.Clear();
             _output.Write(bytes);
         }
         catch
         {
             _faulted = true;
+            _pending.Clear();
             throw;
         }
 
@@ -290,14 +586,25 @@ public sealed class PdfWriter
 
     private void EnsureNotFinished()
     {
+        EnsureUsable();
+        if (_finished)
+        {
+            throw new InvalidOperationException("The PDF trailer has already been written.");
+        }
+    }
+
+    /// <summary>Throws when the writer is faulted, or while an asynchronous write is in flight (overlapping calls).</summary>
+    private void EnsureUsable()
+    {
         if (_faulted)
         {
             throw new InvalidOperationException("A previous write to the output failed; the PDF is incomplete and cannot be continued.");
         }
 
-        if (_finished)
+        if (_draining)
         {
-            throw new InvalidOperationException("The PDF trailer has already been written.");
+            throw new InvalidOperationException(
+                "An asynchronous write on this PdfWriter is still in progress; await it before calling the writer again (it is not thread-safe).");
         }
     }
 
@@ -359,7 +666,7 @@ public sealed class PdfWriter
                 WriteAscii(buffer, integer.Value.ToString(CultureInfo.InvariantCulture));
                 break;
             case PdfReal real:
-                WriteAscii(buffer, FormatReal(real.Value));
+                WriteAscii(buffer, FormatRealExact(real.Value));
                 break;
             case PdfName name:
                 WriteName(buffer, name.Value);

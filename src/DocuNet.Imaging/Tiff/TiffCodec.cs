@@ -86,4 +86,41 @@ public sealed class TiffCodec : IFormatCodec
         options ??= EncodeOptions.Default;
         TiffEncoder.Encode(document, output, options.RenderDpi, _compression);
     }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// <para>
+    /// Any <paramref name="input"/> other than a <see cref="MemoryStream"/> or <see cref="FileStream"/>, seekable or not
+    /// (an ASP.NET Core request body, a network stream, a cloud blob stream such as Azure's <c>OpenReadAsync</c>
+    /// result), is copied with asynchronous reads only, into memory up to 4 MiB and beyond that into a temporary file
+    /// written asynchronously; the copy is owned by the returned document and deleted when it is disposed, or straight
+    /// away if the copy fails or is cancelled. The structure of the file is then read from that copy, so the caller's
+    /// stream is never read synchronously.
+    /// </para>
+    /// <para>
+    /// A <see cref="MemoryStream"/> or <see cref="FileStream"/> is read in place exactly as by <see cref="Decode"/>,
+    /// with synchronous positioned reads while decoding and when pages are rendered; keep it open until the document is
+    /// disposed.
+    /// </para>
+    /// </remarks>
+    /// <exception cref="ImageCodecException">The data is not a supported TIFF, or exceeds the decode limits.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public ValueTask<Document> DecodeAsync(Stream input, DecodeOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        return TiffDecoder.DecodeAsync(input, options ?? DecodeOptions.Default, _limits, cancellationToken);
+    }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// Produces the same bytes as <see cref="Encode"/>, written with asynchronous writes only: each page is rendered,
+    /// compressed and written before the next is rendered, and cancellation is checked between pages.
+    /// </remarks>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public ValueTask EncodeAsync(Document document, Stream output, EncodeOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(output);
+        options ??= EncodeOptions.Default;
+        return TiffEncoder.EncodeAsync(document, output, options.RenderDpi, _compression, cancellationToken);
+    }
 }

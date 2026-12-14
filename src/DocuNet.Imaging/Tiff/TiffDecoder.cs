@@ -61,9 +61,30 @@ internal sealed class TiffDecoder : IDisposable
     /// non-seekable input, its spilled copy). A seekable input is read in place and must stay open until the document
     /// is disposed; it is never disposed here.
     /// </summary>
-    public static Document Decode(Stream input, DecodeOptions options, ImageDecodeLimits limits)
+    public static Document Decode(Stream input, DecodeOptions options, ImageDecodeLimits limits) =>
+        Decode(TiffByteSource.Open(input, limits), options, limits);
+
+    /// <summary>
+    /// Asynchronous counterpart of <see cref="Decode(Stream, DecodeOptions, ImageDecodeLimits)"/>: any input but a
+    /// <see cref="MemoryStream"/> or <see cref="FileStream"/> is copied with asynchronous reads only (see
+    /// <see cref="TiffByteSource.OpenAsync"/>); the structure is then read from that copy. A memory or file stream is
+    /// read in place, synchronously.
+    /// </summary>
+    public static async ValueTask<Document> DecodeAsync(Stream input, DecodeOptions options, ImageDecodeLimits limits, CancellationToken cancellationToken)
     {
-        TiffByteSource source = TiffByteSource.Open(input, limits);
+        TiffByteSource source = await TiffByteSource.OpenAsync(input, limits, cancellationToken).ConfigureAwait(false);
+        if (cancellationToken.IsCancellationRequested)
+        {
+            source.Dispose();
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+
+        return Decode(source, options, limits);
+    }
+
+    /// <summary>Reads the structure of the TIFF in <paramref name="source"/>, which the returned document owns (or which is disposed on failure).</summary>
+    private static Document Decode(TiffByteSource source, DecodeOptions options, ImageDecodeLimits limits)
+    {
         TiffDecoder? decoder = null;
         try
         {

@@ -20,6 +20,13 @@ namespace DocuNet.Pdf;
 /// and a page that is one full-page image renders losslessly at the image's native resolution.
 /// </para>
 /// <para>
+/// The input is not loaded whole: a seekable stream is read in place on demand (keep it open until the returned
+/// <see cref="Document"/> is disposed), and a non-seekable stream is copied to memory up to 4 MiB and beyond that to
+/// a temporary file. The document owns that copy: dispose it to release (and delete) it. Rendering a page after the
+/// document is disposed, or after a seekable input is closed, throws <see cref="ObjectDisposedException"/>. Large
+/// streams such as page images are not cached between pages, so memory use stays bounded by the page being rendered.
+/// </para>
+/// <para>
 /// Encoding: raster pages are embedded as they are; vector pages are rendered at
 /// <see cref="EncodeOptions.RenderDpi"/> first. Each page keeps its physical size. Pages are rendered, encoded and
 /// written one at a time through a forward-only writer, so the output stream need not be seekable and memory use is
@@ -95,9 +102,62 @@ public sealed class PdfCodec : IFormatCodec
             throw new ArgumentOutOfRangeException(nameof(options), "StartPage and PageCount must not be negative.");
         }
 
-        byte[] data = ReadBounded(input, _limits.MaxInputBytes);
-        PdfDocument pdf = PdfDocument.Open(data, _openOptions);
+        PdfDocument pdf = PdfDocument.OpenStreaming(input, _openOptions, _limits.MaxInputBytes);
+        try
+        {
+            return CreateDocument(pdf, start, options.PageCount);
+        }
+        catch
+        {
+            pdf.Dispose();
+            throw;
+        }
+    }
 
+    /// <inheritdoc />
+    /// <remarks>
+    /// Any <paramref name="input"/> other than a <see cref="MemoryStream"/> or <see cref="FileStream"/> (seekable or not)
+    /// is copied with asynchronous reads only (see <see cref="PdfDocument.OpenStreamingAsync"/>): into memory up to
+    /// 4 MiB, beyond that into a temporary file written asynchronously and deleted when the returned document is
+    /// disposed, or straight away on failure or cancellation. A memory or file stream is read in place with synchronous
+    /// positioned reads, as by <see cref="Decode"/>.
+    /// </remarks>
+    /// <exception cref="ImageCodecException">The input exceeds <see cref="ImageDecodeLimits.MaxInputBytes"/>.</exception>
+    /// <exception cref="PdfParseException">The input is not a readable PDF.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">The requested page range is invalid.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public ValueTask<Document> DecodeAsync(Stream input, DecodeOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        options ??= DecodeOptions.Default;
+
+        int start = options.StartPage ?? 0;
+        if (start < 0 || options.PageCount < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "StartPage and PageCount must not be negative.");
+        }
+
+        return DecodeCoreAsync(input, start, options.PageCount, cancellationToken);
+    }
+
+    private async ValueTask<Document> DecodeCoreAsync(Stream input, int start, int? pageCount, CancellationToken cancellationToken)
+    {
+        PdfDocument pdf = await PdfDocument.OpenStreamingAsync(input, _openOptions, _limits.MaxInputBytes, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return CreateDocument(pdf, start, pageCount);
+        }
+        catch
+        {
+            pdf.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Wraps the requested pages of <paramref name="pdf"/> in a document that owns (and disposes) it.</summary>
+    private Document CreateDocument(PdfDocument pdf, int start, int? requestedCount)
+    {
         // The whole document must fit MaxPages, whatever range is requested; the page tree walk stops at the limit.
         if (!pdf.TryGetPages(_limits.MaxPages, out IReadOnlyList<PdfPage> allPages))
         {
@@ -108,17 +168,19 @@ public sealed class PdfCodec : IFormatCodec
 
         if (start >= pageTotal && pageTotal > 0)
         {
-            throw new ArgumentOutOfRangeException(nameof(options), $"StartPage {start} is beyond the last page ({pageTotal} pages).");
+#pragma warning disable S3928 // The parameter is the caller's DecodeOptions, as in Decode.
+            throw new ArgumentOutOfRangeException("options", $"StartPage {start} is beyond the last page ({pageTotal} pages).");
+#pragma warning restore S3928
         }
 
-        int count = Math.Min(options.PageCount ?? int.MaxValue, pageTotal - start);
+        int count = Math.Min(requestedCount ?? int.MaxValue, pageTotal - start);
         var pages = new List<DocumentPage>(Math.Max(count, 0));
         for (int i = start; i < start + count; i++)
         {
-            pages.Add(CreatePage(allPages[i]));
+            pages.Add(CreatePage(pdf, allPages[i]));
         }
 
-        return new Document(pages, DocumentFormat.Pdf);
+        return new Document(pages, DocumentFormat.Pdf, backingResource: pdf);
     }
 
     /// <inheritdoc />
@@ -143,46 +205,42 @@ public sealed class PdfCodec : IFormatCodec
         new PdfDocumentBuilder().StreamImagePages(output, document.Pages, dpi, imageOptions);
     }
 
-    private DocumentPage CreatePage(PdfPage page)
+    /// <inheritdoc />
+    /// <remarks>
+    /// Produces the same bytes as <see cref="Encode"/>, written with asynchronous writes and flushes only, so async-only
+    /// outputs work: each page is rendered, encoded and written (its raster dropped) before the next is rendered, and
+    /// cancellation is checked between pages. A cancelled or failed encode leaves an incomplete PDF on the output.
+    /// </remarks>
+    /// <exception cref="ArgumentException">The document has no pages.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public ValueTask EncodeAsync(Document document, Stream output, EncodeOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        ArgumentNullException.ThrowIfNull(output);
+        options ??= EncodeOptions.Default;
+        if (document.PageCount == 0)
+        {
+            throw new ArgumentException("Cannot encode a document with no pages as PDF.", nameof(document));
+        }
+
+        PdfImageEncodingOptions imageOptions = _imageOptions.Compression == PdfImageCompression.Jpeg
+            ? _imageOptions with { JpegQuality = options.Quality }
+            : _imageOptions;
+        return new ValueTask(new PdfDocumentBuilder().StreamImagePagesAsync(output, document.Pages, options.RenderDpi, imageOptions, cancellationToken));
+    }
+
+    private DocumentPage CreatePage(PdfDocument pdf, PdfPage page)
     {
         PdfRectangle box = PdfPageRenderer.VisibleBox(page);
         bool swap = page.Rotation is 90 or 270;
         double width = swap ? box.Height : box.Width;
         double height = swap ? box.Width : box.Height;
         ImageDecodeLimits limits = _limits;
-        return DocumentPage.FromVector(width, height, dpi => page.Render(new PdfRenderOptions { Dpi = dpi, Limits = limits }));
-    }
-
-    /// <summary>
-    /// Reads the rest of <paramref name="input"/>, refusing more than <paramref name="maxBytes"/> (capped at
-    /// <see cref="Array.MaxLength"/>). Works on non-seekable streams, from which at most one byte beyond the limit is
-    /// read (to detect that the input is longer).
-    /// </summary>
-    private static byte[] ReadBounded(Stream input, long maxBytes)
-    {
-        maxBytes = Math.Min(maxBytes, Array.MaxLength);
-        if (input.CanSeek)
+        return DocumentPage.FromVector(width, height, dpi =>
         {
-            long remaining = input.Length - input.Position;
-            if (remaining > maxBytes)
-            {
-                throw ImageCodecException.LimitExceeded($"PDF: input of {remaining} bytes exceeds the {maxBytes} byte limit");
-            }
-        }
-
-        using var buffer = new MemoryStream();
-        byte[] chunk = new byte[81920];
-        int read;
-        while ((read = input.Read(chunk, 0, (int)Math.Min(chunk.Length, maxBytes - buffer.Length + 1))) > 0)
-        {
-            if (buffer.Length + read > maxBytes)
-            {
-                throw ImageCodecException.LimitExceeded($"PDF: input exceeds the {maxBytes} byte limit");
-            }
-
-            buffer.Write(chunk, 0, read);
-        }
-
-        return buffer.ToArray();
+            // Fail clearly (rather than render from cached objects only) once the document or its input is closed.
+            pdf.EnsureReadable();
+            return page.Render(new PdfRenderOptions { Dpi = dpi, Limits = limits });
+        });
     }
 }

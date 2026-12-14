@@ -8,36 +8,58 @@ namespace DocuNet.Imaging.Tiff;
 
 /// <summary>Writes every page of a document into one little-endian, strip-based, multi-page TIFF.</summary>
 /// <remarks>
-/// Pages are written one after another as <c>[strip data][out-of-line tag values][IFD]</c>; each IFD's
-/// next-IFD pointer is patched to the following page's IFD and the last one is 0. All IFDs and values start
-/// on word (even) boundaries and IFD entries are sorted by tag, as TIFF 6.0 requires.
 /// <para>
-/// A seekable output is written directly (offsets are relative to its starting position, and IFD pointers are
-/// patched in place); only a non-seekable output is staged in memory. Either way every write is checked
-/// against the 4 GiB offset range of classic TIFF <em>before</em> it happens.
+/// The file is written strictly forward, so the output need not be seekable (an HTTP response or a blob upload
+/// stream works as well as a file): an 8-byte header whose first-IFD offset is 8, then for every page
+/// <c>[IFD][out-of-line tag values][strip data]</c>. A page's strips are compressed into memory first, so the exact
+/// size of the page, and therefore every <c>StripOffsets</c> value and the next-IFD pointer (the following page's
+/// IFD, or 0 after the last page) are known before its IFD is written. Memory use is bounded by one page: its raster
+/// and its compressed strips; each page's raster is released before the next page is rendered.
+/// </para>
+/// <para>
+/// Seekable and non-seekable outputs get the same bytes; offsets are relative to the position the TIFF starts at.
+/// All IFDs and values start on word (even) boundaries and IFD entries are sorted by tag, as TIFF 6.0 requires, and
+/// every offset is checked against the 4 GiB range of classic TIFF <em>before</em> anything is written.
 /// </para>
 /// </remarks>
 internal sealed class TiffEncoder
 {
     private const int TargetStripBytes = 64 * 1024;
 
+    /// <summary>Size of the header; the first IFD starts right after it.</summary>
+    private const uint HeaderSize = 8;
+
+    /// <summary>
+    /// The largest file classic TIFF can address: stored offsets are 32-bit, so the last byte may sit at
+    /// <see cref="uint.MaxValue"/> and the file may end (exclusively) at 2^32.
+    /// </summary>
+    internal const long MaxFileLength = 1L << 32;
+
     private readonly Stream _out;
-    private readonly long _origin;
     private readonly TiffCompression _compression;
 
-    private TiffEncoder(Stream output, long origin, TiffCompression compression)
+    /// <summary>
+    /// The bytes laid out but not yet written to <see cref="_out"/>, in order: small fields are gathered in
+    /// <see cref="_small"/>, large values and strips are queued as they are (no copy). Drained after the header and after
+    /// every page, synchronously by <see cref="Encode"/> or asynchronously by <see cref="EncodeAsync"/>.
+    /// </summary>
+    private readonly List<ReadOnlyMemory<byte>> _pending = [];
+    private readonly MemoryStream _small = new();
+
+    /// <summary>Bytes written so far: the current offset relative to the start of the TIFF file.</summary>
+    private long _position;
+
+    private TiffEncoder(Stream output, TiffCompression compression, long startPosition = 0)
     {
         _out = output;
-        _origin = origin;
         _compression = compression;
+        _position = startPosition;
     }
-
-    /// <summary>Current offset relative to the start of the TIFF file.</summary>
-    private long Position => _out.Position - _origin;
 
     public static void Encode(Document document, Stream output, double dpi, TiffCompression compression)
     {
         ArgumentNullException.ThrowIfNull(document);
+        ArgumentNullException.ThrowIfNull(output);
         if (document.PageCount == 0)
         {
             throw new ArgumentException("TIFF: the document has no pages to encode", nameof(document));
@@ -48,39 +70,135 @@ internal sealed class TiffEncoder
             throw new ArgumentOutOfRangeException(nameof(compression), compression, "Unsupported TIFF compression.");
         }
 
-        if (output.CanSeek)
+        var encoder = new TiffEncoder(output, compression);
+        encoder.WriteHeader();
+        encoder.Drain();
+        int pageCount = document.PageCount;
+        for (int i = 0; i < pageCount; i++)
         {
-            new TiffEncoder(output, output.Position, compression).WriteFile(document, dpi);
-            return;
+            encoder.EncodePage(document, i, pageCount, dpi);
+            encoder.Drain();
         }
-
-        using var buffer = new MemoryStream();
-        new TiffEncoder(buffer, 0, compression).WriteFile(document, dpi);
-        buffer.Position = 0;
-        buffer.CopyTo(output);
     }
 
-    private void WriteFile(Document document, double dpi)
+    /// <summary>
+    /// Asynchronous counterpart of <see cref="Encode"/> producing the same bytes: the header and then each page
+    /// (<c>[IFD][out-of-line values][strips]</c>) are written with
+    /// <see cref="Stream.WriteAsync(ReadOnlyMemory{byte}, CancellationToken)"/> only, followed by an asynchronous flush,
+    /// so async-only outputs work. Cancellation is checked before each page is rendered; each page's raster is released
+    /// before the next page is rendered. A cancelled or failed encode leaves a truncated TIFF on the output.
+    /// </summary>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public static async ValueTask EncodeAsync(Document document, Stream output, double dpi, TiffCompression compression, CancellationToken cancellationToken)
     {
-        Write("II*\0"u8);
-        WriteUInt32(0); // first IFD offset, patched below
-        long nextPointer = 4;
+        ArgumentNullException.ThrowIfNull(document);
+        ArgumentNullException.ThrowIfNull(output);
+        if (document.PageCount == 0)
+        {
+            throw new ArgumentException("TIFF: the document has no pages to encode", nameof(document));
+        }
 
+        if (!Enum.IsDefined(compression))
+        {
+            throw new ArgumentOutOfRangeException(nameof(compression), compression, "Unsupported TIFF compression.");
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        var encoder = new TiffEncoder(output, compression);
+        encoder.WriteHeader();
+        await encoder.DrainAsync(cancellationToken).ConfigureAwait(false);
+        int pageCount = document.PageCount;
+        for (int i = 0; i < pageCount; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // Out of line (no raster reference survives into this state machine), then written while only the page's
+            // encoded bytes are alive.
+            encoder.EncodePage(document, i, pageCount, dpi);
+            await encoder.DrainAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        await output.FlushAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Test hook: writes the pages (no header) as if <paramref name="startPosition"/> bytes of the TIFF preceded them,
+    /// so the 4 GiB checks can be exercised without writing gigabytes. Returns the position after the last page.
+    /// </summary>
+    internal static long EncodePagesAt(Document document, Stream output, double dpi, TiffCompression compression, long startPosition)
+    {
+        var encoder = new TiffEncoder(output, compression, startPosition);
         for (int i = 0; i < document.PageCount; i++)
         {
-            RasterImage image = document.Pages[i].RenderToRaster(dpi);
-            long ifdOffset = WritePage(image, i, document.PageCount);
-            Patch(nextPointer, ifdOffset);
-            nextPointer = Position - 4;
+            encoder.EncodePage(document, i, document.PageCount, dpi);
+            encoder.Drain();
+        }
+
+        return encoder._position;
+    }
+
+    private void WriteHeader()
+    {
+        Write("II*\0"u8);
+        WriteUInt32(HeaderSize); // the first IFD follows the header directly
+    }
+
+    /// <summary>Writes the pending bytes to the output synchronously.</summary>
+    private void Drain()
+    {
+        FlushSmall();
+        foreach (ReadOnlyMemory<byte> segment in _pending)
+        {
+            _out.Write(segment.Span);
+        }
+
+        _pending.Clear();
+    }
+
+    /// <summary>Writes the pending bytes to the output asynchronously.</summary>
+    private async ValueTask DrainAsync(CancellationToken cancellationToken)
+    {
+        FlushSmall();
+        foreach (ReadOnlyMemory<byte> segment in _pending)
+        {
+            await _out.WriteAsync(segment, cancellationToken).ConfigureAwait(false);
+        }
+
+        _pending.Clear();
+    }
+
+    /// <summary>Moves the gathered small fields into the pending list, keeping the order of writes.</summary>
+    private void FlushSmall()
+    {
+        if (_small.Length > 0)
+        {
+            _pending.Add(_small.ToArray());
+            _small.SetLength(0);
         }
     }
 
-    /// <summary>Writes one page and returns the offset of its IFD; the buffer ends just after the IFD.</summary>
-    private long WritePage(RasterImage image, int pageIndex, int pageCount)
+    /// <summary>
+    /// Renders and lays out one page into the pending bytes. Kept out of line so that no reference to the page's raster survives in the
+    /// caller's frame while the next page is rendered.
+    /// </summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private void EncodePage(Document document, int pageIndex, int pageCount, double dpi)
+    {
+        RasterImage image = document.Pages[pageIndex].RenderToRaster(dpi);
+        var strips = new List<byte[]>();
+        List<IfdEntry> entries = BuildPage(image, pageIndex, pageCount, strips);
+        WritePage(entries, strips, isLastPage: pageIndex == pageCount - 1);
+    }
+
+    /// <summary>
+    /// Compresses <paramref name="image"/> into <paramref name="strips"/> and returns its IFD entries, sorted by tag,
+    /// with <c>StripOffsets</c> still zero (filled in by <see cref="WritePage"/> once the layout is known).
+    /// </summary>
+    private List<IfdEntry> BuildPage(RasterImage image, int pageIndex, int pageCount, List<byte[]> strips)
     {
         if (_compression == TiffCompression.CcittGroup4)
         {
-            return WriteCcittPage(image, pageIndex, pageCount);
+            return BuildCcittPage(image, pageIndex, pageCount, strips);
         }
 
         (ushort samples, ushort bits, ushort photometric) = image.Format switch
@@ -95,7 +213,6 @@ internal sealed class TiffEncoder
         int stride = image.Stride;
         int rowsPerStrip = Math.Clamp(TargetStripBytes / stride, 1, image.Height);
         int stripCount = (image.Height + rowsPerStrip - 1) / rowsPerStrip;
-        uint[] stripOffsets = new uint[stripCount];
         uint[] stripByteCounts = new uint[stripCount];
 
         for (int s = 0; s < stripCount; s++)
@@ -109,13 +226,11 @@ internal sealed class TiffEncoder
             }
 
             byte[] packed = Compress(raw, stride);
-            Align();
-            stripOffsets[s] = CheckedOffset(Position);
             stripByteCounts[s] = (uint)packed.Length;
-            Write(packed);
+            strips.Add(packed);
         }
 
-        List<IfdEntry> entries = CommonEntries(image, samples, bits, photometric, rowsPerStrip, stripOffsets, stripByteCounts, pageIndex, pageCount);
+        List<IfdEntry> entries = CommonEntries(image, samples, bits, photometric, rowsPerStrip, new uint[stripCount], stripByteCounts, pageIndex, pageCount);
         if (usePredictor)
         {
             entries.Add(IfdEntry.Shorts(TiffTags.Predictor, 2));
@@ -128,7 +243,7 @@ internal sealed class TiffEncoder
 
         AddIccProfile(entries, image, grayChannels: samples == 1);
         entries.Sort((a, b) => a.Tag.CompareTo(b.Tag));
-        return WriteIfd(entries);
+        return entries;
     }
 
     /// <summary>
@@ -144,22 +259,20 @@ internal sealed class TiffEncoder
     }
 
     /// <summary>
-    /// Writes a page as one CCITT Group 4 strip (the fax convention). Non-bilevel pages are thresholded to
+    /// Builds a page as one CCITT Group 4 strip (the fax convention). Non-bilevel pages are thresholded to
     /// <c>Mono1</c> first; pages are stored WhiteIsZero, so the code's white runs are white in every viewer.
     /// </summary>
-    private long WriteCcittPage(RasterImage image, int pageIndex, int pageCount)
+    private List<IfdEntry> BuildCcittPage(RasterImage image, int pageIndex, int pageCount, List<byte[]> strips)
     {
         RasterImage mono = image.Format == PixelFormat.Mono1 ? image : image.ConvertTo(PixelFormat.Mono1);
         byte[] strip = CcittGroup4.Encode(mono); // Mono1 polarity: 1 bits are white = the code's white
-        Align();
-        uint offset = CheckedOffset(Position);
-        Write(strip);
+        strips.Add(strip);
 
-        List<IfdEntry> entries = CommonEntries(mono, 1, 1, 0, mono.Height, [offset], [(uint)strip.Length], pageIndex, pageCount);
+        List<IfdEntry> entries = CommonEntries(mono, 1, 1, 0, mono.Height, [0], [(uint)strip.Length], pageIndex, pageCount);
         entries.Add(IfdEntry.Long(TiffTags.T6Options, 0));
         AddIccProfile(entries, mono, grayChannels: true);
         entries.Sort((a, b) => a.Tag.CompareTo(b.Tag));
-        return WriteIfd(entries);
+        return entries;
     }
 
     private List<IfdEntry> CommonEntries(
@@ -182,22 +295,65 @@ internal sealed class TiffEncoder
         IfdEntry.Shorts(TiffTags.PageNumber, (ushort)Math.Min(pageIndex, ushort.MaxValue), (ushort)Math.Min(pageCount, ushort.MaxValue)),
     ];
 
-    private long WriteIfd(List<IfdEntry> entries)
+    /// <summary>
+    /// Lays out and writes one page as <c>[IFD][out-of-line values][strips]</c>, each part word-aligned. The layout
+    /// is computed first, so that <c>StripOffsets</c> and the next-IFD pointer are exact before the first byte of the
+    /// page is written, and every offset is checked against the 4 GiB limit of classic TIFF.
+    /// </summary>
+    private void WritePage(List<IfdEntry> entries, List<byte[]> strips, bool isLastPage)
     {
-        // Values over 4 bytes live outside the IFD; write them first and remember where.
+        long position = AlignUp(_position);
+        long ifdOffset = position;
+        CheckedOffset(ifdOffset);
+        position += 2 + (12L * entries.Count) + 4;
+
+        // StripOffsets has as many values as there are strips, so its size (inline or not) is already final.
+        int stripOffsetsIndex = entries.FindIndex(e => e.Tag == TiffTags.StripOffsets);
         uint[] valueOffsets = new uint[entries.Count];
         for (int i = 0; i < entries.Count; i++)
         {
             if (entries[i].Value.Length > 4)
             {
-                Align();
-                valueOffsets[i] = CheckedOffset(Position);
-                Write(entries[i].Value);
+                position = AlignUp(position);
+                valueOffsets[i] = CheckedOffset(position);
+                position += entries[i].Value.Length;
             }
         }
 
+        uint[] stripOffsets = new uint[strips.Count];
+        for (int s = 0; s < strips.Count; s++)
+        {
+            position = AlignUp(position);
+            stripOffsets[s] = CheckedOffset(position);
+            position += strips[s].Length;
+        }
+
+        CheckedEnd(position); // the end of the page (exclusive: it may be exactly 4 GiB)
+        entries[stripOffsetsIndex] = IfdEntry.Longs(TiffTags.StripOffsets, stripOffsets);
+
+        // The next page's IFD starts at the first word boundary after this page.
+        uint nextIfd = isLastPage ? 0 : CheckedOffset(AlignUp(position));
+
         Align();
-        long ifdOffset = Position;
+        WriteIfdTable(entries, valueOffsets, nextIfd);
+        for (int i = 0; i < entries.Count; i++)
+        {
+            if (entries[i].Value.Length > 4)
+            {
+                Align();
+                WriteLarge(entries[i].Value);
+            }
+        }
+
+        foreach (byte[] strip in strips)
+        {
+            Align();
+            WriteLarge(strip);
+        }
+    }
+
+    private void WriteIfdTable(List<IfdEntry> entries, uint[] valueOffsets, uint nextIfd)
+    {
         WriteUInt16((ushort)entries.Count);
         Span<byte> inline = stackalloc byte[4];
         for (int i = 0; i < entries.Count; i++)
@@ -218,8 +374,7 @@ internal sealed class TiffEncoder
             }
         }
 
-        WriteUInt32(0); // next IFD: patched if another page follows
-        return ifdOffset;
+        WriteUInt32(nextIfd);
     }
 
     private byte[] Compress(byte[] raw, int stride)
@@ -258,31 +413,43 @@ internal sealed class TiffEncoder
         }
     }
 
+    private static long AlignUp(long offset) => offset + (offset & 1);
+
     private void Align()
     {
-        if ((Position & 1) != 0)
+        if ((_position & 1) != 0)
         {
             Write([0]);
         }
     }
 
-    private static uint CheckedOffset(long offset) => offset <= uint.MaxValue
+    /// <summary>An offset stored in the file: it must fit in 32 bits.</summary>
+    /// <exception cref="InvalidOperationException">The offset is beyond <see cref="uint.MaxValue"/>.</exception>
+    internal static uint CheckedOffset(long offset) => offset is >= 0 and <= uint.MaxValue
         ? (uint)offset
         : throw new InvalidOperationException("TIFF: the encoded file exceeds the 4 GiB limit of classic TIFF");
 
-    /// <summary>Writes <paramref name="data"/> after checking that the file stays within classic TIFF's 32-bit offsets.</summary>
+    /// <summary>The (exclusive) end of the data written so far: at most <see cref="MaxFileLength"/>.</summary>
+    /// <exception cref="InvalidOperationException">The file would extend past 4 GiB.</exception>
+    internal static long CheckedEnd(long end) => end is >= 0 and <= MaxFileLength
+        ? end
+        : throw new InvalidOperationException("TIFF: the encoded file exceeds the 4 GiB limit of classic TIFF");
+
+    /// <summary>Writes <paramref name="data"/> after checking that the file stays within classic TIFF's 4 GiB range.</summary>
     private void Write(ReadOnlySpan<byte> data)
     {
-        CheckedOffset(Position + data.Length);
-        _out.Write(data);
+        CheckedEnd(_position + data.Length);
+        _small.Write(data);
+        _position += data.Length;
     }
 
-    private void Patch(long position, long value)
+    /// <summary>Queues a large block (a strip or an out-of-line value) as it is, without copying it.</summary>
+    private void WriteLarge(byte[] data)
     {
-        long end = _out.Position;
-        _out.Position = _origin + position;
-        WriteUInt32(CheckedOffset(value));
-        _out.Position = end;
+        CheckedEnd(_position + data.Length);
+        FlushSmall();
+        _pending.Add(data);
+        _position += data.Length;
     }
 
     private void WriteUInt16(ushort value)

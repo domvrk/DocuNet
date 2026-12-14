@@ -123,6 +123,51 @@ public sealed class LargeTiffToPdfConversionTests(ITestOutputHelper output) : ID
         AssertPixelsEqual(ScanLikePage(PageCount - 1), lastPage);
         verification.Stop();
 
+        // 4. Convert the PDF back: to a multi-page TIFF on a forward-only output, and to one PNG per page. The PDF is
+        //    read in place from the file stream (large image streams are not cached between pages), and the TIFF is
+        //    written page by page, so memory stays bounded by one page.
+        string backPath = Path.Combine(_directory, "round-trip.tif");
+        process.Refresh();
+        long peakBeforeBack = process.PeakWorkingSet64;
+        long allocatedBeforeBack = GC.GetTotalAllocatedBytes(precise: true);
+        var pdfToTiff = Stopwatch.StartNew();
+        using (FileStream pdfInput = File.OpenRead(pdfPath))
+        using (FileStream tiffFile = File.Create(backPath))
+        using (var forwardOnly = new ForwardOnlyStream(tiffFile, readable: false))
+        {
+            registry.Convert(pdfInput, forwardOnly, DocumentFormat.Tiff);
+        }
+
+        pdfToTiff.Stop();
+        long allocatedPdfToTiff = GC.GetTotalAllocatedBytes(precise: true) - allocatedBeforeBack;
+        long backBytes = new FileInfo(backPath).Length;
+
+        var pdfToPng = Stopwatch.StartNew();
+        long pngBytes = 0;
+        using (FileStream pdfInput = File.OpenRead(pdfPath))
+        using (Document pdfPages = registry.Decode(pdfInput))
+        {
+            for (int i = 0; i < pdfPages.PageCount; i++)
+            {
+                string pngPath = Path.Combine(_directory, $"page-{i + 1}.png");
+                using (FileStream pngFile = File.Create(pngPath))
+                {
+                    registry.Encode(new Document([pdfPages.Pages[i]]), DocumentFormat.Png, pngFile);
+                }
+
+                pngBytes += new FileInfo(pngPath).Length;
+            }
+        }
+
+        pdfToPng.Stop();
+
+        using (FileStream tiffCheck = File.OpenRead(backPath))
+        using (Document roundTrip = registry.Decode(tiffCheck))
+        {
+            Assert.Equal(PageCount, roundTrip.PageCount);
+            AssertPixelsEqual(ScanLikePage(0), roundTrip.Pages[0].RenderToRaster());
+        }
+
         process.Refresh();
         output.WriteLine($"Configuration:     {(IsOptimized() ? "Release (optimized)" : "Debug (unoptimized)")}");
         output.WriteLine($"Input TIFF:        {tiffBytes:N0} bytes ({tiffBytes / 1e6:F2} MB, {Mb(tiffBytes):F2} MiB), {PageCount} pages, {Width} x {Height} px @ {Dpi} DPI, RGB24, uncompressed");
@@ -133,9 +178,12 @@ public sealed class LargeTiffToPdfConversionTests(ITestOutputHelper output) : ID
         output.WriteLine($"  PDF encode+save: {(conversion.Elapsed - decodeTime).TotalMilliseconds:F0} ms");
         output.WriteLine($"PDF verification:  {verification.Elapsed.TotalMilliseconds:F0} ms");
         output.WriteLine($"Managed allocated during conversion: {Mb(allocated):F1} MiB");
+        output.WriteLine($"PDF -> TIFF:       {pdfToTiff.Elapsed.TotalMilliseconds:F0} ms (forward-only output, {backBytes:N0} bytes, {Mb(allocatedPdfToTiff):F1} MiB allocated)");
+        output.WriteLine($"PDF -> PNG pages:  {pdfToPng.Elapsed.TotalMilliseconds:F0} ms ({PageCount} files, {pngBytes:N0} bytes)");
         output.WriteLine($"Process peak working set: {Mb(process.PeakWorkingSet64):F1} MiB");
         output.WriteLine($"  before conversion (after TIFF generation): {Mb(peakBeforeConversion):F1} MiB");
         output.WriteLine($"  after conversion:                          {Mb(peakAfterConversion):F1} MiB");
+        output.WriteLine($"  before PDF -> TIFF/PNG:                    {Mb(peakBeforeBack):F1} MiB");
     }
 
     /// <summary>

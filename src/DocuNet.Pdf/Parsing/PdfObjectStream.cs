@@ -81,6 +81,9 @@ public sealed class PdfObjectStream
         _ends = ComputeEnds(_index, bodyLength);
     }
 
+    /// <summary>The size of the decoded data held by this instance.</summary>
+    internal int DecodedLength => _data.Length;
+
     /// <summary>The number of objects in the stream (<c>/N</c>).</summary>
     public int Count => _index.Length;
 

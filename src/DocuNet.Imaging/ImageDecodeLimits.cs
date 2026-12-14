@@ -28,8 +28,20 @@ public sealed record ImageDecodeLimits
     /// <summary>Largest total of all decoded page buffers in one document (multi-page TIFF).</summary>
     public long MaxTotalPixelBytes { get; init; } = 512L * 1024 * 1024;
 
-    /// <summary>Largest accepted encoded input, in bytes.</summary>
-    public long MaxInputBytes { get; init; } = 256L * 1024 * 1024;
+    /// <summary>
+    /// Largest accepted encoded input, in bytes (zero accepts only empty inputs). Inputs that are buffered whole (PNG,
+    /// JPEG, BMP) are further limited to <see cref="Array.MaxLength"/> bytes.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">The value is negative.</exception>
+    public long MaxInputBytes
+    {
+        get => _maxInputBytes;
+        init
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            _maxInputBytes = value;
+        }
+    }
 
     /// <summary>Largest number of pages (TIFF IFDs) followed in one file.</summary>
     public int MaxPages { get; init; } = 10_000;
@@ -66,6 +78,7 @@ public sealed record ImageDecodeLimits
         }
     }
 
+    private readonly long _maxInputBytes = 256L * 1024 * 1024;
     private readonly int _maxIccProfileBytes = 4 * 1024 * 1024;
     private readonly long _maxTotalIccProfileBytes = 16L * 1024 * 1024;
 }

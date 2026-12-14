@@ -28,6 +28,7 @@ public sealed class PdfPage
         _document = document;
         Index = index;
         Dictionary = dictionary;
+        Inherited = inherited;
 
         MediaBox = PdfRectangle.TryFromArray(inherited.MediaBox, out PdfRectangle media, document) && media.Width > 0 && media.Height > 0
             ? media
@@ -41,6 +42,9 @@ public sealed class PdfPage
         Rotation = NormalizeRotation(inherited.Rotate, document);
         Resources = document.Resolve(inherited.Resources) as PdfDictionary ?? PdfDictionary.Empty;
     }
+
+    /// <summary>The raw (unresolved) inheritable attributes in effect for this page, collected from its ancestors.</summary>
+    internal PdfPageInheritance Inherited { get; }
 
     /// <summary>The zero-based page index.</summary>
     public int Index { get; }
@@ -136,20 +140,37 @@ public sealed class PdfPage
     /// </summary>
     internal List<byte[]> GetDecodedContentSegments(long maxTotalBytes, PdfWarnings warnings)
     {
-        IReadOnlyList<PdfStream> streams = GetContentStreams();
         long limit = Math.Min(maxTotalBytes, Array.MaxLength);
         int maxStep = (int)Math.Clamp(limit, 1, int.MaxValue);
 
-        // A stream referenced several times is decoded once (its bytes still count every time it is used).
+        // Each stream is resolved only when its turn comes, after the budget check of the parts before it, so a
+        // /Contents array repeating a reference many times cannot load (or, in a stream-backed document, re-read) the
+        // stream many times before the limit is hit. A stream referenced several times is decoded once, keyed by its
+        // object number (and by instance for direct streams); its bytes still count every time it is used.
+        var decodedById = new Dictionary<PdfObjectId, byte[]>();
         var decoded = new Dictionary<PdfStream, byte[]>(ReferenceEqualityComparer.Instance);
         long total = 0;
-        var parts = new List<byte[]>(streams.Count);
-        foreach (PdfStream stream in streams)
+        var parts = new List<byte[]>();
+        foreach (PdfObject entry in GetContentEntries())
         {
-            if (!decoded.TryGetValue(stream, out byte[]? bytes))
+            PdfIndirectReference? reference = entry as PdfIndirectReference;
+            if (reference is null || !decodedById.TryGetValue(reference.Id, out byte[]? bytes))
             {
-                bytes = warnings.Lenient ? DecodeContentLeniently(stream, parts.Count, maxStep, warnings) : _document.DecodeStreamDetailed(stream, maxStep).Data;
-                decoded[stream] = bytes;
+                if (_document.Resolve(entry) is not PdfStream stream)
+                {
+                    continue;
+                }
+
+                if (reference is not null)
+                {
+                    bytes = warnings.Lenient ? DecodeContentLeniently(stream, parts.Count, maxStep, warnings) : _document.DecodeStreamDetailed(stream, maxStep).Data;
+                    decodedById[reference.Id] = bytes;
+                }
+                else if (!decoded.TryGetValue(stream, out bytes))
+                {
+                    bytes = warnings.Lenient ? DecodeContentLeniently(stream, parts.Count, maxStep, warnings) : _document.DecodeStreamDetailed(stream, maxStep).Data;
+                    decoded[stream] = bytes;
+                }
             }
 
             total += bytes.Length + (parts.Count > 0 ? 1 : 0);
@@ -166,6 +187,23 @@ public sealed class PdfPage
         }
 
         return parts;
+    }
+
+    /// <summary>The unresolved entries of <c>/Contents</c>: the elements of an array, or the single value.</summary>
+    private IEnumerable<PdfObject> GetContentEntries()
+    {
+        PdfObject? contents = Dictionary.Get("Contents");
+        if (_document.Resolve(contents) is PdfArray array)
+        {
+            for (int i = 0; i < array.Count; i++)
+            {
+                yield return array[i];
+            }
+        }
+        else if (contents is not null)
+        {
+            yield return contents;
+        }
     }
 
     /// <summary>
@@ -261,6 +299,10 @@ public sealed class PdfPage
     public PdfRenderResult RenderWithDiagnostics(PdfRenderOptions? options = null)
     {
         options ??= PdfRenderOptions.Default;
+
+        // A retained page of a disposed (or closed) stream-backed document fails even when drawing it would read
+        // nothing (a blank page whose objects are all cached).
+        _document.EnsureReadable();
         if (options.MaxWarnings < 0)
         {
             throw new ArgumentOutOfRangeException(nameof(options), options.MaxWarnings, "MaxWarnings must not be negative.");

@@ -25,9 +25,38 @@ namespace DocuNet.Pdf;
 /// references (<c>3 0 R</c>); <see cref="Resolve"/> follows them.
 /// </para>
 /// <para>Instances are safe to use from multiple threads; object loading is serialised internally.</para>
+/// <para>
+/// A document opened from memory (<see cref="Open(ReadOnlyMemory{byte}, PdfOpenOptions)"/>, <see cref="OpenFile(string, PdfOpenOptions)"/>,
+/// or the <see cref="Stream"/> overloads, which copy the stream) holds no resources: disposing it does nothing. A
+/// document opened with <see cref="OpenStreaming"/> reads its input on demand and must be disposed; afterwards (or
+/// once the caller closes a seekable input) loading objects throws <see cref="ObjectDisposedException"/>. Such a
+/// document caches parsed objects except large streams (over <see cref="MaxCachedStreamBytes"/> of raw data, such
+/// as page images), which are read again when needed, and bounds the total of the streams and decoded object streams
+/// it keeps (<see cref="MaxCachedStreamTotalBytes"/>, <see cref="MaxCachedObjectStreamTotalBytes"/>, oldest evicted
+/// first), so its memory use does not grow with the number of pages read. A stream that is not cached keeps its
+/// identity while anything references it: looking the same object up again returns the same instance.
+/// </para>
 /// </remarks>
-public sealed class PdfDocument : IPdfObjectResolver
+public sealed class PdfDocument : IPdfObjectResolver, IDisposable
 {
+    /// <summary>
+    /// Streams with more raw (encoded) bytes than this are not kept in the object cache of a stream-backed document,
+    /// so rendering many image pages does not accumulate every page's compressed image.
+    /// </summary>
+    internal const int MaxCachedStreamBytes = 64 * 1024;
+
+    /// <summary>
+    /// The most raw stream bytes a stream-backed document keeps in its object cache in total (8 MiB); beyond it the
+    /// oldest cached streams are evicted.
+    /// </summary>
+    internal const long MaxCachedStreamTotalBytes = 8 * 1024 * 1024;
+
+    /// <summary>
+    /// The most decoded object stream (<c>/ObjStm</c>) bytes a stream-backed document keeps in total (8 MiB); beyond it
+    /// the oldest decoded object streams are evicted.
+    /// </summary>
+    internal const long MaxCachedObjectStreamTotalBytes = 8 * 1024 * 1024;
+
     /// <summary>Maximum hops when following a chain of references to references.</summary>
     private const int MaxReferenceChain = 32;
 
@@ -48,11 +77,23 @@ public sealed class PdfDocument : IPdfObjectResolver
     /// <summary>Most <c>/Parent</c> links followed to collect inherited attributes of an orphan page.</summary>
     private const int MaxOrphanParentDepth = 32;
 
-    private readonly ReadOnlyMemory<byte> _data;
     private readonly PdfFilterPipeline _filters;
-    private readonly PdfObjectParser _parser;
+    private readonly PdfStreamBackend? _backend; // the stream behind a stream-backed document, released by Dispose
+    private PdfByteSource _source; // the file, from the offset basis chosen by ReadCrossReference
+    private bool _disposed;
     private readonly Dictionary<int, PdfObject> _objectCache = [];
     private readonly Dictionary<int, PdfObjectStream> _objectStreamCache = [];
+
+    // Stream-backed documents only: the cached streams and object streams in insertion order (for eviction) and their
+    // total sizes, plus a weak map that keeps the identity of streams that are not (or no longer) cached.
+    private readonly Queue<int> _cachedStreamOrder = new();
+    private readonly Queue<int> _objectStreamOrder = new();
+    private readonly Dictionary<int, WeakReference<PdfStream>> _liveStreams = [];
+    private long _cachedStreamBytes;
+    private long _cachedObjectStreamBytes;
+    private int _liveStreamsPruneAt = 256;
+    private long _objectParseCount;
+    private long _indirectLengthLookupCount;
     private readonly HashSet<int> _loading = []; // objects currently being parsed: guards against reference cycles
     private readonly Lock _sync = new();
     private readonly PdfCrossReferenceTable _xref;
@@ -61,16 +102,14 @@ public sealed class PdfDocument : IPdfObjectResolver
     private int _loadDepth;
     private IReadOnlyList<PdfPage>? _pages;
 
-    private PdfDocument(ReadOnlyMemory<byte> data, PdfFilterPipeline filters, bool lenient)
+    private PdfDocument(PdfByteSource data, PdfStreamBackend? backend, PdfFilterPipeline filters, bool lenient)
     {
         IsLenient = lenient;
-        int headerOffset = FindHeader(data.Span, lenient, out string headerVersion);
+        _backend = backend;
+        int headerOffset = FindHeader(data.GetBytes(0, lenient ? LenientHeaderWindow : StrictHeaderWindow).Span, lenient, out string headerVersion);
         _filters = filters;
         HeaderVersion = headerVersion;
-        (_data, _xref) = ReadCrossReference(data, headerOffset, filters);
-
-        // /Length values may be indirect references; let the parser resolve them through this document.
-        _parser = new PdfObjectParser(_data, reference => GetObject(reference.Id));
+        (_source, _xref) = ReadCrossReference(data, headerOffset, filters);
         Trailer = _xref.Trailer;
 
         // Lenient: a file whose catalog is lost can still show its pages (found by scanning, see LoadPages).
@@ -119,7 +158,7 @@ public sealed class PdfDocument : IPdfObjectResolver
     /// <summary>Opens a document from bytes already in memory (the memory is used directly, not copied).</summary>
     /// <exception cref="PdfParseException">The data is not a readable PDF.</exception>
     public static PdfDocument Open(ReadOnlyMemory<byte> data, PdfFilterPipeline? filters = null) =>
-        new(data, filters ?? PdfFilterPipeline.Default, lenient: false);
+        new(PdfByteSource.FromMemory(data), backend: null, filters ?? PdfFilterPipeline.Default, lenient: false);
 
     /// <summary>Opens a document by reading <paramref name="stream"/> to its end.</summary>
     /// <exception cref="PdfParseException">The data is not a readable PDF.</exception>
@@ -134,7 +173,7 @@ public sealed class PdfDocument : IPdfObjectResolver
     /// <summary>Opens a document from bytes already in memory with explicit <paramref name="options"/> (e.g. lenient mode).</summary>
     /// <exception cref="PdfParseException">The data is not a readable PDF (even in lenient mode, when nothing can be recovered).</exception>
     public static PdfDocument Open(ReadOnlyMemory<byte> data, PdfOpenOptions options) =>
-        new(data, options.Filters ?? PdfFilterPipeline.Default, options.Lenient);
+        new(PdfByteSource.FromMemory(data), backend: null, options.Filters ?? PdfFilterPipeline.Default, options.Lenient);
 
     /// <summary>Opens a document by reading <paramref name="stream"/> to its end, with explicit <paramref name="options"/>.</summary>
     /// <exception cref="PdfParseException">The data is not a readable PDF.</exception>
@@ -154,6 +193,94 @@ public sealed class PdfDocument : IPdfObjectResolver
     /// <summary>Opens a document from a file, with explicit <paramref name="options"/>.</summary>
     /// <exception cref="PdfParseException">The file is not a readable PDF.</exception>
     public static PdfDocument OpenFile(string path, PdfOpenOptions options) => Open(File.ReadAllBytes(path), options);
+
+    /// <summary>
+    /// Opens a document that reads <paramref name="input"/> on demand instead of loading it whole, so that memory use
+    /// stays low for large files. The returned document must be disposed.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A seekable input (a file, or a seekable blob or network stream) is read in place from its current position;
+    /// the caller keeps owning it and must keep it open until the document is disposed. A non-seekable input is copied
+    /// first, into memory up to 4 MiB and beyond that into a temporary file (owner-only on Unix) that is deleted when
+    /// the document is disposed.
+    /// </para>
+    /// <para>
+    /// A damaged file whose cross-reference data must be rebuilt is scanned in chunks, and a stream whose
+    /// <c>/Length</c> is missing or wrong is delimited by scanning ahead for <c>endstream</c> (up to 64 MiB), so neither
+    /// reads the file into memory whole.
+    /// </para>
+    /// </remarks>
+    /// <param name="input">The PDF, from its current position to its end.</param>
+    /// <param name="options">How the file is read (default strict).</param>
+    /// <param name="maxInputBytes">The largest input accepted; inputs are also limited to <see cref="Array.MaxLength"/> bytes.</param>
+    /// <exception cref="DocuNet.Imaging.ImageCodecException">The input exceeds <paramref name="maxInputBytes"/>.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxInputBytes"/> is negative.</exception>
+    /// <exception cref="PdfParseException">The data is not a readable PDF.</exception>
+    public static PdfDocument OpenStreaming(Stream input, PdfOpenOptions options = default, long maxInputBytes = long.MaxValue)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        ArgumentOutOfRangeException.ThrowIfNegative(maxInputBytes);
+        PdfStreamBackend backend = PdfStreamBackend.Open(input, maxInputBytes);
+        try
+        {
+            return new PdfDocument(PdfByteSource.FromBackend(backend), backend, options.Filters ?? PdfFilterPipeline.Default, options.Lenient);
+        }
+        catch
+        {
+            backend.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Asynchronous counterpart of <see cref="OpenStreaming"/> for inputs that only allow asynchronous reads, such as
+    /// ASP.NET Core request bodies (<c>AllowSynchronousIO = false</c>) or network streams. The returned document must be
+    /// disposed.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Any input other than a <see cref="MemoryStream"/> or <see cref="FileStream"/> (non-seekable or not: a request
+    /// body, a network or cloud blob stream, a seekable async-only stream) is copied with asynchronous I/O only
+    /// (<see cref="Stream.ReadAsync(Memory{byte}, CancellationToken)"/> from the input; asynchronous writes and flushes
+    /// to the temporary file beyond 4 MiB), then the cross-reference data is read from that copy, so the caller's stream
+    /// is never read synchronously. The copy is deleted when the document is disposed, or straight away if copying or
+    /// parsing fails or is cancelled. A seekable input's remaining length is checked against the limit up front.
+    /// </para>
+    /// <para>
+    /// A <see cref="MemoryStream"/> or <see cref="FileStream"/> is read in place exactly as by <see cref="OpenStreaming"/>,
+    /// with synchronous positioned reads now and whenever objects are loaded later; keep it open until the document is
+    /// disposed.
+    /// </para>
+    /// </remarks>
+    /// <param name="input">The PDF, from its current position to its end.</param>
+    /// <param name="options">How the file is read (default strict).</param>
+    /// <param name="maxInputBytes">The largest input accepted; inputs are also limited to <see cref="Array.MaxLength"/> bytes.</param>
+    /// <param name="cancellationToken">Cancels copying the input.</param>
+    /// <exception cref="DocuNet.Imaging.ImageCodecException">The input exceeds <paramref name="maxInputBytes"/>.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxInputBytes"/> is negative.</exception>
+    /// <exception cref="PdfParseException">The data is not a readable PDF.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public static async Task<PdfDocument> OpenStreamingAsync(
+        Stream input,
+        PdfOpenOptions options = default,
+        long maxInputBytes = long.MaxValue,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        ArgumentOutOfRangeException.ThrowIfNegative(maxInputBytes);
+        PdfStreamBackend backend = await PdfStreamBackend.OpenAsync(input, maxInputBytes, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return new PdfDocument(PdfByteSource.FromBackend(backend), backend, options.Filters ?? PdfFilterPipeline.Default, options.Lenient);
+        }
+        catch
+        {
+            backend.Dispose();
+            throw;
+        }
+    }
 
     /// <summary>Returns indirect object <paramref name="objectNumber"/> with generation 0 (see <see cref="GetObject(PdfObjectId)"/>).</summary>
     public PdfObject GetObject(int objectNumber) => GetObject(new PdfObjectId(objectNumber, 0));
@@ -177,6 +304,7 @@ public sealed class PdfDocument : IPdfObjectResolver
     {
         lock (_sync)
         {
+            EnsureReadable();
             if (!_xref.TryGetEntry(id.Number, out PdfXrefEntry entry)
                 || (!IsCurrentGeneration(entry, id.Generation) && !(IsLenient && entry.Type != PdfXrefEntryType.Free)))
             {
@@ -187,6 +315,14 @@ public sealed class PdfDocument : IPdfObjectResolver
             if (_objectCache.TryGetValue(id.Number, out PdfObject? cached))
             {
                 return cached;
+            }
+
+            // A stream that was too large to cache, or was evicted, but is still referenced somewhere (a form being
+            // drawn, an image cache, a content stream list): return that instance, so identity-keyed caches and cycle
+            // checks see one object per indirect reference, as with an in-memory document.
+            if (_liveStreams.TryGetValue(id.Number, out WeakReference<PdfStream>? weak) && weak.TryGetTarget(out PdfStream? live))
+            {
+                return live;
             }
 
             // Re-entering an object that is still being parsed means a reference cycle (e.g. a stream whose
@@ -206,13 +342,57 @@ public sealed class PdfDocument : IPdfObjectResolver
                     _ => PdfNull.Instance,
                 };
 
-                _objectCache[id.Number] = value;
+                if (_backend is null || value is not PdfStream stream)
+                {
+                    _objectCache[id.Number] = value;
+                }
+                else
+                {
+                    CacheStream(id.Number, stream);
+                }
+
                 return value;
             }
             finally
             {
                 _loadDepth--;
                 _loading.Remove(id.Number);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Stream-backed documents: keeps a small stream in the object cache within the cumulative budget (evicting the
+    /// oldest cached streams), never a large one (its data was read for this call alone), and remembers every stream
+    /// weakly so that it keeps its identity while referenced.
+    /// </summary>
+    private void CacheStream(int number, PdfStream stream)
+    {
+        if (_liveStreams.Count >= _liveStreamsPruneAt)
+        {
+            foreach (int dead in _liveStreams.Where(e => !e.Value.TryGetTarget(out _)).Select(e => e.Key).ToList())
+            {
+                _liveStreams.Remove(dead);
+            }
+
+            _liveStreamsPruneAt = Math.Max(256, _liveStreams.Count * 2);
+        }
+
+        _liveStreams[number] = new WeakReference<PdfStream>(stream);
+        if (stream.RawData.Length > MaxCachedStreamBytes)
+        {
+            return;
+        }
+
+        _objectCache[number] = stream;
+        _cachedStreamOrder.Enqueue(number);
+        _cachedStreamBytes += stream.RawData.Length;
+        while (_cachedStreamBytes > MaxCachedStreamTotalBytes && _cachedStreamOrder.TryDequeue(out int oldest))
+        {
+            if (_objectCache.TryGetValue(oldest, out PdfObject? evicted) && evicted is PdfStream evictedStream)
+            {
+                _objectCache.Remove(oldest);
+                _cachedStreamBytes -= evictedStream.RawData.Length;
             }
         }
     }
@@ -270,6 +450,115 @@ public sealed class PdfDocument : IPdfObjectResolver
     /// <summary>The per-stream output budget of this document's filter pipeline.</summary>
     internal int MaxDecodedStreamBytes => _filters.MaxDecodedStreamBytes;
 
+    /// <summary>True when this document reads its input on demand (<see cref="OpenStreaming"/>).</summary>
+    internal bool IsStreamBacked => _backend is not null;
+
+    /// <summary>The backend of a stream-backed document (for tests).</summary>
+    internal PdfStreamBackend? Backend => _backend;
+
+    /// <summary>The number of objects in the object cache (for tests).</summary>
+    internal int CachedObjectCount
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _objectCache.Count;
+            }
+        }
+    }
+
+    /// <summary>The total raw bytes of the streams in the object cache (for tests).</summary>
+    internal long CachedStreamBytes
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _backend is null ? _objectCache.Values.OfType<PdfStream>().Sum(s => (long)s.RawData.Length) : _cachedStreamBytes;
+            }
+        }
+    }
+
+    /// <summary>The number and total decoded bytes of the cached object streams (for tests).</summary>
+    internal (int Count, long Bytes) CachedObjectStreams
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return (_objectStreamCache.Count, _backend is null ? _objectStreamCache.Values.Sum(o => (long)o.DecodedLength) : _cachedObjectStreamBytes);
+            }
+        }
+    }
+
+    /// <summary>How many times an object was parsed from the file, and how many indirect <c>/Length</c> lookups that made (for tests).</summary>
+    internal (long Parses, long LengthLookups) ParseStatistics
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return (_objectParseCount, _indirectLengthLookupCount);
+            }
+        }
+    }
+
+    /// <summary>True when the object cache holds a stream with more than <paramref name="rawBytes"/> raw bytes (for tests).</summary>
+    internal bool CachesStreamLargerThan(int rawBytes)
+    {
+        lock (_sync)
+        {
+            return _objectCache.Values.Any(o => o is PdfStream s && s.RawData.Length > rawBytes);
+        }
+    }
+
+    /// <summary>
+    /// Throws when a stream-backed document has been disposed or its caller-owned input closed. Documents opened from
+    /// memory are always readable.
+    /// </summary>
+    /// <exception cref="ObjectDisposedException">The document or its input stream is closed.</exception>
+    internal void EnsureReadable()
+    {
+        if (_backend is not null)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _backend.EnsureReadable();
+        }
+    }
+
+    /// <summary>
+    /// Releases a stream-backed document's input: a temporary copy is closed and deleted, a caller's stream is no
+    /// longer referenced (but not closed). Later object loads throw <see cref="ObjectDisposedException"/>. Documents
+    /// opened from memory hold no resources and are unaffected. Safe to call more than once and from several threads.
+    /// </summary>
+    public void Dispose()
+    {
+        if (_backend is null)
+        {
+            return;
+        }
+
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            _objectCache.Clear();
+            _objectStreamCache.Clear();
+            _cachedStreamOrder.Clear();
+            _objectStreamOrder.Clear();
+            _liveStreams.Clear();
+            _cachedStreamBytes = 0;
+            _cachedObjectStreamBytes = 0;
+            _source = PdfByteSource.FromMemory(ReadOnlyMemory<byte>.Empty);
+            _backend.Dispose();
+        }
+    }
+
     /// <summary>
     /// Returns the pages, walking the page tree only until more than <paramref name="maxPages"/> pages are found, so
     /// a huge (or hostile) page tree is rejected without being loaded completely.
@@ -302,10 +591,10 @@ public sealed class PdfDocument : IPdfObjectResolver
     /// the start of the file. Both bases are tried before the xref is rebuilt by scanning, because a rebuild loses the
     /// table's <c>Free</c> entries and would resurrect deleted objects.
     /// </summary>
-    private static (ReadOnlyMemory<byte> Data, PdfCrossReferenceTable Xref) ReadCrossReference(
-        ReadOnlyMemory<byte> file, int headerOffset, PdfFilterPipeline filters)
+    private static (PdfByteSource Data, PdfCrossReferenceTable Xref) ReadCrossReference(
+        PdfByteSource file, int headerOffset, PdfFilterPipeline filters)
     {
-        ReadOnlyMemory<byte> fromHeader = file[headerOffset..];
+        PdfByteSource fromHeader = file.Slice(headerOffset);
         if (headerOffset > 0)
         {
             if (PdfXrefReader.TryReadChain(fromHeader, filters, out PdfCrossReferenceTable headerRelative))
@@ -367,7 +656,7 @@ public sealed class PdfDocument : IPdfObjectResolver
             _repairAttempted = true;
             try
             {
-                _repairXref = PdfXrefReader.Rebuild(_data, _filters);
+                _repairXref = PdfXrefReader.Rebuild(_source, _filters);
             }
             catch (PdfParseException)
             {
@@ -381,26 +670,55 @@ public sealed class PdfDocument : IPdfObjectResolver
     private bool TryParseObjectAt(PdfObjectId expected, long offset, out PdfObject value)
     {
         value = PdfNull.Instance;
-        if (offset < 0 || offset >= _data.Length)
+        if (offset < 0 || offset >= _source.Length)
         {
             return false;
         }
 
         // Reject offsets pointing into the middle of another token (e.g. the trailing digits of a larger object number).
-        if (offset > 0 && !PdfLexer.IsWhitespace(_data.Span[(int)offset - 1]) && !PdfLexer.IsDelimiter(_data.Span[(int)offset - 1]))
+        if (offset > 0)
         {
-            return false;
+            byte previous = _source.ReadByte(offset - 1);
+            if (!PdfLexer.IsWhitespace(previous) && !PdfLexer.IsDelimiter(previous))
+            {
+                return false;
+            }
         }
 
+        _objectParseCount++;
         try
         {
-            PdfIndirectObject parsed = _parser.ParseIndirectObjectAt((int)offset);
+            // /Length values may be indirect references; the parser resolves them through this document. The parse may
+            // be retried on a larger window, so each reference is resolved once per call (null results included):
+            // a retry must not repeat the lookup, which may itself parse objects.
+            var lengths = new Dictionary<PdfObjectId, PdfObject>();
+            PdfObject ResolveLength(PdfIndirectReference reference)
+            {
+                if (!lengths.TryGetValue(reference.Id, out PdfObject? length))
+                {
+                    _indirectLengthLookupCount++;
+                    length = GetObject(reference.Id);
+                    lengths[reference.Id] = length;
+                }
+
+                return length;
+            }
+
+            PdfIndirectObject parsed = _source.Parse(offset, lexer => new PdfObjectParser(lexer, ResolveLength).ParseIndirectObject());
             if (parsed.Id != expected)
             {
                 return false;
             }
 
             value = parsed.Value;
+
+            // Stream data read from a stream is a slice of the parse window; copy a small stream out of a large window
+            // so that caching it does not keep the whole window alive.
+            if (value is PdfStream stream && !_source.IsInMemory && PdfByteSource.IsSmallSliceOfLargerArray(stream.RawData))
+            {
+                value = new PdfStream(stream.Dictionary, stream.RawData.ToArray());
+            }
+
             return true;
         }
         catch (PdfParseException)
@@ -440,6 +758,21 @@ public sealed class PdfDocument : IPdfObjectResolver
 
         var objectStream = new PdfObjectStream(stream, _filters, this);
         _objectStreamCache[number] = objectStream;
+        if (_backend is not null)
+        {
+            // Bound the decoded object streams kept, evicting the oldest (their objects stay in the object cache).
+            _objectStreamOrder.Enqueue(number);
+            _cachedObjectStreamBytes += objectStream.DecodedLength;
+            while (_cachedObjectStreamBytes > MaxCachedObjectStreamTotalBytes && _objectStreamOrder.Count > 1
+                && _objectStreamOrder.TryDequeue(out int oldest))
+            {
+                if (_objectStreamCache.Remove(oldest, out PdfObjectStream? evicted))
+                {
+                    _cachedObjectStreamBytes -= evicted.DecodedLength;
+                }
+            }
+        }
+
         return objectStream;
     }
 

@@ -7,7 +7,9 @@ namespace DocuNet.Imaging.Tiff;
 /// <remarks>
 /// <para>
 /// A seekable input is read in place (from its position when decoding started) and is never disposed here: the
-/// caller keeps owning it and must keep it open while pages are rendered. A non-seekable input is copied first:
+/// caller keeps owning it and must keep it open while pages are rendered. (The asynchronous <see cref="OpenAsync"/>
+/// reads only a <see cref="MemoryStream"/> or <see cref="FileStream"/> in place, and copies any other stream.) A
+/// non-seekable input is copied first:
 /// into memory up to <see cref="SpillThresholdBytes"/>, and beyond that into a temporary file opened with
 /// <see cref="FileOptions.DeleteOnClose"/>; that copy is owned and released by <see cref="Dispose"/>.
 /// </para>
@@ -72,22 +74,112 @@ internal sealed class TiffByteSource : IDisposable
     /// file). Either way the input must not exceed <see cref="ImageDecodeLimits.MaxInputBytes"/>.
     /// </summary>
     /// <exception cref="ImageCodecException">The input exceeds the limit.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">The input limit is negative.</exception>
     public static TiffByteSource Open(Stream input, ImageDecodeLimits limits)
     {
         ArgumentNullException.ThrowIfNull(input);
+        ArgumentNullException.ThrowIfNull(limits);
+        long maxBytes = limits.MaxInputBytes;
+        if (maxBytes < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(limits), maxBytes, "MaxInputBytes must not be negative.");
+        }
         if (input.CanSeek)
         {
             long origin = input.Position;
-            long remaining = Math.Max(0, input.Length - origin);
-            if (remaining > limits.MaxInputBytes)
-            {
-                throw ImageCodecException.LimitExceeded($"TIFF: input of {remaining} bytes exceeds the {limits.MaxInputBytes} byte limit");
-            }
-
+            long remaining = CheckSeekableRemaining(input, maxBytes);
             return new TiffByteSource(input, origin, remaining, ownsStream: false);
         }
 
-        return Spill(input, limits.MaxInputBytes);
+        return Spill(input, maxBytes);
+    }
+
+    /// <summary>
+    /// Asynchronously opens <paramref name="input"/>. Only an exact <see cref="MemoryStream"/> or <see cref="FileStream"/> (not a subclass, which may forbid synchronous reads; local
+    /// streams whose synchronous reads are cheap and always allowed) is read in place, as by <see cref="Open"/>. Any
+    /// other input, seekable or not (a network or cloud blob stream, an ASP.NET Core body), is copied with asynchronous
+    /// I/O only: <see cref="Stream.ReadAsync(Memory{byte}, CancellationToken)"/> from the input, into memory up to
+    /// <see cref="SpillThresholdBytes"/> and beyond that into an asynchronous temporary file, so later page decoding never
+    /// reads the caller's stream synchronously. A seekable input's remaining length is checked against the limit before
+    /// anything is copied. If the copy fails or is cancelled, the partial copy (and its temporary file) is released
+    /// before the exception propagates.
+    /// </summary>
+    /// <exception cref="ImageCodecException">The input exceeds the limit.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">The input limit is negative.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public static async ValueTask<TiffByteSource> OpenAsync(Stream input, ImageDecodeLimits limits, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        ArgumentNullException.ThrowIfNull(limits);
+        long maxBytes = limits.MaxInputBytes;
+        if (maxBytes < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(limits), maxBytes, "MaxInputBytes must not be negative.");
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+        if ((input.GetType() == typeof(MemoryStream) || input.GetType() == typeof(FileStream)) && input.CanSeek)
+        {
+            return Open(input, limits);
+        }
+
+        if (input.CanSeek)
+        {
+            CheckSeekableRemaining(input, maxBytes);
+        }
+
+        Stream copy = new MemoryStream();
+        try
+        {
+            byte[] chunk = new byte[CopyChunkSize];
+            long total = 0;
+            while (true)
+            {
+                // Ask for at most one byte past the remaining budget (to detect a longer input); the budget is compared
+                // before it is added to, so the total never overflows even for a limit of long.MaxValue.
+                long budget = maxBytes - total;
+                int toRead = budget >= chunk.Length ? chunk.Length : (int)(budget + 1);
+                int read = await input.ReadAsync(chunk.AsMemory(0, toRead), cancellationToken).ConfigureAwait(false);
+                if (read <= 0)
+                {
+                    break;
+                }
+
+                if (read > budget)
+                {
+                    throw ImageCodecException.LimitExceeded($"TIFF: input exceeds the {maxBytes} byte limit");
+                }
+
+                total += read;
+                if (copy is MemoryStream memory && total > SpillThresholdBytes)
+                {
+                    copy = CreateTempFile(asynchronous: true);
+                    await copy.WriteAsync(memory.GetBuffer().AsMemory(0, (int)memory.Length), cancellationToken).ConfigureAwait(false);
+                    await memory.DisposeAsync().ConfigureAwait(false);
+                }
+
+                await copy.WriteAsync(chunk.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+            }
+
+            await copy.FlushAsync(cancellationToken).ConfigureAwait(false);
+            return new TiffByteSource(copy, origin: 0, total, ownsStream: true);
+        }
+        catch
+        {
+            await copy.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    /// <summary>The bytes left in a seekable <paramref name="input"/>, rejected when over <paramref name="maxBytes"/>.</summary>
+    private static long CheckSeekableRemaining(Stream input, long maxBytes)
+    {
+        long remaining = Math.Max(0, input.Length - input.Position);
+        if (remaining > maxBytes)
+        {
+            throw ImageCodecException.LimitExceeded($"TIFF: input of {remaining} bytes exceeds the {maxBytes} byte limit");
+        }
+
+        return remaining;
     }
 
     /// <summary>Copies a non-seekable input into an owned memory buffer, moving to a temporary file past the threshold.</summary>
@@ -100,26 +192,27 @@ internal sealed class TiffByteSource : IDisposable
             long total = 0;
             while (true)
             {
-                // Ask for at most one byte past the limit (to detect a longer input) without overflowing when the
-                // limit is long.MaxValue.
-                long remaining = maxBytes - total;
-                int toRead = remaining >= chunk.Length ? chunk.Length : (int)(remaining + 1);
+                // Ask for at most one byte past the remaining budget (to detect a longer input); the budget is compared
+                // before it is added to, so the total never overflows even for a limit of long.MaxValue.
+                long budget = maxBytes - total;
+                int toRead = budget >= chunk.Length ? chunk.Length : (int)(budget + 1);
                 int read = input.Read(chunk, 0, toRead);
                 if (read <= 0)
                 {
                     break;
                 }
 
-                total += read;
-                if (total > maxBytes)
+                if (read > budget)
                 {
                     throw ImageCodecException.LimitExceeded($"TIFF: input exceeds the {maxBytes} byte limit");
                 }
 
+                total += read;
+
                 // Checked before writing, so the in-memory copy never grows past the threshold.
                 if (copy is MemoryStream memory && total > SpillThresholdBytes)
                 {
-                    copy = CreateTempFile();
+                    copy = CreateTempFile(asynchronous: false);
                     memory.Position = 0;
                     memory.CopyTo(copy);
                     memory.Dispose();
@@ -142,7 +235,11 @@ internal sealed class TiffByteSource : IDisposable
     /// An exclusive, randomly named temporary file deleted by the OS when closed. On Unix it is created readable and
     /// writable by the current user only (0600), since the shared temporary directory is visible to other users.
     /// </summary>
-    internal static FileStream CreateTempFile()
+    /// <param name="asynchronous">
+    /// True to open it with <see cref="FileOptions.Asynchronous"/> (overlapped I/O on Windows), for copies written with
+    /// asynchronous writes so they do not block thread-pool threads.
+    /// </param>
+    internal static FileStream CreateTempFile(bool asynchronous)
     {
         string path = Path.Combine(Path.GetTempPath(), "docunet-tiff-" + Path.GetRandomFileName() + ".tmp");
         var options = new FileStreamOptions
@@ -151,15 +248,20 @@ internal sealed class TiffByteSource : IDisposable
             Access = FileAccess.ReadWrite,
             Share = FileShare.None,
             BufferSize = CopyChunkSize,
-            Options = FileOptions.DeleteOnClose | FileOptions.RandomAccess,
+            Options = FileOptions.DeleteOnClose | FileOptions.RandomAccess | (asynchronous ? FileOptions.Asynchronous : FileOptions.None),
         };
         if (!OperatingSystem.IsWindows())
         {
             options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
         }
 
-        return new FileStream(path, options);
+        var stream = new FileStream(path, options);
+        TestTempFileCreated.Value?.Invoke(path);
+        return stream;
     }
+
+    /// <summary>Test hook: when set (for the current async flow), told the path of every temporary file created.</summary>
+    internal static readonly AsyncLocal<Action<string>?> TestTempFileCreated = new();
 
     /// <summary>
     /// Fails when the caller's (not owned) input stream has been closed, so that rendering after closing it fails

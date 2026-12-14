@@ -55,4 +55,26 @@ public sealed class PngCodec : IFormatCodec
         options ??= EncodeOptions.Default;
         PngEncoder.Encode(ImageIO.RenderFirstPage(document, options.RenderDpi, "PNG"), output);
     }
+
+    /// <inheritdoc />
+    /// <remarks>The input is read with asynchronous reads only (it is read whole into memory, as by <see cref="Decode"/>).</remarks>
+    /// <exception cref="ImageCodecException">The data is not a valid PNG, or exceeds the decode limits.</exception>
+    public async ValueTask<Document> DecodeAsync(Stream input, DecodeOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        byte[] data = await ImageIO.ReadAllAsync(input, _limits, "PNG", cancellationToken).ConfigureAwait(false);
+        return Document.FromRaster(PngDecoder.Decode(data, _limits), DocumentFormat.Png);
+    }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// The image is encoded into memory and then written to <paramref name="output"/> with one asynchronous write; the
+    /// output never sees a synchronous write or flush.
+    /// </remarks>
+    public ValueTask EncodeAsync(Document document, Stream output, EncodeOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        ArgumentNullException.ThrowIfNull(output);
+        options ??= EncodeOptions.Default;
+        return ImageIO.EncodeBufferedAsync(output, buffer => PngEncoder.Encode(ImageIO.RenderFirstPage(document, options.RenderDpi, "PNG"), buffer), cancellationToken);
+    }
 }

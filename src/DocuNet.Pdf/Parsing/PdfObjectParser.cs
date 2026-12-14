@@ -243,10 +243,34 @@ public sealed class PdfObjectParser
         }
 
         int dataStart = pos;
+        bool declared = TryGetDeclaredLength(dictionary, out int length);
+        bool truncated = _lexer.IsTruncated;
+
+        // A window that ends before the stream's data is complete (see PdfByteSource.Parse): ask for one covering the
+        // data plus room for the 'endstream' keyword, so that the checks below see the same bytes as in the whole file.
+        if (truncated)
+        {
+            const int KeywordSlack = 256;
+            if (afterSpaces >= data.Length)
+            {
+                throw new PdfWindowExhaustedException();
+            }
+
+            if (declared && (long)dataStart + length + KeywordSlack > data.Length)
+            {
+                throw new PdfWindowExhaustedException((long)dataStart + length + KeywordSlack, endStreamSearchFrom: dataStart, declaredStreamEnd: (long)dataStart + length);
+            }
+
+            // Whitespace runs to the end of the window: the keyword (if any) lies beyond it.
+            if (declared && SkipWhitespace(data, dataStart + length) + "endstream"u8.Length + 1 > data.Length)
+            {
+                throw new PdfWindowExhaustedException((long)data.Length * 4);
+            }
+        }
 
         // Fast path: trust /Length if it lands exactly on 'endstream'. (Compare against the remaining length rather
         // than computing dataStart + length, which could overflow for a hostile /Length.)
-        if (TryGetDeclaredLength(dictionary, out int length)
+        if (declared
             && length <= data.Length - dataStart
             && IsEndStreamAt(data, dataStart + length, out int afterKeyword))
         {
@@ -254,8 +278,15 @@ public sealed class PdfObjectParser
             return _lexer.Data.Slice(dataStart, length);
         }
 
-        // Slow path: /Length is missing or wrong, so search for the 'endstream' keyword instead.
-        int keyword = FindEndStream(data, dataStart);
+        // Slow path: /Length is missing or wrong, so search for the 'endstream' keyword instead. In a truncated window
+        // the search may need bytes beyond it; the window is then extended just far enough (PdfByteSource scans ahead
+        // in chunks rather than growing the window towards the end of the file).
+        int keyword = FindEndStream(data, dataStart, truncated, out bool settled);
+        if (!settled)
+        {
+            throw new PdfWindowExhaustedException(endStreamSearchFrom: dataStart);
+        }
+
         if (keyword < 0)
         {
             throw new PdfParseException("Stream is missing its 'endstream' keyword", dataStart);
@@ -284,13 +315,18 @@ public sealed class PdfObjectParser
     /// token boundary, and one that starts a line and is followed by <c>endobj</c> is preferred. To keep the
     /// search cheap on damaged files, only a few candidates past the first acceptable one are examined.
     /// </summary>
-    private static int FindEndStream(ReadOnlySpan<byte> data, int start)
+    /// <param name="data">The bytes searched.</param>
+    /// <param name="start">Where the stream data starts.</param>
+    /// <param name="truncated">True when the file continues past <paramref name="data"/>.</param>
+    /// <param name="settled">
+    /// False when <paramref name="truncated"/> and the answer could change with more bytes (the search ran out of
+    /// candidates, or ranking one looked at the end of the data).
+    /// </param>
+    private static int FindEndStream(ReadOnlySpan<byte> data, int start, bool truncated, out bool settled)
     {
-        const int MaxExtraCandidates = 8;
-        int best = -1;
-        int bestScore = -1;
-        int extraCandidates = 0;
-
+        var search = new PdfEndStreamSearch();
+        long needed = 0;
+        bool stopped = false;
         int pos = start;
         while (pos < data.Length)
         {
@@ -302,30 +338,45 @@ public sealed class PdfObjectParser
 
             int candidate = pos + relative;
             pos = candidate + 1;
-            int after = candidate + "endstream"u8.Length;
-            if (!IsTokenBoundary(data, after))
+            int score = RankEndStreamCandidate(data, candidate, candidate == start, out int candidateNeeds);
+            needed = Math.Max(needed, candidateNeeds);
+            if (search.Offer(candidate, score))
             {
-                continue;
-            }
-
-            bool atLineStart = candidate == start || data[candidate - 1] is (byte)'\r' or (byte)'\n';
-            int afterWs = SkipWhitespaceAndComments(data, after);
-            bool beforeEndObj = data[afterWs..].StartsWith("endobj"u8)
-                && IsTokenBoundary(data, afterWs + "endobj"u8.Length);
-            int score = (atLineStart ? 1 : 0) + (beforeEndObj ? 2 : 0);
-            if (score > bestScore)
-            {
-                best = candidate;
-                bestScore = score;
-            }
-
-            if (bestScore == 3 || (best >= 0 && ++extraCandidates > MaxExtraCandidates))
-            {
+                stopped = true;
                 break;
             }
         }
 
-        return best;
+        settled = !truncated || (stopped && needed <= data.Length);
+        return (int)search.Best;
+    }
+
+    /// <summary>
+    /// Scores the <c>endstream</c> at <paramref name="candidate"/>: -1 when it does not end at a token boundary,
+    /// otherwise +1 when it starts a line and +2 when <c>endobj</c> follows.
+    /// </summary>
+    /// <param name="data">Bytes containing the candidate; the byte before it must be included unless <paramref name="atStreamStart"/>.</param>
+    /// <param name="candidate">The keyword's index in <paramref name="data"/>.</param>
+    /// <param name="atStreamStart">True when the keyword starts the stream data (which counts as a line start).</param>
+    /// <param name="needed">
+    /// An index such that the score is decided by the bytes before it: a result past the end of
+    /// <paramref name="data"/> means the score may change when more bytes follow.
+    /// </param>
+    internal static int RankEndStreamCandidate(ReadOnlySpan<byte> data, int candidate, bool atStreamStart, out int needed)
+    {
+        int after = candidate + "endstream"u8.Length;
+        needed = after + 1;
+        if (!IsTokenBoundary(data, after))
+        {
+            return -1;
+        }
+
+        bool atLineStart = atStreamStart || data[candidate - 1] is (byte)'\r' or (byte)'\n';
+        int afterWs = SkipWhitespaceAndComments(data, after);
+        needed = afterWs + "endobj"u8.Length + 1;
+        bool beforeEndObj = data[afterWs..].StartsWith("endobj"u8)
+            && IsTokenBoundary(data, afterWs + "endobj"u8.Length);
+        return (atLineStart ? 1 : 0) + (beforeEndObj ? 2 : 0);
     }
 
     private bool TryGetDeclaredLength(PdfDictionary dictionary, out int length)
@@ -354,7 +405,7 @@ public sealed class PdfObjectParser
     /// True if, after optional whitespace, the keyword <c>endstream</c> starts at <paramref name="offset"/> and ends
     /// at a token boundary (so <c>endstreaming</c> does not match).
     /// </summary>
-    private static bool IsEndStreamAt(ReadOnlySpan<byte> data, int offset, out int afterKeyword)
+    internal static bool IsEndStreamAt(ReadOnlySpan<byte> data, int offset, out int afterKeyword)
     {
         offset = SkipWhitespace(data, offset);
         afterKeyword = offset + "endstream"u8.Length;

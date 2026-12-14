@@ -75,28 +75,134 @@ public sealed class CodecRegistry
 
         long startPos = input.CanSeek ? input.Position : 0;
         byte[] header = new byte[HeaderSniffLength];
-        int bytesRead = ReadUpTo(input, header);
+        int bytesRead;
+        try
+        {
+            bytesRead = ReadUpTo(input, header);
+        }
+        catch
+        {
+            TryRewind(input, startPos);
+            throw;
+        }
+
         if (input.CanSeek)
         {
             input.Position = startPos;
         }
 
-        ReadOnlySpan<byte> headerSlice = header.AsSpan(0, bytesRead);
-        foreach (IFormatCodec codec in _codecs)
+        IFormatCodec codec = FindDecoder(header.AsSpan(0, bytesRead));
+        if (input.CanSeek)
         {
-            if (codec.CanDecode(headerSlice))
-            {
-                if (input.CanSeek)
-                {
-                    return codec.Decode(input, options ?? DecodeOptions.Default);
-                }
-
-                using var replay = new PrefixedReadStream(header.AsMemory(0, bytesRead), input);
-                return codec.Decode(replay, options ?? DecodeOptions.Default);
-            }
+            return codec.Decode(input, options ?? DecodeOptions.Default);
         }
 
-        throw new NotSupportedException("Unable to detect a registered codec for the provided input stream.");
+        using var replay = new PrefixedReadStream(header.AsMemory(0, bytesRead), input);
+        return codec.Decode(replay, options ?? DecodeOptions.Default);
+    }
+
+    /// <summary>
+    /// Asynchronously decodes a document from <paramref name="input"/> by sniffing its magic bytes, reading the stream
+    /// with asynchronous I/O only.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// As with <see cref="Decode"/>, a seekable stream is rewound after sniffing and a non-seekable one is replayed
+    /// through a wrapper; then the selected codec's <see cref="IFormatCodec.DecodeAsync"/> runs. With the built-in
+    /// codecs a non-seekable <paramref name="input"/> (an ASP.NET Core request body, a network or pipe stream) is read
+    /// with <see cref="Stream.ReadAsync(Memory{byte}, CancellationToken)"/> only, so it works with
+    /// <c>AllowSynchronousIO = false</c>.
+    /// </para>
+    /// <para>
+    /// A seekable input is read asynchronously while it is sniffed (and, for the single-image formats, read whole).
+    /// The lazily decoded TIFF and PDF codecs read only a <see cref="MemoryStream"/> or <see cref="FileStream"/>
+    /// <em>in place</em> (with synchronous positioned reads, when pages are rendered); any other stream, seekable or not
+    /// (a cloud blob stream, a seekable async-only stream), is copied asynchronously first, so it is never read
+    /// synchronously.
+    /// </para>
+    /// </remarks>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public async Task<Document> DecodeAsync(Stream input, DecodeOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        long startPos = input.CanSeek ? input.Position : 0;
+        byte[] header = new byte[HeaderSniffLength];
+        int bytesRead;
+        try
+        {
+            bytesRead = await ReadUpToAsync(input, header, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            TryRewind(input, startPos);
+            throw;
+        }
+
+        if (input.CanSeek)
+        {
+            input.Position = startPos;
+        }
+
+        IFormatCodec codec = FindDecoder(header.AsSpan(0, bytesRead));
+        if (input.CanSeek)
+        {
+            return await codec.DecodeAsync(input, options ?? DecodeOptions.Default, cancellationToken).ConfigureAwait(false);
+        }
+
+        // The wrapper only replays the sniffed bytes and forwards reads; it holds no resources, so it need not outlive
+        // the decode even when the codec keeps reading the input later (it does not: non-seekable inputs are copied).
+        using var replay = new PrefixedReadStream(header.AsMemory(0, bytesRead), input);
+        return await codec.DecodeAsync(replay, options ?? DecodeOptions.Default, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Asynchronously encodes a <see cref="Document"/> into the requested <paramref name="targetFormat"/>, writing
+    /// <paramref name="output"/> with asynchronous I/O only (for the built-in codecs).
+    /// </summary>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public async Task EncodeAsync(
+        Document document,
+        DocumentFormat targetFormat,
+        Stream output,
+        EncodeOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        ArgumentNullException.ThrowIfNull(output);
+        IFormatCodec codec = FindEncoder(targetFormat);
+        cancellationToken.ThrowIfCancellationRequested();
+        await codec.EncodeAsync(document, output, options ?? EncodeOptions.Default, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Asynchronous one-step conversion from any registered readable format to any registered writable format: the
+    /// counterpart of <see cref="Convert"/> for streams that only allow asynchronous I/O.
+    /// </summary>
+    /// <remarks>
+    /// The intermediate document is disposed when the conversion ends (successfully, faulted or cancelled), which also
+    /// deletes any temporary copy of a non-seekable input. See <see cref="DecodeAsync"/> for how inputs are read.
+    /// </remarks>
+    /// <exception cref="ArgumentException"><paramref name="input"/> and <paramref name="output"/> are the same stream.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public async Task ConvertAsync(
+        Stream input,
+        Stream output,
+        DocumentFormat targetFormat,
+        DecodeOptions? decodeOptions = null,
+        EncodeOptions? encodeOptions = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        ArgumentNullException.ThrowIfNull(output);
+        if (ReferenceEquals(input, output))
+        {
+            throw new ArgumentException("Input and output streams must be distinct.", nameof(output));
+        }
+
+        using Document doc = await DecodeAsync(input, decodeOptions, cancellationToken).ConfigureAwait(false);
+        await EncodeAsync(doc, targetFormat, output, encodeOptions, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Encodes a <see cref="Document"/> into the requested <paramref name="targetFormat"/>.</summary>
@@ -105,17 +211,7 @@ public sealed class CodecRegistry
         ArgumentNullException.ThrowIfNull(document);
         ArgumentNullException.ThrowIfNull(output);
 
-        if (!_byFormat.TryGetValue(targetFormat, out IFormatCodec? codec))
-        {
-            throw new NotSupportedException($"No codec is registered for format '{targetFormat}'.");
-        }
-
-        if (!codec.CanEncode)
-        {
-            throw new NotSupportedException($"The registered codec for '{targetFormat}' does not support encoding.");
-        }
-
-        codec.Encode(document, output, options ?? EncodeOptions.Default);
+        FindEncoder(targetFormat).Encode(document, output, options ?? EncodeOptions.Default);
     }
 
     /// <summary>One-step conversion from any registered readable format to any registered writable format.</summary>
@@ -135,6 +231,73 @@ public sealed class CodecRegistry
 
         using Document doc = Decode(input, decodeOptions);
         Encode(doc, targetFormat, output, encodeOptions);
+    }
+
+    private IFormatCodec FindDecoder(ReadOnlySpan<byte> header)
+    {
+        foreach (IFormatCodec codec in _codecs)
+        {
+            if (codec.CanDecode(header))
+            {
+                return codec;
+            }
+        }
+
+        throw new NotSupportedException("Unable to detect a registered codec for the provided input stream.");
+    }
+
+    private IFormatCodec FindEncoder(DocumentFormat targetFormat)
+    {
+        if (!_byFormat.TryGetValue(targetFormat, out IFormatCodec? codec))
+        {
+            throw new NotSupportedException($"No codec is registered for format '{targetFormat}'.");
+        }
+
+        if (!codec.CanEncode)
+        {
+            throw new NotSupportedException($"The registered codec for '{targetFormat}' does not support encoding.");
+        }
+
+        return codec;
+    }
+
+    /// <summary>
+    /// After a sniff that failed or was cancelled, puts a seekable <paramref name="input"/> back where it started, so the
+    /// caller can retry or read it otherwise. Best effort: a stream that cannot be repositioned (it was closed, say) is
+    /// left alone, so the original exception is the one that propagates.
+    /// </summary>
+    private static void TryRewind(Stream input, long startPos)
+    {
+        try
+        {
+            if (input.CanSeek)
+            {
+                input.Position = startPos;
+            }
+        }
+#pragma warning disable CA1031 // the sniff's own exception is rethrown by the caller; this one must not replace it
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            // Ignored: see the summary.
+        }
+    }
+
+    private static async ValueTask<int> ReadUpToAsync(Stream stream, Memory<byte> buffer, CancellationToken cancellationToken)
+    {
+        int totalRead = 0;
+        while (totalRead < buffer.Length)
+        {
+            int read = await stream.ReadAsync(buffer[totalRead..], cancellationToken).ConfigureAwait(false);
+            if (read == 0)
+            {
+                break;
+            }
+
+            totalRead += read;
+        }
+
+        return totalRead;
     }
 
     private static int ReadUpTo(Stream stream, Span<byte> buffer)

@@ -24,4 +24,60 @@ public interface IFormatCodec
     Document Decode(Stream input, DecodeOptions? options = null);
 
     void Encode(Document document, Stream output, EncodeOptions? options = null);
+
+    /// <summary>
+    /// Asynchronously decodes a document from <paramref name="input"/>, observing <paramref name="cancellationToken"/>.
+    /// </summary>
+    /// <remarks>
+    /// The default implementation, kept for codecs written before asynchronous I/O was added, runs the synchronous
+    /// <see cref="Decode"/> (after checking the token), so it reads <paramref name="input"/> synchronously. The built-in
+    /// codecs override it to read the caller's stream with <see cref="Stream.ReadAsync(Memory{byte}, CancellationToken)"/>
+    /// only, which async-only streams (such as ASP.NET Core request bodies with <c>AllowSynchronousIO = false</c>) require.
+    /// </remarks>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    ValueTask<Document> DecodeAsync(Stream input, DecodeOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return ValueTask.FromCanceled<Document>(cancellationToken);
+        }
+
+        try
+        {
+            return ValueTask.FromResult(Decode(input, options));
+        }
+        catch (Exception ex)
+        {
+            return ValueTask.FromException<Document>(ex);
+        }
+    }
+
+    /// <summary>
+    /// Asynchronously encodes <paramref name="document"/> to <paramref name="output"/>, observing
+    /// <paramref name="cancellationToken"/>.
+    /// </summary>
+    /// <remarks>
+    /// The default implementation, kept for codecs written before asynchronous I/O was added, runs the synchronous
+    /// <see cref="Encode"/> (after checking the token), so it writes <paramref name="output"/> synchronously. The built-in
+    /// codecs override it to write the caller's stream with
+    /// <see cref="Stream.WriteAsync(ReadOnlyMemory{byte}, CancellationToken)"/> only.
+    /// </remarks>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    ValueTask EncodeAsync(Document document, Stream output, EncodeOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return ValueTask.FromCanceled(cancellationToken);
+        }
+
+        try
+        {
+            Encode(document, output, options);
+            return ValueTask.CompletedTask;
+        }
+        catch (Exception ex)
+        {
+            return ValueTask.FromException(ex);
+        }
+    }
 }

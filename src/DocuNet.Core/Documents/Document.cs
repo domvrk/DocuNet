@@ -8,10 +8,10 @@ namespace DocuNet.Core.Documents;
 /// multi-page formats (PDF, TIFF) hold 1 or more pages.
 /// </summary>
 /// <remarks>
-/// A document may own a backing resource that its lazily decoded pages read from (for example the TIFF decoder's
-/// spill buffer or temporary file). <see cref="Dispose"/> releases it; pages that need it then throw
-/// <see cref="ObjectDisposedException"/> when rendered. Documents without a backing resource (in-memory rasters,
-/// PDF documents) are unaffected by disposal, so disposing is always safe and recommended.
+/// A document may own a backing resource that its lazily decoded pages read from (for example the TIFF or PDF
+/// decoder's spill buffer or temporary file, or its reader over a caller's seekable stream). <see cref="Dispose"/>
+/// releases it; pages that need it then throw <see cref="ObjectDisposedException"/> when rendered. Documents without
+/// a backing resource (in-memory rasters) are unaffected by disposal, so disposing is always safe and recommended.
 /// </remarks>
 public sealed class Document : IDisposable
 {

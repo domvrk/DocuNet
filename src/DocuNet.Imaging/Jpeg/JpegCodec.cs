@@ -74,4 +74,26 @@ public sealed class JpegCodec : IFormatCodec
         options ??= EncodeOptions.Default;
         JpegEncoder.Encode(ImageIO.RenderFirstPage(document, options.RenderDpi, "JPEG"), output, options.Quality, _encoderOptions);
     }
+
+    /// <inheritdoc />
+    /// <remarks>The input is read with asynchronous reads only (it is read whole into memory, as by <see cref="Decode"/>).</remarks>
+    /// <exception cref="ImageCodecException">The data is not a valid JPEG, or exceeds the decode limits.</exception>
+    public async ValueTask<Document> DecodeAsync(Stream input, DecodeOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        byte[] data = await ImageIO.ReadAllAsync(input, _limits, "JPEG", cancellationToken).ConfigureAwait(false);
+        return Document.FromRaster(JpegDecoder.Decode(data, _limits), DocumentFormat.Jpeg);
+    }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// The image is encoded into memory and then written to <paramref name="output"/> with one asynchronous write; the
+    /// output never sees a synchronous write or flush.
+    /// </remarks>
+    public ValueTask EncodeAsync(Document document, Stream output, EncodeOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        ArgumentNullException.ThrowIfNull(output);
+        options ??= EncodeOptions.Default;
+        return ImageIO.EncodeBufferedAsync(output, buffer => JpegEncoder.Encode(ImageIO.RenderFirstPage(document, options.RenderDpi, "JPEG"), buffer, options.Quality, _encoderOptions), cancellationToken);
+    }
 }

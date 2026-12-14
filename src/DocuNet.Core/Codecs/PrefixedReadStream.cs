@@ -45,6 +45,40 @@ internal sealed class PrefixedReadStream(ReadOnlyMemory<byte> prefix, Stream inn
         return read;
     }
 
+    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return ValueTask.FromCanceled<int>(cancellationToken);
+        }
+
+        if (buffer.IsEmpty)
+        {
+            return ValueTask.FromResult(0);
+        }
+
+        if (_prefixPosition < prefix.Length)
+        {
+            int read = Math.Min(buffer.Length, prefix.Length - _prefixPosition);
+            prefix.Span.Slice(_prefixPosition, read).CopyTo(buffer.Span);
+            _prefixPosition += read;
+            _position += read;
+            return ValueTask.FromResult(read);
+        }
+
+        return ReadInnerAsync(buffer, cancellationToken);
+    }
+
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+        ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+    private async ValueTask<int> ReadInnerAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+    {
+        int read = await inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+        _position += read;
+        return read;
+    }
+
     public override void Flush()
     {
         // Read-only: nothing to flush.

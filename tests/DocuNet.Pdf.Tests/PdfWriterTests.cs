@@ -41,8 +41,35 @@ public sealed class PdfWriterTests
     public void Reals_Use_Invariant_Culture_Without_Exponents(double value, string expected)
     {
         Assert.Equal(expected, PdfWriter.FormatReal(value));
-        Assert.Equal(expected, S(new PdfReal(value)));
         Assert.DoesNotContain("E", expected, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData(0.5, "0.5")]
+    [InlineData(-0.25, "-0.25")]
+    [InlineData(612.0, "612")]
+    [InlineData(-0.0, "0")]
+    [InlineData(1e-7, "0.0000001")]
+    [InlineData(-1.5e-9, "-0.0000000015")]
+    [InlineData(0.000001, "0.000001")]
+    [InlineData(1e20, "100000000000000000000")]
+    [InlineData(1.25e22, "12500000000000000000000")]
+    [InlineData(1234567.125, "1234567.125")]
+    [InlineData(612.123456789, "612.123456789")]
+    [InlineData(1.0 / 3.0, "0.3333333333333333")]
+    [InlineData(0.1 + 0.2, "0.30000000000000004")]
+    public void Real_Objects_Keep_Full_Precision_Without_Exponents(double value, string expected)
+    {
+        string text = S(new PdfReal(value));
+        Assert.Equal(expected, text);
+        Assert.DoesNotContain("E", text, StringComparison.OrdinalIgnoreCase);
+        double parsed = RoundTrip(new PdfReal(value)) switch
+        {
+            PdfReal real => real.Value,
+            PdfInteger integer => integer.Value,
+            var other => throw new Xunit.Sdk.XunitException($"unexpected {other}"),
+        };
+        Assert.Equal(value, parsed);
     }
 
     [Fact]

@@ -8,6 +8,8 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="DocuNet.Pdf" />
+    <InternalsVisibleTo Include="DocuNet.Imaging.Tests" />
+    <InternalsVisibleTo Include="DocuNet.Pdf.Tests" />
   </ItemGroup>
 
   <ItemGroup>

@@ -27,6 +27,12 @@ public static class PdfXrefReader
     /// <summary>How far from the end of the file to look for <c>startxref</c>.</summary>
     private const int StartXrefSearchWindow = 4096;
 
+    /// <summary>The first window used to read an xref section from a stream (tables are often tens of kilobytes).</summary>
+    private const int XrefWindowSize = 64 * 1024;
+
+    /// <summary>The first window used to verify each object found by <see cref="Rebuild(PdfByteSource, PdfFilterPipeline?)"/>.</summary>
+    private const int RebuildWindowSize = 4 * 1024;
+
     /// <summary>Stream-only keys of an xref stream dictionary that do not belong in the merged trailer.</summary>
     private static readonly FrozenSet<string> XrefStreamOnlyKeys = FrozenSet.Create(
         StringComparer.Ordinal, "Type", "Length", "Filter", "DecodeParms", "W", "Index", "F", "FFilter", "FDecodeParms", "DL");
@@ -35,7 +41,11 @@ public static class PdfXrefReader
     /// Reads and merges all cross-reference sections. Falls back to <see cref="Rebuild"/> if they are damaged.
     /// </summary>
     /// <exception cref="PdfParseException">No usable cross-reference information could be found or rebuilt.</exception>
-    public static PdfCrossReferenceTable Read(ReadOnlyMemory<byte> data, PdfFilterPipeline? filters = null)
+    public static PdfCrossReferenceTable Read(ReadOnlyMemory<byte> data, PdfFilterPipeline? filters = null) =>
+        Read(PdfByteSource.FromMemory(data), filters);
+
+    /// <inheritdoc cref="Read(ReadOnlyMemory{byte}, PdfFilterPipeline?)"/>
+    internal static PdfCrossReferenceTable Read(PdfByteSource data, PdfFilterPipeline? filters = null)
     {
         filters ??= PdfFilterPipeline.Default;
         var partialEntries = new Dictionary<int, PdfXrefEntry>();
@@ -73,7 +83,7 @@ public static class PdfXrefReader
     /// Reads the cross-reference chain without any reconstruction: succeeds only when every section parses and the
     /// merged trailer names a <c>/Root</c>. Used to pick the offset basis of a file with bytes before <c>%PDF-</c>.
     /// </summary>
-    internal static bool TryReadChain(ReadOnlyMemory<byte> data, PdfFilterPipeline filters, out PdfCrossReferenceTable table)
+    internal static bool TryReadChain(PdfByteSource data, PdfFilterPipeline filters, out PdfCrossReferenceTable table)
     {
         try
         {
@@ -114,6 +124,33 @@ public static class PdfXrefReader
         return (int)offset.IntegerValue;
     }
 
+    /// <summary>Finds the byte offset stored after the last <c>startxref</c>, reading only the end of the file.</summary>
+    private static int FindStartXref(PdfByteSource data)
+    {
+        if (data.IsInMemory)
+        {
+            return FindStartXref(data.Memory);
+        }
+
+        // Only the tail is read; offsets found in it are checked against the length of the whole file.
+        long tailStart = Math.Max(0, data.Length - StartXrefSearchWindow);
+        ReadOnlyMemory<byte> tail = data.GetBytes(tailStart, StartXrefSearchWindow);
+        int index = tail.Span.LastIndexOf("startxref"u8);
+        if (index < 0)
+        {
+            throw new PdfParseException("Could not find 'startxref' near the end of the file");
+        }
+
+        int pos = index + "startxref"u8.Length;
+        PdfToken offset = new PdfLexer(tail, pos).NextToken();
+        if (offset.Kind != PdfTokenKind.Integer || offset.IntegerValue < 0 || offset.IntegerValue >= data.Length)
+        {
+            throw new PdfParseException("'startxref' is not followed by a valid byte offset", tailStart + pos);
+        }
+
+        return (int)offset.IntegerValue;
+    }
+
     /// <summary>Follows <c>startxref</c> and the <c>/Prev</c> chain, merging every revision newest-first.</summary>
     /// <remarks>
     /// Each revision (one xref table or stream, plus a hybrid file's <c>/XRefStm</c>) is first collected into its own
@@ -122,7 +159,7 @@ public static class PdfXrefReader
     /// revision is not resurrected by an older one.
     /// </remarks>
     private static PdfCrossReferenceTable ReadChain(
-        ReadOnlyMemory<byte> data,
+        PdfByteSource data,
         PdfFilterPipeline filters,
         Dictionary<int, PdfXrefEntry> entries,
         Dictionary<string, PdfObject> trailer)
@@ -157,19 +194,39 @@ public static class PdfXrefReader
     }
 
     /// <summary>Reads one xref section (table or stream) at <paramref name="offset"/> into <paramref name="revision"/>.</summary>
-    private static PdfDictionary ReadSection(ReadOnlyMemory<byte> data, long offset, PdfFilterPipeline filters, Dictionary<int, PdfXrefEntry> revision)
+    private static PdfDictionary ReadSection(PdfByteSource data, long offset, PdfFilterPipeline filters, Dictionary<int, PdfXrefEntry> revision)
     {
         CheckOffset(data, offset);
-        var lexer = new PdfLexer(data, (int)offset);
-        if (lexer.PeekToken().IsKeyword("xref"u8))
+
+        // The table is collected into a fresh map on each attempt, since a parse window may be retried.
+        (PdfDictionary Trailer, Dictionary<int, PdfXrefEntry> Entries)? table = data.Parse(
+            offset,
+            lexer =>
+            {
+                if (!lexer.PeekToken().IsKeyword("xref"u8))
+                {
+                    return ((PdfDictionary, Dictionary<int, PdfXrefEntry>)?)null;
+                }
+
+                var entries = new Dictionary<int, PdfXrefEntry>();
+                return (ReadXrefTable(lexer, entries), entries);
+            },
+            XrefWindowSize);
+
+        if (table is { } found)
         {
-            return ReadXrefTable(lexer, revision);
+            foreach ((int number, PdfXrefEntry entry) in found.Entries)
+            {
+                revision.TryAdd(number, entry);
+            }
+
+            return found.Trailer;
         }
 
         return ReadXrefStream(data, (int)offset, filters, revision, isSupplement: false);
     }
 
-    private static void CheckOffset(ReadOnlyMemory<byte> data, long offset)
+    private static void CheckOffset(PdfByteSource data, long offset)
     {
         if (offset < 0 || offset >= data.Length)
         {
@@ -266,9 +323,9 @@ public static class PdfXrefReader
     /// True for a hybrid file's <c>/XRefStm</c>: its entries may replace the same revision's free table entries.
     /// </param>
     private static PdfDictionary ReadXrefStream(
-        ReadOnlyMemory<byte> data, int offset, PdfFilterPipeline filters, Dictionary<int, PdfXrefEntry> revision, bool isSupplement)
+        PdfByteSource data, int offset, PdfFilterPipeline filters, Dictionary<int, PdfXrefEntry> revision, bool isSupplement)
     {
-        PdfIndirectObject obj = new PdfObjectParser(data).ParseIndirectObjectAt(offset);
+        PdfIndirectObject obj = data.Parse(offset, lexer => new PdfObjectParser(lexer).ParseIndirectObject(), XrefWindowSize);
         if (obj.Value is not PdfStream stream)
         {
             throw new PdfParseException("Expected 'xref' or a cross-reference stream", offset);
@@ -442,44 +499,81 @@ public static class PdfXrefReader
     /// does not parse, cannot replace a real definition.
     /// </remarks>
     /// <exception cref="PdfParseException">No objects were found.</exception>
-    public static PdfCrossReferenceTable Rebuild(ReadOnlyMemory<byte> data, PdfFilterPipeline? filters = null)
+    public static PdfCrossReferenceTable Rebuild(ReadOnlyMemory<byte> data, PdfFilterPipeline? filters = null) =>
+        Rebuild(PdfByteSource.FromMemory(data), filters);
+
+    /// <summary>
+    /// <see cref="Rebuild(ReadOnlyMemory{byte}, PdfFilterPipeline?)"/> for any source. The file is scanned in
+    /// overlapping chunks and each candidate object is parsed through its own window, so a stream-backed file is never
+    /// read into memory whole: only the chunk being scanned and the object being verified are held at a time (the
+    /// result holds offsets and dictionaries, not stream data).
+    /// </summary>
+    internal static PdfCrossReferenceTable Rebuild(PdfByteSource data, PdfFilterPipeline? filters = null)
     {
         filters ??= PdfFilterPipeline.Default;
-        ReadOnlySpan<byte> span = data.Span;
         var entries = new Dictionary<int, PdfXrefEntry>();
-        var values = new Dictionary<int, PdfObject>();
-        var objectRanges = new List<(int Start, int End)>();
+        var dictionaries = new Dictionary<int, (PdfDictionary? Dictionary, bool IsStream)>();
+        var objectRanges = new List<(long Start, long End)>();
         var trailer = new Dictionary<string, PdfObject>(StringComparer.Ordinal);
-        var parser = new PdfObjectParser(data);
 
         // 1. Find and verify every "N G obj" header; a later definition replaces an earlier one.
-        int pos = 0;
-        while (pos < span.Length)
+        long pos = 0;
+        long chunkStart = 0;
+        ReadOnlyMemory<byte> chunk = ReadOnlyMemory<byte>.Empty;
+        while (pos < data.Length)
         {
-            int relative = span[pos..].IndexOf("obj"u8);
-            if (relative < 0)
+            // The chunk being searched; a keyword cut by its end is found in the next one, which overlaps by two bytes.
+            if (pos < chunkStart || pos >= chunkStart + chunk.Length)
             {
-                break;
+                chunkStart = pos;
+                chunk = data.GetBytes(pos, PdfByteSource.EndStreamScanChunk);
             }
 
-            int objPos = pos + relative;
+            int relative = chunk.Span[(int)(pos - chunkStart)..].IndexOf("obj"u8);
+            if (relative < 0)
+            {
+                long chunkEnd = chunkStart + chunk.Length;
+                if (chunkEnd >= data.Length)
+                {
+                    break;
+                }
+
+                pos = chunkEnd - 2;
+                chunk = ReadOnlyMemory<byte>.Empty; // force a read at pos
+                continue;
+            }
+
+            long objPos = pos + relative;
             pos = objPos + 3;
-            if (!TryMatchObjectHeader(span, objPos, out int headerStart, out int number, out int generation))
+            if (!TryMatchObjectHeader(data, objPos, out long headerStart, out int number, out int generation))
             {
                 continue;
             }
 
             try
             {
-                PdfIndirectObject parsed = parser.ParseIndirectObjectAt(headerStart);
+                (PdfIndirectObject parsed, long consumed) = data.Parse(headerStart, lexer =>
+                {
+                    int startPosition = lexer.Position;
+                    PdfIndirectObject value = new PdfObjectParser(lexer).ParseIndirectObject();
+                    return (value, (long)(lexer.Position - startPosition));
+                },
+                RebuildWindowSize);
+
                 if (parsed.Id != new PdfObjectId(number, generation))
                 {
                     continue;
                 }
 
                 entries[number] = PdfXrefEntry.InUse(headerStart, generation);
-                values[number] = parsed.Value;
-                int bodyEnd = Math.Max(pos, parser.Lexer.Position);
+                dictionaries[number] = parsed.Value switch
+                {
+                    PdfStream stream => (stream.Dictionary, true), // the data is read again if it is needed (object streams)
+                    PdfDictionary dictionary => (dictionary, false),
+                    _ => (null, false),
+                };
+
+                long bodyEnd = Math.Max(pos, headerStart + consumed);
                 objectRanges.Add((headerStart, bodyEnd));
                 pos = bodyEnd; // skip the object's body, including stream data
             }
@@ -495,21 +589,17 @@ public static class PdfXrefReader
         }
 
         // 2. Classic trailers outside verified object bodies and comments, newest (last in the file) first.
-        for (int t = span.LastIndexOf("trailer"u8); t >= 0; t = span[..t].LastIndexOf("trailer"u8))
+        foreach (long t in FindTrailerKeywords(data))
         {
-            int afterTrailer = t + "trailer"u8.Length;
-            if ((t > 0 && PdfLexer.IsRegular(span[t - 1]))
-                || (afterTrailer < span.Length && PdfLexer.IsRegular(span[afterTrailer]))
-                || IsInsideRange(objectRanges, t)
-                || IsInsideCommentLine(span, t))
+            long afterTrailer = t + "trailer"u8.Length;
+            if (IsInsideRange(objectRanges, t) || IsInsideCommentLine(data, t))
             {
                 continue;
             }
 
             try
             {
-                parser.Lexer.Position = afterTrailer;
-                if (parser.ParseObject() is PdfDictionary dict)
+                if (data.Parse(afterTrailer, lexer => new PdfObjectParser(lexer).ParseObject()) is PdfDictionary dict)
                 {
                     MergeTrailer(trailer, dict);
                 }
@@ -526,14 +616,7 @@ public static class PdfXrefReader
         var compressed = new Dictionary<int, PdfXrefEntry>();
         foreach ((int number, PdfXrefEntry entry) in entries.OrderByDescending(e => e.Value.Offset))
         {
-            PdfObject value = values[number];
-            PdfDictionary? dict = value switch
-            {
-                PdfStream s => s.Dictionary,
-                PdfDictionary d => d,
-                _ => null,
-            };
-
+            (PdfDictionary? dict, bool isStream) = dictionaries[number];
             if (dict is null)
             {
                 continue;
@@ -547,10 +630,15 @@ public static class PdfXrefReader
             {
                 catalog ??= new PdfIndirectReference(number, entry.Generation);
             }
-            else if (value is PdfStream objectStream && dict.IsName("Type", "ObjStm"))
+            else if (isStream && dict.IsName("Type", "ObjStm"))
             {
                 try
                 {
+                    if (data.Parse(entry.Offset, lexer => new PdfObjectParser(lexer).ParseIndirectObject()).Value is not PdfStream objectStream)
+                    {
+                        continue;
+                    }
+
                     var objStm = new PdfObjectStream(objectStream, filters);
                     for (int i = 0; i < objStm.Count; i++)
                     {
@@ -585,12 +673,88 @@ public static class PdfXrefReader
     }
 
     /// <summary>
+    /// The positions of every <c>trailer</c> keyword that stands as a token on its own, last in the file first,
+    /// scanning backwards in overlapping chunks.
+    /// </summary>
+    private static IEnumerable<long> FindTrailerKeywords(PdfByteSource data)
+    {
+        const int KeywordLength = 7; // "trailer"
+        long end = data.Length; // keywords starting at or after 'end' were reported already
+        while (end > 0)
+        {
+            long regionStart = Math.Max(0, end - PdfByteSource.EndStreamScanChunk);
+
+            // One byte before the region and the keyword plus one byte after it, for the token boundary checks.
+            long bufferStart = Math.Max(0, regionStart - 1);
+            long bufferEnd = Math.Min(data.Length, end + KeywordLength);
+            ReadOnlyMemory<byte> buffer = data.GetBytes(bufferStart, (int)(bufferEnd - bufferStart));
+            int searchEnd = (int)Math.Min(buffer.Length, end - bufferStart + KeywordLength - 1);
+            for (int t = buffer.Span[..searchEnd].LastIndexOf("trailer"u8); t >= 0; t = buffer.Span[..t].LastIndexOf("trailer"u8))
+            {
+                long position = bufferStart + t;
+                if (position < regionStart)
+                {
+                    break;
+                }
+
+                ReadOnlySpan<byte> span = buffer.Span;
+                int after = t + KeywordLength;
+                if ((position > 0 && PdfLexer.IsRegular(span[t - 1]))
+                    || (bufferStart + after < data.Length && PdfLexer.IsRegular(span[after])))
+                {
+                    continue;
+                }
+
+                yield return position;
+            }
+
+            end = regionStart;
+        }
+    }
+
+    /// <summary>
+    /// <see cref="TryMatchObjectHeader(ReadOnlySpan{byte}, int, bool, out int, out int, out int, out bool)"/> on a
+    /// source: reads a little before <paramref name="objPos"/>, and more when the header could reach further back.
+    /// </summary>
+    private static bool TryMatchObjectHeader(PdfByteSource data, long objPos, out long headerStart, out int number, out int generation)
+    {
+        int lookBack = 64;
+        while (true)
+        {
+            long bufferStart = Math.Max(0, objPos - lookBack);
+            ReadOnlySpan<byte> buffer = data.GetBytes(bufferStart, (int)(objPos - bufferStart) + 4).Span;
+            if (TryMatchObjectHeader(buffer, (int)(objPos - bufferStart), bufferStart == 0, out int start, out number, out generation, out bool needMore))
+            {
+                headerStart = bufferStart + start;
+                return true;
+            }
+
+            headerStart = 0;
+            if (!needMore)
+            {
+                return false;
+            }
+
+            lookBack = (int)Math.Min((long)lookBack * 4, Array.MaxLength);
+        }
+    }
+
+    /// <summary>
     /// Checks whether the <c>obj</c> at <paramref name="objPos"/> is preceded by "<c>number whitespace generation
     /// whitespace</c>" and followed by a non-regular byte (so <c>endobj</c> and <c>objects</c> do not match).
     /// </summary>
-    private static bool TryMatchObjectHeader(ReadOnlySpan<byte> span, int objPos, out int headerStart, out int number, out int generation)
+    /// <param name="span">Bytes around the keyword, including the byte after it when the file has one.</param>
+    /// <param name="objPos">The keyword's index in <paramref name="span"/>.</param>
+    /// <param name="startsFile">True when <paramref name="span"/> starts at the beginning of the file.</param>
+    /// <param name="headerStart">The index of the object number.</param>
+    /// <param name="number">The object number.</param>
+    /// <param name="generation">The generation.</param>
+    /// <param name="needMore">True when the answer depends on bytes before <paramref name="span"/>.</param>
+    private static bool TryMatchObjectHeader(
+        ReadOnlySpan<byte> span, int objPos, bool startsFile, out int headerStart, out int number, out int generation, out bool needMore)
     {
         headerStart = number = generation = 0;
+        needMore = false;
         int after = objPos + 3;
         if (after < span.Length && PdfLexer.IsRegular(span[after]))
         {
@@ -598,14 +762,18 @@ public static class PdfXrefReader
         }
 
         int pos = objPos - 1;
-        if (!SkipWhitespaceBackwards(span, ref pos) || !ReadDigitsBackwards(span, ref pos, out generation)
-            || !SkipWhitespaceBackwards(span, ref pos) || !ReadDigitsBackwards(span, ref pos, out number))
+        bool matched = SkipWhitespaceBackwards(span, ref pos) && ReadDigitsBackwards(span, ref pos, out generation)
+            && SkipWhitespaceBackwards(span, ref pos) && ReadDigitsBackwards(span, ref pos, out number);
+
+        // The scan reached the start of the bytes given: earlier bytes of the file could change the answer.
+        if (pos < 0 && !startsFile)
         {
+            needMore = true;
             return false;
         }
 
         // The object number must start a token.
-        if (pos >= 0 && PdfLexer.IsRegular(span[pos]))
+        if (!matched || (pos >= 0 && PdfLexer.IsRegular(span[pos])))
         {
             return false;
         }
@@ -637,14 +805,14 @@ public static class PdfXrefReader
         return pos < end && int.TryParse(span[(pos + 1)..(end + 1)], NumberStyles.None, CultureInfo.InvariantCulture, out value);
     }
 
-    private static bool IsInsideRange(List<(int Start, int End)> ranges, int offset)
+    private static bool IsInsideRange(List<(long Start, long End)> ranges, long offset)
     {
         int lo = 0;
         int hi = ranges.Count - 1;
         while (lo <= hi)
         {
             int mid = lo + ((hi - lo) / 2);
-            (int start, int end) = ranges[mid];
+            (long start, long end) = ranges[mid];
             if (offset < start)
             {
                 hi = mid - 1;
@@ -662,20 +830,30 @@ public static class PdfXrefReader
         return false;
     }
 
-    private static bool IsInsideCommentLine(ReadOnlySpan<byte> span, int offset)
+    /// <summary>True when a <c>%</c> precedes <paramref name="offset"/> on its line (read backwards in small chunks).</summary>
+    private static bool IsInsideCommentLine(PdfByteSource data, long offset)
     {
-        for (int i = offset - 1; i >= 0; i--)
+        const int Chunk = 256;
+        long end = offset;
+        while (end > 0)
         {
-            byte b = span[i];
-            if (b is (byte)'\r' or (byte)'\n')
+            long start = Math.Max(0, end - Chunk);
+            ReadOnlySpan<byte> bytes = data.GetBytes(start, (int)(end - start)).Span;
+            for (int i = bytes.Length - 1; i >= 0; i--)
             {
-                return false;
+                byte b = bytes[i];
+                if (b is (byte)'\r' or (byte)'\n')
+                {
+                    return false;
+                }
+
+                if (b == (byte)'%')
+                {
+                    return true;
+                }
             }
 
-            if (b == (byte)'%')
-            {
-                return true;
-            }
+            end = start;
         }
 
         return false;
