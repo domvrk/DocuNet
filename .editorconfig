@@ -1,0 +1,9 @@
+root = true
+
+[*.cs]
+# Avoid forcing LINQ Where() on hot-path foreach loops (incompatible with ReadOnlySpan<T> and adds allocations).
+dotnet_diagnostic.S3267.severity = none
+
+[tests/**/*.cs]
+# Deterministic seeded Random is intentional in unit and fuzz tests; keep CA5394 active in production code.
+dotnet_diagnostic.CA5394.severity = none

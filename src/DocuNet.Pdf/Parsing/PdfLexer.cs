@@ -1,0 +1,425 @@
+using System.Globalization;
+
+namespace DocuNet.Pdf.Parsing;
+
+/// <summary>
+/// A byte-level PDF tokenizer (ISO 32000-1, §7.2 "Lexical conventions").
+/// </summary>
+/// <remarks>
+/// <para>
+/// PDF syntax is built from three classes of bytes:
+/// <list type="bullet">
+///   <item><b>Whitespace</b>: NUL, TAB, LF, FF, CR and SPACE. Runs of whitespace separate tokens.</item>
+///   <item><b>Delimiters</b>: <c>( ) &lt; &gt; [ ] { } / %</c>. They start/end tokens on their own.</item>
+///   <item><b>Regular</b>: everything else. Runs of regular bytes form numbers and keywords.</item>
+/// </list>
+/// A <c>%</c> starts a comment that runs to the end of the line.
+/// </para>
+/// <para>
+/// The lexer works directly over the input bytes and never copies them, except to produce decoded
+/// name/string bytes. <see cref="Position"/> is settable so callers can jump to an offset taken from
+/// the cross-reference table, or step past stream data that is not tokenized.
+/// </para>
+/// </remarks>
+public sealed class PdfLexer
+{
+    private readonly ReadOnlyMemory<byte> _data;
+
+    /// <summary>Creates a lexer over <paramref name="data"/>, positioned at <paramref name="position"/>.</summary>
+    public PdfLexer(ReadOnlyMemory<byte> data, int position = 0)
+    {
+        _data = data;
+        Position = position;
+    }
+
+    /// <summary>The complete input.</summary>
+    public ReadOnlyMemory<byte> Data => _data;
+
+    /// <summary>The offset of the next byte to be read.</summary>
+    public int Position { get; set; }
+
+    /// <summary>PDF whitespace: NUL, HT, LF, FF, CR, SP (Table 1).</summary>
+    public static bool IsWhitespace(byte b) => b is 0x00 or 0x09 or 0x0A or 0x0C or 0x0D or 0x20;
+
+    /// <summary>PDF delimiters: <c>( ) &lt; &gt; [ ] { } / %</c> (Table 2).</summary>
+    public static bool IsDelimiter(byte b) =>
+        b is (byte)'(' or (byte)')' or (byte)'<' or (byte)'>' or (byte)'[' or (byte)']' or (byte)'{' or (byte)'}' or (byte)'/' or (byte)'%';
+
+    /// <summary>A regular character is anything that is neither whitespace nor a delimiter.</summary>
+    public static bool IsRegular(byte b) => !IsWhitespace(b) && !IsDelimiter(b);
+
+    /// <summary>Skips whitespace and <c>%</c> comments.</summary>
+    public void SkipWhitespaceAndComments()
+    {
+        ReadOnlySpan<byte> data = _data.Span;
+        int pos = Position;
+        while (pos < data.Length)
+        {
+            byte b = data[pos];
+            if (IsWhitespace(b))
+            {
+                pos++;
+            }
+            else if (b == (byte)'%')
+            {
+                // A comment runs to (but not including) the next CR or LF.
+                while (pos < data.Length && data[pos] is not ((byte)'\r' or (byte)'\n'))
+                {
+                    pos++;
+                }
+            }
+            else
+            {
+                break;
+            }
+        }
+
+        Position = pos;
+    }
+
+    /// <summary>Returns the next token without consuming it.</summary>
+    public PdfToken PeekToken()
+    {
+        int saved = Position;
+        PdfToken token = NextToken();
+        Position = saved;
+        return token;
+    }
+
+    /// <summary>Reads and returns the next token.</summary>
+    /// <exception cref="PdfParseException">The input is malformed (e.g. an unterminated string).</exception>
+    public PdfToken NextToken()
+    {
+        SkipWhitespaceAndComments();
+        ReadOnlySpan<byte> data = _data.Span;
+        int start = Position;
+        if (start >= data.Length)
+        {
+            return new PdfToken(PdfTokenKind.EndOfInput, start, ReadOnlyMemory<byte>.Empty);
+        }
+
+        switch (data[start])
+        {
+            case (byte)'[':
+                Position++;
+                return Simple(PdfTokenKind.ArrayStart, start);
+            case (byte)']':
+                Position++;
+                return Simple(PdfTokenKind.ArrayEnd, start);
+            case (byte)'{' or (byte)'}':
+                // Braces only appear in PostScript calculator functions (Type 4); expose them as keywords.
+                Position++;
+                return Simple(PdfTokenKind.Keyword, start);
+            case (byte)'<':
+                if (start + 1 < data.Length && data[start + 1] == (byte)'<')
+                {
+                    Position += 2;
+                    return Simple(PdfTokenKind.DictionaryStart, start);
+                }
+
+                return ReadHexString(start);
+            case (byte)'>':
+                if (start + 1 < data.Length && data[start + 1] == (byte)'>')
+                {
+                    Position += 2;
+                    return Simple(PdfTokenKind.DictionaryEnd, start);
+                }
+
+                throw new PdfParseException("Unexpected '>' outside of a hex string", start);
+            case (byte)'(':
+                return ReadLiteralString(start);
+            case (byte)')':
+                throw new PdfParseException("Unbalanced ')' outside of a literal string", start);
+            case (byte)'/':
+                return ReadName(start);
+            default:
+                return ReadNumberOrKeyword(start);
+        }
+    }
+
+    private PdfToken Simple(PdfTokenKind kind, int start) => new(kind, start, _data[start..Position]);
+
+    /// <summary>
+    /// Reads a run of regular characters and classifies it as an integer, a real or a keyword.
+    /// Valid numbers: <c>123</c>, <c>+17</c>, <c>-98</c>, <c>34.5</c>, <c>-.002</c>, <c>4.</c> (no exponents).
+    /// </summary>
+    private PdfToken ReadNumberOrKeyword(int start)
+    {
+        ReadOnlySpan<byte> data = _data.Span;
+        int end = start;
+        while (end < data.Length && IsRegular(data[end]))
+        {
+            end++;
+        }
+
+        Position = end;
+        ReadOnlyMemory<byte> raw = _data[start..end];
+        ReadOnlySpan<byte> text = raw.Span;
+
+        if (TryClassifyNumber(text, out bool isReal))
+        {
+            if (!isReal && long.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out long integer))
+            {
+                return new PdfToken(PdfTokenKind.Integer, start, raw, integerValue: integer, realValue: integer);
+            }
+
+            // Reals (and integers too large for 64 bits) are parsed as doubles.
+            double real = double.Parse(text, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture);
+            return new PdfToken(PdfTokenKind.Real, start, raw, realValue: real);
+        }
+
+        return new PdfToken(PdfTokenKind.Keyword, start, raw);
+    }
+
+    /// <summary>Checks the PDF number grammar: <c>[+-]? digits* ('.' digits*)?</c> with at least one digit.</summary>
+    private static bool TryClassifyNumber(ReadOnlySpan<byte> text, out bool isReal)
+    {
+        isReal = false;
+        int i = 0;
+        if (i < text.Length && text[i] is (byte)'+' or (byte)'-')
+        {
+            i++;
+        }
+
+        bool sawDigit = false;
+        for (; i < text.Length; i++)
+        {
+            byte b = text[i];
+            if (char.IsAsciiDigit((char)b))
+            {
+                sawDigit = true;
+            }
+            else if (b == (byte)'.' && !isReal)
+            {
+                isReal = true;
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        return sawDigit;
+    }
+
+    /// <summary>
+    /// Reads <c>/Name</c>. A <c>#</c> followed by two hex digits encodes one byte, so <c>/A#20B</c> is "A B".
+    /// </summary>
+    /// <remarks>
+    /// Names without <c>#</c> are returned without copying (the token's bytes are a slice of the input); only
+    /// escaped names are decoded into a new array.
+    /// </remarks>
+    private PdfToken ReadName(int start)
+    {
+        ReadOnlySpan<byte> data = _data.Span;
+        int end = start + 1; // skip '/'
+        bool hasEscape = false;
+        while (end < data.Length && IsRegular(data[end]))
+        {
+            hasEscape |= data[end] == (byte)'#';
+            end++;
+        }
+
+        Position = end;
+        ReadOnlyMemory<byte> raw = _data[start..end];
+        return new PdfToken(PdfTokenKind.Name, start, raw, bytes: hasEscape ? DecodeNameEscapes(data[(start + 1)..end]) : null);
+    }
+
+    private static byte[] DecodeNameEscapes(ReadOnlySpan<byte> name)
+    {
+        byte[] decoded = new byte[name.Length]; // escapes only ever shrink the name
+        int count = 0;
+        int pos = 0;
+        while (pos < name.Length)
+        {
+            byte b = name[pos];
+            if (b == (byte)'#' && pos + 2 < name.Length && TryHexValue(name[pos + 1], out int hi) && TryHexValue(name[pos + 2], out int lo))
+            {
+                decoded[count++] = (byte)((hi << 4) | lo);
+                pos += 3;
+            }
+            else
+            {
+                // A '#' not followed by two hex digits is kept literally (PDF 1.1-style names).
+                decoded[count++] = b;
+                pos++;
+            }
+        }
+
+        return count == decoded.Length ? decoded : decoded.AsSpan(0, count).ToArray();
+    }
+
+    /// <summary>
+    /// Reads a literal string <c>( ... )</c>. Balanced inner parentheses need no escaping; supported escapes are
+    /// <c>\n \r \t \b \f \( \) \\</c>, octal <c>\ddd</c> (1–3 digits) and a backslash-newline line continuation.
+    /// An unescaped CR or CR+LF inside the string is normalised to a single LF, as the specification requires.
+    /// </summary>
+    private PdfToken ReadLiteralString(int start)
+    {
+        ReadOnlySpan<byte> data = _data.Span;
+        int pos = start + 1; // skip '('
+        int depth = 1;
+        var bytes = new List<byte>(32);
+
+        while (true)
+        {
+            if (pos >= data.Length)
+            {
+                throw new PdfParseException("Unterminated literal string", start);
+            }
+
+            byte b = data[pos++];
+            switch (b)
+            {
+                case (byte)'(':
+                    depth++;
+                    bytes.Add(b);
+                    break;
+
+                case (byte)')':
+                    if (--depth == 0)
+                    {
+                        Position = pos;
+                        return new PdfToken(PdfTokenKind.LiteralString, start, _data[start..pos], bytes: [.. bytes]);
+                    }
+
+                    bytes.Add(b);
+                    break;
+
+                case (byte)'\r':
+                    // Unescaped end-of-line (CR or CR LF) becomes a single LF.
+                    if (pos < data.Length && data[pos] == (byte)'\n')
+                    {
+                        pos++;
+                    }
+
+                    bytes.Add((byte)'\n');
+                    break;
+
+                case (byte)'\\':
+                    pos = ReadEscape(data, pos, bytes);
+                    break;
+
+                default:
+                    bytes.Add(b);
+                    break;
+            }
+        }
+    }
+
+    /// <summary>Decodes one escape sequence; <paramref name="pos"/> points just past the backslash.</summary>
+    private static int ReadEscape(ReadOnlySpan<byte> data, int pos, List<byte> output)
+    {
+        if (pos >= data.Length)
+        {
+            return pos; // A trailing lone backslash; the caller will report the unterminated string.
+        }
+
+        byte e = data[pos++];
+        switch (e)
+        {
+            case (byte)'n': output.Add((byte)'\n'); break;
+            case (byte)'r': output.Add((byte)'\r'); break;
+            case (byte)'t': output.Add((byte)'\t'); break;
+            case (byte)'b': output.Add((byte)'\b'); break;
+            case (byte)'f': output.Add((byte)'\f'); break;
+            case (byte)'(' or (byte)')' or (byte)'\\': output.Add(e); break;
+
+            case (byte)'\r':
+                // Line continuation: backslash + EOL (CR, LF or CR LF) produces nothing.
+                if (pos < data.Length && data[pos] == (byte)'\n')
+                {
+                    pos++;
+                }
+
+                break;
+            case (byte)'\n':
+                break;
+
+            case >= (byte)'0' and <= (byte)'7':
+                // Octal \d, \dd or \ddd. High-order overflow (e.g. \777) is ignored per the spec.
+                int value = e - '0';
+                for (int digits = 1; digits < 3 && pos < data.Length && data[pos] is >= (byte)'0' and <= (byte)'7'; digits++)
+                {
+                    value = (value << 3) | (data[pos++] - '0');
+                }
+
+                output.Add((byte)value);
+                break;
+
+            default:
+                // An unknown escape: the backslash is ignored and the character kept.
+                output.Add(e);
+                break;
+        }
+
+        return pos;
+    }
+
+    /// <summary>
+    /// Reads a hex string <c>&lt;48 65 6C&gt;</c>. Whitespace is ignored; an odd final digit is padded with 0
+    /// (so <c>&lt;901FA&gt;</c> is the bytes 90 1F A0).
+    /// </summary>
+    private PdfToken ReadHexString(int start)
+    {
+        ReadOnlySpan<byte> data = _data.Span;
+        int pos = start + 1; // skip '<'
+        var bytes = new List<byte>(16);
+        int pendingHigh = -1;
+
+        while (true)
+        {
+            if (pos >= data.Length)
+            {
+                throw new PdfParseException("Unterminated hex string", start);
+            }
+
+            byte b = data[pos++];
+            if (b == (byte)'>')
+            {
+                break;
+            }
+
+            if (IsWhitespace(b))
+            {
+                continue;
+            }
+
+            if (!TryHexValue(b, out int nibble))
+            {
+                throw new PdfParseException($"Invalid character '{(char)b}' in hex string", pos - 1);
+            }
+
+            if (pendingHigh < 0)
+            {
+                pendingHigh = nibble;
+            }
+            else
+            {
+                bytes.Add((byte)((pendingHigh << 4) | nibble));
+                pendingHigh = -1;
+            }
+        }
+
+        if (pendingHigh >= 0)
+        {
+            bytes.Add((byte)(pendingHigh << 4));
+        }
+
+        Position = pos;
+        return new PdfToken(PdfTokenKind.HexString, start, _data[start..pos], bytes: [.. bytes]);
+    }
+
+    /// <summary>Converts an ASCII hex digit (<c>0-9 A-F a-f</c>) to its value.</summary>
+    internal static bool TryHexValue(byte b, out int value)
+    {
+        value = b switch
+        {
+            >= (byte)'0' and <= (byte)'9' => b - '0',
+            >= (byte)'A' and <= (byte)'F' => b - 'A' + 10,
+            >= (byte)'a' and <= (byte)'f' => b - 'a' + 10,
+            _ => -1,
+        };
+        return value >= 0;
+    }
+}

@@ -1,0 +1,228 @@
+using DocuNet.Pdf.Objects;
+
+namespace DocuNet.Pdf.Filters;
+
+/// <summary>
+/// Reverses the optional prediction step of <c>/FlateDecode</c> and <c>/LZWDecode</c> (§7.4.4.4, Table 8).
+/// </summary>
+/// <remarks>
+/// <para>
+/// Prediction transforms each sample into its difference from a neighbour, which makes image rows and
+/// cross-reference stream tables much more compressible. <c>/DecodeParms</c> controls it:
+/// </para>
+/// <list type="bullet">
+///   <item><c>/Predictor</c>: 1 = none (default), 2 = TIFF Predictor 2, 10–15 = PNG predictors.</item>
+///   <item><c>/Colors</c> (default 1), <c>/BitsPerComponent</c> (default 8), <c>/Columns</c> (default 1)
+///         describe the row layout.</item>
+/// </list>
+/// <para>
+/// With PNG predictors every row is prefixed with a filter-type byte (0 None, 1 Sub, 2 Up, 3 Average,
+/// 4 Paeth); the value 10–15 in <c>/Predictor</c> only says "PNG", the per-row byte is authoritative.
+/// </para>
+/// </remarks>
+public static class PdfPredictor
+{
+    /// <summary>The largest accepted <c>/Colors</c> value (DeviceN allows at most 32 components; leave headroom).</summary>
+    public const int MaxColors = 256;
+
+    /// <summary>Applies the predictor described by <paramref name="decodeParms"/>, or returns <paramref name="data"/> unchanged.</summary>
+    /// <exception cref="PdfFilterException">The parameters are invalid or the data does not fit them.</exception>
+    public static byte[] Decode(byte[] data, PdfDictionary? decodeParms)
+    {
+        ArgumentNullException.ThrowIfNull(data);
+        if (decodeParms is null || !decodeParms.TryGetInt("Predictor", out int predictor) || predictor <= 1)
+        {
+            return data;
+        }
+
+        int colors = ReadParameter(decodeParms, "Colors", 1);
+        int bitsPerComponent = ReadParameter(decodeParms, "BitsPerComponent", 8);
+        int columns = ReadParameter(decodeParms, "Columns", 1);
+
+        return predictor switch
+        {
+            2 => DecodeTiff(data, colors, bitsPerComponent, columns),
+            >= 10 and <= 15 => DecodePng(data, colors, bitsPerComponent, columns),
+            _ => throw new PdfFilterException($"Unsupported /Predictor {predictor}"),
+        };
+    }
+
+    /// <summary>Reverses PNG row filters. Input rows are <c>1 + rowLength</c> bytes (filter type + data).</summary>
+    /// <exception cref="PdfFilterException">
+    /// The parameters are invalid, the input ends with an incomplete row, or a row has an unknown filter type.
+    /// </exception>
+    public static byte[] DecodePng(ReadOnlySpan<byte> data, int colors, int bitsPerComponent, int columns)
+    {
+        int rowLength = GetRowLength(colors, bitsPerComponent, columns);
+        if (data.IsEmpty)
+        {
+            return [];
+        }
+
+        // Validate the layout against the input before allocating anything sized by the parameters.
+        int stride = rowLength + 1;
+        if (rowLength >= data.Length || data.Length % stride != 0)
+        {
+            throw new PdfFilterException($"PNG predictor: {data.Length} bytes is not a whole number of {stride}-byte rows");
+        }
+
+        int bytesPerPixel = Math.Max(1, (colors * bitsPerComponent + 7) / 8);
+        int rowCount = data.Length / stride;
+        var output = new byte[rowCount * rowLength];
+        ReadOnlySpan<byte> previous = new byte[rowLength]; // the row "above" the first row is all zeros
+
+        for (int row = 0; row < rowCount; row++)
+        {
+            int inputStart = row * stride;
+            byte filterType = data[inputStart];
+            if (filterType > 4)
+            {
+                throw new PdfFilterException($"PNG predictor: unknown row filter type {filterType} in row {row}");
+            }
+
+            Span<byte> current = output.AsSpan(row * rowLength, rowLength);
+            data.Slice(inputStart + 1, rowLength).CopyTo(current);
+
+            for (int i = 0; i < rowLength; i++)
+            {
+                int left = i >= bytesPerPixel ? current[i - bytesPerPixel] : 0;
+                int up = previous[i];
+                int upLeft = i >= bytesPerPixel ? previous[i - bytesPerPixel] : 0;
+
+                current[i] = filterType switch
+                {
+                    1 => (byte)(current[i] + left),                // Sub
+                    2 => (byte)(current[i] + up),                  // Up
+                    3 => (byte)(current[i] + ((left + up) >> 1)),  // Average
+                    4 => (byte)(current[i] + Paeth(left, up, upLeft)),
+                    _ => current[i],                               // None
+                };
+            }
+
+            previous = current;
+        }
+
+        return output;
+    }
+
+    /// <summary>Reverses TIFF Predictor 2: each sample was stored as the difference from the sample to its left.</summary>
+    /// <exception cref="PdfFilterException">The parameters are invalid.</exception>
+    public static byte[] DecodeTiff(ReadOnlySpan<byte> data, int colors, int bitsPerComponent, int columns)
+    {
+        int rowLength = GetRowLength(colors, bitsPerComponent, columns);
+        byte[] output = data.ToArray(); // the output is exactly as large as the input
+
+        for (int rowStart = 0; rowStart < output.Length; rowStart += rowLength)
+        {
+            Span<byte> row = output.AsSpan(rowStart, Math.Min(rowLength, output.Length - rowStart));
+            switch (bitsPerComponent)
+            {
+                case 8:
+                    for (int i = colors; i < row.Length; i++)
+                    {
+                        row[i] += row[i - colors];
+                    }
+
+                    break;
+
+                case 16:
+                    for (int i = colors * 2; i + 1 < row.Length; i += 2)
+                    {
+                        int sum = ((row[i] << 8) | row[i + 1]) + ((row[i - colors * 2] << 8) | row[i - colors * 2 + 1]);
+                        row[i] = (byte)(sum >> 8);
+                        row[i + 1] = (byte)sum;
+                    }
+
+                    break;
+
+                default: // 1, 2 or 4 (validated by GetRowLength)
+                    DecodeTiffSubByteRow(row, colors, bitsPerComponent, columns);
+                    break;
+            }
+        }
+
+        return output;
+    }
+
+    /// <summary>
+    /// TIFF predictor for 1, 2 or 4 bits per component: samples are packed several per byte. Each sample's left
+    /// neighbour of the same component is the sample <paramref name="colors"/> positions earlier, which has already
+    /// been decoded in place, so no per-component history buffer is needed (any component count works).
+    /// </summary>
+    private static void DecodeTiffSubByteRow(Span<byte> row, int colors, int bitsPerComponent, int columns)
+    {
+        int mask = (1 << bitsPerComponent) - 1;
+        long sampleCount = Math.Min((long)colors * columns, (long)row.Length * 8 / bitsPerComponent);
+
+        for (long sample = colors; sample < sampleCount; sample++)
+        {
+            int value = (ReadSample(row, sample, bitsPerComponent) + ReadSample(row, sample - colors, bitsPerComponent)) & mask;
+            long bitOffset = sample * bitsPerComponent;
+            int shift = 8 - bitsPerComponent - (int)(bitOffset & 7);
+            ref byte target = ref row[(int)(bitOffset >> 3)];
+            target = (byte)((target & ~(mask << shift)) | (value << shift));
+        }
+    }
+
+    private static int ReadSample(ReadOnlySpan<byte> row, long sample, int bitsPerComponent)
+    {
+        long bitOffset = sample * bitsPerComponent;
+        int shift = 8 - bitsPerComponent - (int)(bitOffset & 7);
+        return (row[(int)(bitOffset >> 3)] >> shift) & ((1 << bitsPerComponent) - 1);
+    }
+
+    /// <summary>Validates the row layout and returns the number of bytes per row (excluding a PNG filter byte).</summary>
+    private static int GetRowLength(int colors, int bitsPerComponent, int columns)
+    {
+        if (colors is < 1 or > MaxColors)
+        {
+            throw new PdfFilterException($"Predictor: /Colors {colors} is outside 1..{MaxColors}");
+        }
+
+        if (bitsPerComponent is not (1 or 2 or 4 or 8 or 16))
+        {
+            throw new PdfFilterException($"Predictor: /BitsPerComponent {bitsPerComponent} must be 1, 2, 4, 8 or 16");
+        }
+
+        if (columns < 1)
+        {
+            throw new PdfFilterException($"Predictor: /Columns {columns} must be positive");
+        }
+
+        long rowLength = ((long)colors * bitsPerComponent * columns + 7) / 8;
+        if (rowLength >= int.MaxValue)
+        {
+            throw new PdfFilterException("Predictor: row length is too large");
+        }
+
+        return (int)rowLength;
+    }
+
+    private static int ReadParameter(PdfDictionary decodeParms, string key, int defaultValue)
+    {
+        if (!decodeParms.ContainsKey(key))
+        {
+            return defaultValue;
+        }
+
+        return decodeParms.TryGetInt(key, out int value)
+            ? value
+            : throw new PdfFilterException($"Predictor: /{key} is not an integer");
+    }
+
+    /// <summary>The PNG Paeth predictor: whichever of left/up/upper-left is closest to <c>left + up − upLeft</c>.</summary>
+    private static int Paeth(int left, int up, int upLeft)
+    {
+        int estimate = left + up - upLeft;
+        int distanceLeft = Math.Abs(estimate - left);
+        int distanceUp = Math.Abs(estimate - up);
+        int distanceUpLeft = Math.Abs(estimate - upLeft);
+
+        if (distanceLeft <= distanceUp && distanceLeft <= distanceUpLeft)
+        {
+            return left;
+        }
+
+        return distanceUp <= distanceUpLeft ? up : upLeft;
+    }
+}

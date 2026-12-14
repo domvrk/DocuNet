@@ -1,0 +1,164 @@
+using DocuNet.Pdf.Objects;
+
+namespace DocuNet.Pdf;
+
+/// <summary>
+/// One page of a <see cref="PdfDocument"/> (§7.7.3.3): its geometry, resources and content streams.
+/// </summary>
+/// <remarks>
+/// <para>
+/// Pages live in a tree of <c>/Pages</c> nodes. <c>/Resources</c>, <c>/MediaBox</c>, <c>/CropBox</c> and
+/// <c>/Rotate</c> are <em>inheritable</em>: if a page does not define one, the value of the nearest ancestor is
+/// used. The properties of this class already include inherited values.
+/// </para>
+/// <para>
+/// A page's drawing instructions are its content stream(s) (<c>/Contents</c>): a stream or an array of streams
+/// that together form one sequence of operators such as <c>0.15 0.45 0.85 rg 72 580 200 120 re f</c>.
+/// </para>
+/// </remarks>
+public sealed class PdfPage
+{
+    private readonly PdfDocument _document;
+
+    internal PdfPage(PdfDocument document, int index, PdfDictionary dictionary, PdfPageInheritance inherited)
+    {
+        _document = document;
+        Index = index;
+        Dictionary = dictionary;
+
+        MediaBox = PdfRectangle.TryFromArray(inherited.MediaBox, out PdfRectangle media, document) && media.Width > 0 && media.Height > 0
+            ? media
+            : PdfRectangle.Letter;
+
+        // The crop box defaults to the media box and is clipped to it.
+        CropBox = PdfRectangle.TryFromArray(inherited.CropBox, out PdfRectangle crop, document)
+            ? crop.Intersect(MediaBox)
+            : MediaBox;
+
+        Rotation = NormalizeRotation(inherited.Rotate, document);
+        Resources = document.Resolve(inherited.Resources) as PdfDictionary ?? PdfDictionary.Empty;
+    }
+
+    /// <summary>The zero-based page index.</summary>
+    public int Index { get; }
+
+    /// <summary>The page dictionary itself (<c>/Type /Page</c>), without inherited entries.</summary>
+    public PdfDictionary Dictionary { get; }
+
+    /// <summary>The physical page boundaries (<c>/MediaBox</c>, inherited; US Letter if absent or invalid).</summary>
+    public PdfRectangle MediaBox { get; }
+
+    /// <summary>The visible region (<c>/CropBox</c>, inherited; defaults to <see cref="MediaBox"/>).</summary>
+    public PdfRectangle CropBox { get; }
+
+    /// <summary>Clockwise display rotation in degrees: 0, 90, 180 or 270 (<c>/Rotate</c>, inherited).</summary>
+    public int Rotation { get; }
+
+    /// <summary>The page's resource dictionary (<c>/Font</c>, <c>/XObject</c>, <c>/ExtGState</c>, ...), inherited.</summary>
+    public PdfDictionary Resources { get; }
+
+    /// <summary>The content streams in drawing order (empty for a blank page).</summary>
+    public IReadOnlyList<PdfStream> GetContentStreams()
+    {
+        switch (Dictionary.Get("Contents", _document))
+        {
+            case PdfStream single:
+                return [single];
+            case PdfArray array:
+                var streams = new List<PdfStream>(array.Count);
+                for (int i = 0; i < array.Count; i++)
+                {
+                    if (array.TryGetStream(i, out PdfStream stream, _document))
+                    {
+                        streams.Add(stream);
+                    }
+                }
+
+                return streams;
+            default:
+                return [];
+        }
+    }
+
+    /// <summary>
+    /// Decodes and concatenates all content streams. Streams are joined with a newline because the specification
+    /// treats them as if separated by whitespace (an operator may never be split across two streams).
+    /// </summary>
+    public byte[] GetDecodedContentBytes()
+    {
+        IReadOnlyList<PdfStream> streams = GetContentStreams();
+        if (streams.Count == 1)
+        {
+            return _document.DecodeStream(streams[0]);
+        }
+
+        using var output = new MemoryStream();
+        for (int i = 0; i < streams.Count; i++)
+        {
+            if (i > 0)
+            {
+                output.WriteByte((byte)'\n');
+            }
+
+            output.Write(_document.DecodeStream(streams[i]));
+        }
+
+        return output.ToArray();
+    }
+
+    /// <summary>
+    /// Returns the image XObjects named in this page's <c>/Resources /XObject</c> dictionary (form XObjects and
+    /// images nested inside forms are not included).
+    /// </summary>
+    public IReadOnlyList<PdfImageXObject> GetImageXObjects()
+    {
+        if (!Resources.TryGetDictionary("XObject", out PdfDictionary xobjects, _document))
+        {
+            return [];
+        }
+
+        var images = new List<PdfImageXObject>();
+        foreach (string name in xobjects.Keys)
+        {
+            if (xobjects.TryGetStream(name, out PdfStream stream, _document) && stream.Dictionary.IsName("Subtype", "Image", _document))
+            {
+                images.Add(new PdfImageXObject(_document, name, stream));
+            }
+        }
+
+        return images;
+    }
+
+    /// <inheritdoc />
+    public override string ToString() => $"Page {Index + 1} {MediaBox} rotate {Rotation}";
+
+    private static int NormalizeRotation(PdfObject? rotate, IPdfObjectResolver resolver)
+    {
+        if (rotate is null || !PdfObjectConversions.TryGetNumber(rotate, resolver, out double degrees))
+        {
+            return 0;
+        }
+
+        // /Rotate must be a multiple of 90; round anything else and bring it into [0, 360).
+        int quarterTurns = (int)Math.Round(degrees / 90.0) % 4;
+        return (quarterTurns + 4) % 4 * 90;
+    }
+}
+
+/// <summary>The inheritable page attributes collected while walking down the page tree.</summary>
+internal readonly record struct PdfPageInheritance(PdfObject? Resources, PdfObject? MediaBox, PdfObject? CropBox, PdfObject? Rotate)
+{
+    /// <summary>
+    /// Returns a copy in which entries defined by <paramref name="node"/> override the inherited ones. An entry whose
+    /// value is <c>null</c> (directly, or through a reference that resolves to null) counts as absent, so the
+    /// ancestor's value is kept.
+    /// </summary>
+    public PdfPageInheritance Apply(PdfDictionary node, IPdfObjectResolver resolver) => new(
+        Own(node, "Resources", resolver) ?? Resources,
+        Own(node, "MediaBox", resolver) ?? MediaBox,
+        Own(node, "CropBox", resolver) ?? CropBox,
+        Own(node, "Rotate", resolver) ?? Rotate);
+
+    private static PdfObject? Own(PdfDictionary node, string key, IPdfObjectResolver resolver) =>
+        node.Get(key) is { } value && resolver.Resolve(value) is not PdfNull ? value : null;
+}

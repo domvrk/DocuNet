@@ -1,9 +1,11 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/DocuNet.Core/DocuNet.Core.csproj" />
+    <Project Path="src/DocuNet.Pdf/DocuNet.Pdf.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/DocuNet.Core.Tests/DocuNet.Core.Tests.csproj" />
+    <Project Path="tests/DocuNet.Pdf.Tests/DocuNet.Pdf.Tests.csproj" />
   </Folder>
   <Folder Name="/tools/">
     <Project Path="tools/TestPdfGenerator/TestPdfGenerator.csproj" />
