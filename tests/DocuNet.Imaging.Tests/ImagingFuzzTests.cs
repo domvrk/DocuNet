@@ -1,0 +1,224 @@
+using DocuNet.Core.Codecs;
+using DocuNet.Core.Documents;
+using DocuNet.Core.Imaging;
+using DocuNet.Imaging.Jpeg;
+using DocuNet.Imaging.Png;
+using DocuNet.Imaging.Tiff;
+using Xunit;
+using static DocuNet.Imaging.Tests.TestImages;
+
+namespace DocuNet.Imaging.Tests;
+
+/// <summary>
+/// Deterministic, seed-reproducible mutation and random-input fuzzing of the three decoders. Every input must
+/// either decode or fail with <see cref="ImageCodecException"/>; any other exception (IndexOutOfRange,
+/// NullReference, Overflow, OutOfMemory, InvalidData ...) fails the test with the seed and iteration.
+/// </summary>
+public sealed class ImagingFuzzTests
+{
+    private const int Seed = 20261212;
+
+    // Tight limits keep mutated headers (e.g. a height of 65535) cheap to process.
+    private static readonly ImageDecodeLimits FuzzLimits = new()
+    {
+        MaxPixelBufferBytes = 2 * 1024 * 1024,
+        MaxTotalPixelBytes = 8 * 1024 * 1024,
+        MaxPages = 64,
+    };
+
+    private static readonly IFormatCodec Png = new PngCodec(FuzzLimits);
+    private static readonly IFormatCodec Jpeg = new JpegCodec(FuzzLimits);
+    private static readonly IFormatCodec Tiff = new TiffCodec(FuzzLimits);
+
+    [Fact]
+    public void Fuzz_Mutated_Png_Files()
+    {
+        var rng = new Random(Seed);
+        byte[][] seeds =
+        [
+            Encode(new PngCodec(), Pattern(23, 17, PixelFormat.Rgba32)),
+            Encode(new PngCodec(), Pattern(31, 9, PixelFormat.Mono1)),
+            PngTestWriter.Write(13, 11, 2, 16, (x, y) => [x * 999, y * 777, 5], interlaced: true, level: System.IO.Compression.CompressionLevel.NoCompression),
+            PngTestWriter.Write(9, 7, 3, 4, (x, y) => [(x + y) % 16], palette: new byte[48], transparency: [0, 1, 2], level: System.IO.Compression.CompressionLevel.NoCompression),
+            PngTestWriter.Write(10, 10, 4, 8, (x, y) => [x * 20, y * 20], interlaced: true, level: System.IO.Compression.CompressionLevel.NoCompression),
+        ];
+
+        int iteration = 0;
+        foreach (byte[] seed in seeds)
+        {
+            for (int i = 0; i < 300; i++, iteration++)
+            {
+                byte[] mutated = Mutate(seed, rng);
+                if (i % 2 == 0)
+                {
+                    FixPngCrcs(mutated); // get past the CRC check to reach the chunk parsers and pixel decoder
+                }
+
+                Exercise(Png, mutated, $"png #{iteration}");
+            }
+        }
+    }
+
+    [Fact]
+    public void Fuzz_Mutated_Jpeg_Files()
+    {
+        var rng = new Random(Seed + 1);
+        byte[][] seeds =
+        [
+            Encode(new JpegCodec(), Smooth(37, 29, PixelFormat.Rgb24)),
+            Encode(new JpegCodec(encoderOptions: new JpegEncoderOptions { ChromaSubsampling = JpegChromaSubsampling.Yuv444, RestartInterval = 3 }), Pattern(24, 16, PixelFormat.Rgb24)),
+            Encode(new JpegCodec(), Smooth(17, 13, PixelFormat.Gray8)),
+            File.ReadAllBytes(TestDataPath("pdfs", "05-embedded-images.pdf")) is { } pdf ? ExtractJpeg(pdf) : [],
+        ];
+
+        int iteration = 0;
+        foreach (byte[] seed in seeds)
+        {
+            for (int i = 0; i < 400; i++, iteration++)
+            {
+                Exercise(Jpeg, Mutate(seed, rng), $"jpeg #{iteration}");
+            }
+        }
+    }
+
+    [Fact]
+    public void Fuzz_Mutated_Tiff_Files()
+    {
+        var rng = new Random(Seed + 2);
+        var document = new Document(
+        [
+            DocumentPage.FromRaster(Pattern(19, 7, PixelFormat.Rgb24)),
+            DocumentPage.FromRaster(Pattern(9, 9, PixelFormat.Mono1)),
+            DocumentPage.FromRaster(Pattern(5, 12, PixelFormat.Rgba32)),
+        ]);
+        byte[][] seeds =
+        [
+            Encode(new TiffCodec(compression: TiffCompression.Lzw), document),
+            Encode(new TiffCodec(compression: TiffCompression.PackBits), document),
+            Encode(new TiffCodec(compression: TiffCompression.Deflate), document),
+            Encode(new TiffCodec(compression: TiffCompression.None), document),
+            // Planar (PlanarConfiguration 2) 16-bit RGB with the horizontal predictor: one strip per sample plane.
+            TiffTestWriter.Write(
+                true,
+                new TiffTestPage { Strips = [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]] }
+                    .Field(256, 4, 2).Field(257, 4, 1).Field(258, 3, 16, 16, 16).Field(259, 3, 1).Field(262, 3, 2)
+                    .Field(277, 3, 3).Field(284, 3, 2).Field(317, 3, 2)),
+        ];
+
+        foreach (byte[] seed in seeds)
+        {
+            Assert.NotEmpty(Decode(Tiff, seed).Pages); // every seed must itself be a valid file
+        }
+
+        int iteration = 0;
+        foreach (byte[] seed in seeds)
+        {
+            for (int i = 0; i < 300; i++, iteration++)
+            {
+                Exercise(Tiff, Mutate(seed, rng), $"tiff #{iteration}");
+            }
+        }
+    }
+
+    [Fact]
+    public void Fuzz_Random_Bytes_With_And_Without_Valid_Signatures()
+    {
+        var rng = new Random(Seed + 3);
+        byte[][] prefixes =
+        [
+            [],
+            [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
+            [0xFF, 0xD8, 0xFF],
+            [0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08],
+            "II*\0"u8.ToArray(),
+            "MM\0*"u8.ToArray(),
+            [.. "II*\0"u8, 8, 0, 0, 0],
+        ];
+
+        for (int i = 0; i < 1500; i++)
+        {
+            byte[] prefix = prefixes[i % prefixes.Length];
+            byte[] data = new byte[prefix.Length + rng.Next(0, 400)];
+            rng.NextBytes(data);
+            prefix.CopyTo(data, 0);
+
+            Exercise(Png, data, $"random png #{i}");
+            Exercise(Jpeg, data, $"random jpeg #{i}");
+            Exercise(Tiff, data, $"random tiff #{i}");
+        }
+    }
+
+    private static void Exercise(IFormatCodec codec, byte[] data, string label)
+    {
+        try
+        {
+            using var input = new MemoryStream(data);
+            Document document = codec.Decode(input);
+            foreach (DocumentPage page in document.Pages)
+            {
+                RasterImage image = page.RenderToRaster();
+                Assert.True(image.Width > 0 && image.Height > 0);
+                Assert.True(image.DpiX > 0 && image.DpiY > 0);
+            }
+        }
+        catch (ImageCodecException)
+        {
+            // Expected outcome for corrupt input.
+        }
+        catch (Exception ex)
+        {
+            Assert.Fail($"{label}: unexpected {ex.GetType().Name}: {ex.Message}\n{ex.StackTrace}");
+        }
+    }
+
+    private static byte[] Mutate(byte[] source, Random rng)
+    {
+        byte[] data = (byte[])source.Clone();
+        int mutations = rng.Next(1, 6);
+        for (int m = 0; m < mutations && data.Length > 0; m++)
+        {
+            int pos = rng.Next(data.Length);
+            switch (rng.Next(7))
+            {
+                case 0:
+                    data[pos] ^= (byte)(1 << rng.Next(8));
+                    break;
+                case 1:
+                    data[pos] = (byte)rng.Next(256);
+                    break;
+                case 2:
+                    data[pos] = rng.Next(4) switch { 0 => 0x00, 1 => 0xFF, 2 => 0x7F, _ => 0x80 };
+                    break;
+                case 3:
+                    data = data[..Math.Max(1, pos)]; // truncate
+                    break;
+                case 4:
+                    // Duplicate a slice in place.
+                    int length = Math.Min(rng.Next(1, 32), data.Length - pos);
+                    data = [.. data[..pos], .. data.AsSpan(pos, length), .. data[pos..]];
+                    break;
+                case 5:
+                    // Overwrite a 16/32-bit field with an extreme value.
+                    for (int k = 0; k < 4 && pos + k < data.Length; k++)
+                    {
+                        data[pos + k] = rng.Next(2) == 0 ? (byte)0xFF : (byte)0x00;
+                    }
+
+                    break;
+                default:
+                    // Delete a slice.
+                    int count = Math.Min(rng.Next(1, 16), data.Length - pos);
+                    data = [.. data[..pos], .. data[(pos + count)..]];
+                    break;
+            }
+        }
+
+        return data;
+    }
+
+    private static byte[] ExtractJpeg(byte[] pdf)
+    {
+        var document = Pdf.PdfDocument.Open(pdf);
+        return document.Pages[0].GetImageXObjects().Single(i => i.Name == "ImJpeg").RawData.ToArray();
+    }
+}

@@ -1,0 +1,587 @@
+using System.Buffers.Binary;
+using DocuNet.Core.Imaging;
+using DocuNet.Imaging.Internal;
+
+namespace DocuNet.Imaging.Png;
+
+/// <summary>Decodes a PNG file held in memory into a <see cref="RasterImage"/>.</summary>
+/// <remarks>
+/// <para>File layout: an 8-byte signature followed by chunks, each <c>length(4) type(4) data(length) crc(4)</c>:</para>
+/// <code>
+/// IHDR  width, height, bit depth, color type, interlace     (must come first)
+/// PLTE  palette, 3 bytes per entry                          (indexed images)
+/// tRNS  transparency: one gray/RGB key, or alpha per palette entry
+/// pHYs  pixels per metre                                    (DPI)
+/// IDAT  zlib stream of filtered scanlines (may be split over several chunks)
+/// IEND  end of file
+/// </code>
+/// <para>
+/// Each decompressed scanline starts with a filter-type byte; filters predict a byte from its left, upper and
+/// upper-left neighbours (bytes, not pixels, <c>bpp</c> bytes apart). Adam7 interlacing stores seven reduced
+/// sub-images one after another, each filtered independently.
+/// </para>
+/// </remarks>
+internal static class PngDecoder
+{
+    private const string Fmt = "PNG";
+
+    private const uint ChunkIhdr = 0x49484452; // "IHDR"
+    private const uint ChunkPlte = 0x504C5445; // "PLTE"
+    private const uint ChunkTrns = 0x74524E53; // "tRNS"
+    private const uint ChunkPhys = 0x70485973; // "pHYs"
+    private const uint ChunkIdat = 0x49444154; // "IDAT"
+    private const uint ChunkIend = 0x49454E44; // "IEND"
+
+    /// <summary>The 8-byte PNG file signature.</summary>
+    public static ReadOnlySpan<byte> Signature => [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+
+    /// <summary>Adam7 passes: (first x, first y, x step, y step).</summary>
+    private static readonly (int X, int Y, int Dx, int Dy)[] Adam7Passes =
+    [
+        (0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2),
+    ];
+
+    private static readonly (int X, int Y, int Dx, int Dy)[] SinglePass = [(0, 0, 1, 1)];
+
+    public static RasterImage Decode(byte[] data, ImageDecodeLimits limits)
+    {
+        if (!data.AsSpan().StartsWith(Signature))
+        {
+            throw new ImageCodecException("PNG: missing PNG signature");
+        }
+
+        var state = new PngState();
+        ReadChunks(data, state, limits);
+        return DecodePixels(state, limits);
+    }
+
+    private static void ReadChunks(byte[] data, PngState state, ImageDecodeLimits limits)
+    {
+        int pos = Signature.Length;
+        bool first = true;
+        while (true)
+        {
+            if (data.Length - pos < 12)
+            {
+                throw new ImageCodecException("PNG: file is truncated (missing IEND chunk)");
+            }
+
+            uint length = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(pos));
+            if (length > (uint)(data.Length - pos - 12))
+            {
+                throw new ImageCodecException($"PNG: chunk length {length} at offset {pos} runs past the end of the file");
+            }
+
+            ReadOnlySpan<byte> typeBytes = data.AsSpan(pos + 4, 4);
+            uint type = BinaryPrimitives.ReadUInt32BigEndian(typeBytes);
+            ReadOnlySpan<byte> body = data.AsSpan(pos + 8, (int)length);
+            uint storedCrc = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(pos + 8 + (int)length));
+            uint actualCrc = Crc32.Compute(data.AsSpan(pos + 4, 4 + (int)length));
+            ValidateChunkType(typeBytes);
+            if (storedCrc != actualCrc)
+            {
+                throw new ImageCodecException(
+                    $"PNG: CRC mismatch in chunk '{ChunkName(typeBytes)}' (stored 0x{storedCrc:X8}, computed 0x{actualCrc:X8})");
+            }
+
+            if (first != (type == ChunkIhdr))
+            {
+                throw new ImageCodecException("PNG: IHDR must be the first chunk and appear only once");
+            }
+
+            first = false;
+            pos += 12 + (int)length;
+            CheckChunkOrder(type, typeBytes, state);
+
+            switch (type)
+            {
+                case ChunkIhdr:
+                    state.Header = ReadHeader(body, limits);
+                    break;
+                case ChunkPlte:
+                    ReadPalette(body, state);
+                    break;
+                case ChunkTrns:
+                    if (state.Palette is null && state.Header!.Value.ColorType == 3)
+                    {
+                        throw new ImageCodecException("PNG: tRNS chunk must follow the PLTE chunk");
+                    }
+
+                    state.Transparency = body.ToArray();
+                    break;
+                case ChunkPhys:
+                    ReadPhysicalSize(body, state);
+                    break;
+                case ChunkIdat:
+                    state.CompressedData.Write(body);
+                    break;
+                case ChunkIend:
+                    if (length != 0)
+                    {
+                        throw new ImageCodecException("PNG: IEND chunk must be empty");
+                    }
+
+                    return;
+                default:
+                    // Ancillary chunks (lowercase first letter) are safe to ignore; unknown critical ones are not.
+                    if ((typeBytes[0] & 0x20) == 0)
+                    {
+                        throw new ImageCodecException($"PNG: unsupported critical chunk '{ChunkName(typeBytes)}'");
+                    }
+
+                    break;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Enforces the chunk ordering rules of PNG §5.6: PLTE, tRNS and pHYs at most once and before the first
+    /// IDAT, and all IDAT chunks consecutive.
+    /// </summary>
+    private static void CheckChunkOrder(uint type, ReadOnlySpan<byte> typeBytes, PngState state)
+    {
+        if (type == ChunkIdat)
+        {
+            if (state.IdatEnded)
+            {
+                throw new ImageCodecException("PNG: IDAT chunks must be consecutive");
+            }
+
+            state.InIdat = true;
+            return;
+        }
+
+        if (state.InIdat)
+        {
+            state.InIdat = false;
+            state.IdatEnded = true;
+        }
+
+        if (type is not (ChunkPlte or ChunkTrns or ChunkPhys))
+        {
+            return;
+        }
+
+        if (state.IdatEnded)
+        {
+            throw new ImageCodecException($"PNG: '{ChunkName(typeBytes)}' chunk must appear before the image data");
+        }
+
+        if (!state.SeenChunks.Add(type))
+        {
+            throw new ImageCodecException($"PNG: duplicate '{ChunkName(typeBytes)}' chunk");
+        }
+
+        if (type == ChunkPlte && state.SeenChunks.Contains(ChunkTrns))
+        {
+            throw new ImageCodecException("PNG: PLTE chunk must appear before tRNS");
+        }
+    }
+
+    private static void ValidateChunkType(ReadOnlySpan<byte> type)
+    {
+        foreach (byte b in type)
+        {
+            if (!char.IsAsciiLetter((char)b))
+            {
+                throw new ImageCodecException("PNG: invalid chunk type (chunk types are four ASCII letters)");
+            }
+        }
+    }
+
+    private static string ChunkName(ReadOnlySpan<byte> type) => System.Text.Encoding.ASCII.GetString(type);
+
+    private static PngHeader ReadHeader(ReadOnlySpan<byte> body, ImageDecodeLimits limits)
+    {
+        if (body.Length != 13)
+        {
+            throw new ImageCodecException("PNG: IHDR chunk must be 13 bytes long");
+        }
+
+        uint width = BinaryPrimitives.ReadUInt32BigEndian(body);
+        uint height = BinaryPrimitives.ReadUInt32BigEndian(body[4..]);
+        ImageIO.CheckDimensions(width, height, limits, Fmt);
+
+        var header = new PngHeader((int)width, (int)height, body[8], body[9], body[12]);
+        bool validDepth = header.ColorType switch
+        {
+            0 => header.BitDepth is 1 or 2 or 4 or 8 or 16,
+            3 => header.BitDepth is 1 or 2 or 4 or 8,
+            2 or 4 or 6 => header.BitDepth is 8 or 16,
+            _ => throw new ImageCodecException($"PNG: invalid color type {header.ColorType}"),
+        };
+
+        if (!validDepth)
+        {
+            throw new ImageCodecException($"PNG: bit depth {header.BitDepth} is not allowed for color type {header.ColorType}");
+        }
+
+        if (body[10] != 0 || body[11] != 0)
+        {
+            throw new ImageCodecException("PNG: unknown compression or filter method");
+        }
+
+        if (header.Interlace > 1)
+        {
+            throw new ImageCodecException($"PNG: unknown interlace method {header.Interlace}");
+        }
+
+        return header;
+    }
+
+    private static void ReadPalette(ReadOnlySpan<byte> body, PngState state)
+    {
+        if (body.Length == 0 || body.Length % 3 != 0 || body.Length > 256 * 3)
+        {
+            throw new ImageCodecException("PNG: PLTE chunk must hold 1 to 256 RGB entries");
+        }
+
+        state.Palette = body.ToArray();
+    }
+
+    private static void ReadPhysicalSize(ReadOnlySpan<byte> body, PngState state)
+    {
+        if (body.Length != 9)
+        {
+            throw new ImageCodecException("PNG: pHYs chunk must be 9 bytes long");
+        }
+
+        uint ppmX = BinaryPrimitives.ReadUInt32BigEndian(body);
+        uint ppmY = BinaryPrimitives.ReadUInt32BigEndian(body[4..]);
+        if (body[8] == 1 && ppmX > 0 && ppmY > 0)
+        {
+            // Unit 1 = metre; 0.0254 metres per inch.
+            state.DpiX = ImageIO.SanitizeDpi(ppmX * 0.0254);
+            state.DpiY = ImageIO.SanitizeDpi(ppmY * 0.0254);
+        }
+    }
+
+    private static RasterImage DecodePixels(PngState state, ImageDecodeLimits limits)
+    {
+        PngHeader header = state.Header ?? throw new ImageCodecException("PNG: missing IHDR chunk");
+        if (state.CompressedData.Length == 0)
+        {
+            throw new ImageCodecException("PNG: missing IDAT chunk");
+        }
+
+        ValidatePaletteAndTransparency(header, state);
+
+        int channels = header.ColorType switch { 2 => 3, 4 => 2, 6 => 4, _ => 1 };
+        int bitsPerPixel = channels * header.BitDepth;
+        var passes = header.Interlace == 1 ? Adam7Passes : SinglePass;
+
+        // Total size of the decompressed, still-filtered data: one filter byte plus the packed pixels per row.
+        long rawSize = 0;
+        int maxRowBytes = 0;
+        foreach (var (x0, y0, dx, dy) in passes)
+        {
+            long passWidth = PassSize(header.Width, x0, dx);
+            long passHeight = PassSize(header.Height, y0, dy);
+            if (passWidth > 0 && passHeight > 0)
+            {
+                long rowBytes = ((passWidth * bitsPerPixel) + 7) / 8;
+                rawSize += passHeight * (1 + rowBytes);
+                maxRowBytes = (int)Math.Max(maxRowBytes, Math.Min(rowBytes, int.MaxValue));
+            }
+        }
+
+        byte[] raw = new byte[ImageIO.CheckBuffer(rawSize, limits, Fmt, "decompressed scanline data")];
+        PixelFormat format = ChooseFormat(header, state);
+        byte[] pixels = new byte[ImageIO.CheckPixelBuffer(header.Width, header.Height, format, limits, Fmt)];
+
+        ImageIO.InflateExact(state.CompressedData.GetBuffer().AsMemory(0, (int)state.CompressedData.Length), raw, Fmt, "image data");
+
+        var image = new RasterImage(header.Width, header.Height, format, pixels, state.DpiX, state.DpiY);
+        var emitter = new PixelEmitter(header, state, image);
+        int filterStride = Math.Max(1, bitsPerPixel / 8);
+        byte[] zeroRow = new byte[maxRowBytes];
+        int offset = 0;
+
+        foreach (var (x0, y0, dx, dy) in passes)
+        {
+            int passWidth = PassSize(header.Width, x0, dx);
+            int passHeight = PassSize(header.Height, y0, dy);
+            if (passWidth == 0 || passHeight == 0)
+            {
+                continue;
+            }
+
+            int rowBytes = (int)((((long)passWidth * bitsPerPixel) + 7) / 8);
+            ReadOnlySpan<byte> prior = zeroRow.AsSpan(0, rowBytes);
+            for (int r = 0; r < passHeight; r++)
+            {
+                byte filter = raw[offset];
+                Span<byte> row = raw.AsSpan(offset + 1, rowBytes);
+                Unfilter(filter, row, prior, filterStride);
+                emitter.EmitRow(row, passWidth, y0 + (r * dy), x0, dx);
+                prior = row;
+                offset += 1 + rowBytes;
+            }
+        }
+
+        return image;
+    }
+
+    private static int PassSize(int size, int start, int step) => size > start ? (size - start + step - 1) / step : 0;
+
+    private static void ValidatePaletteAndTransparency(PngHeader header, PngState state)
+    {
+        if (header.ColorType == 3 && state.Palette is null)
+        {
+            throw new ImageCodecException("PNG: indexed-color image has no PLTE chunk");
+        }
+
+        if (header.ColorType is 0 or 4 && state.Palette is not null)
+        {
+            throw new ImageCodecException("PNG: PLTE chunk is not allowed in a grayscale image");
+        }
+
+        if (header.ColorType == 3 && state.Palette!.Length / 3 > 1 << header.BitDepth)
+        {
+            throw new ImageCodecException(
+                $"PNG: PLTE has {state.Palette.Length / 3} entries, more than a {header.BitDepth}-bit index can address");
+        }
+
+        if (state.Transparency is not { } trns)
+        {
+            return;
+        }
+
+        bool valid = header.ColorType switch
+        {
+            0 => trns.Length == 2,
+            2 => trns.Length == 6,
+            3 => trns.Length <= state.Palette!.Length / 3,
+            _ => false,
+        };
+
+        if (!valid)
+        {
+            throw new ImageCodecException($"PNG: tRNS chunk is invalid for color type {header.ColorType}");
+        }
+    }
+
+    private static PixelFormat ChooseFormat(PngHeader header, PngState state)
+    {
+        bool hasKey = state.Transparency is not null;
+        return header.ColorType switch
+        {
+            0 when hasKey => PixelFormat.Rgba32,
+            0 when header.BitDepth == 1 => PixelFormat.Mono1,
+            0 => PixelFormat.Gray8,
+            2 or 3 when !hasKey => PixelFormat.Rgb24,
+            _ => PixelFormat.Rgba32,
+        };
+    }
+
+    /// <summary>Reverses the PNG filter of one scanline in place (PNG spec §9).</summary>
+    private static void Unfilter(byte filter, Span<byte> row, ReadOnlySpan<byte> prior, int bpp)
+    {
+        switch (filter)
+        {
+            case 0: // None
+                break;
+            case 1: // Sub: left
+                for (int i = bpp; i < row.Length; i++)
+                {
+                    row[i] += row[i - bpp];
+                }
+
+                break;
+            case 2: // Up: above
+                for (int i = 0; i < row.Length; i++)
+                {
+                    row[i] += prior[i];
+                }
+
+                break;
+            case 3: // Average of left and above
+                for (int i = 0; i < row.Length; i++)
+                {
+                    int left = i >= bpp ? row[i - bpp] : 0;
+                    row[i] += (byte)((left + prior[i]) >> 1);
+                }
+
+                break;
+            case 4: // Paeth predictor
+                for (int i = 0; i < row.Length; i++)
+                {
+                    int left = i >= bpp ? row[i - bpp] : 0;
+                    int upLeft = i >= bpp ? prior[i - bpp] : 0;
+                    row[i] += (byte)Paeth(left, prior[i], upLeft);
+                }
+
+                break;
+            default:
+                throw new ImageCodecException($"PNG: invalid scanline filter type {filter}");
+        }
+    }
+
+    /// <summary>The Paeth predictor: whichever of left, above, upper-left is closest to left + above - upper-left.</summary>
+    internal static int Paeth(int a, int b, int c)
+    {
+        int p = a + b - c;
+        int pa = Math.Abs(p - a);
+        int pb = Math.Abs(p - b);
+        int pc = Math.Abs(p - c);
+        if (pa <= pb && pa <= pc)
+        {
+            return a;
+        }
+
+        return pb <= pc ? b : c;
+    }
+
+    private readonly record struct PngHeader(int Width, int Height, byte BitDepth, byte ColorType, byte Interlace);
+
+    private sealed class PngState
+    {
+        public PngHeader? Header { get; set; }
+        public byte[]? Palette { get; set; }
+        public byte[]? Transparency { get; set; }
+        public double DpiX { get; set; } = 72.0;
+        public double DpiY { get; set; } = 72.0;
+        public MemoryStream CompressedData { get; } = new();
+
+        /// <summary>The once-only ancillary/palette chunk types seen so far.</summary>
+        public HashSet<uint> SeenChunks { get; } = [];
+
+        /// <summary>True while reading a run of IDAT chunks.</summary>
+        public bool InIdat { get; set; }
+
+        /// <summary>True once a chunk other than IDAT followed the IDAT run.</summary>
+        public bool IdatEnded { get; set; }
+    }
+
+    /// <summary>Converts unfiltered scanlines into the output pixel format.</summary>
+    private sealed class PixelEmitter
+    {
+        private readonly int _bitDepth;
+        private readonly int _colorType;
+        private readonly byte[] _palette;
+        private readonly byte[]? _trns;
+        private readonly RasterImage _image;
+
+        public PixelEmitter(PngHeader header, PngState state, RasterImage image)
+        {
+            _bitDepth = header.BitDepth;
+            _colorType = header.ColorType;
+            _palette = state.Palette ?? [];
+            _trns = state.Transparency;
+            _image = image;
+        }
+
+        public void EmitRow(ReadOnlySpan<byte> row, int count, int y, int x0, int dx)
+        {
+            Span<byte> output = _image.GetRowSpan(y);
+            for (int i = 0, x = x0; i < count; i++, x += dx)
+            {
+                switch (_colorType)
+                {
+                    case 0:
+                        EmitGray(row, output, i, x);
+                        break;
+                    case 2:
+                        EmitRgb(row, output, i, x);
+                        break;
+                    case 3:
+                        EmitIndexed(row, output, i, x);
+                        break;
+                    case 4:
+                    {
+                        byte g = SampleReader.To8Bit(SampleReader.Read(row, i * 2, _bitDepth), _bitDepth);
+                        byte a = SampleReader.To8Bit(SampleReader.Read(row, (i * 2) + 1, _bitDepth), _bitDepth);
+                        Put(output, x, g, g, g, a);
+                        break;
+                    }
+
+                    default:
+                    {
+                        int s = i * 4;
+                        Put(
+                            output,
+                            x,
+                            SampleReader.To8Bit(SampleReader.Read(row, s, _bitDepth), _bitDepth),
+                            SampleReader.To8Bit(SampleReader.Read(row, s + 1, _bitDepth), _bitDepth),
+                            SampleReader.To8Bit(SampleReader.Read(row, s + 2, _bitDepth), _bitDepth),
+                            SampleReader.To8Bit(SampleReader.Read(row, s + 3, _bitDepth), _bitDepth));
+                        break;
+                    }
+                }
+            }
+        }
+
+        private void EmitGray(ReadOnlySpan<byte> row, Span<byte> output, int i, int x)
+        {
+            int sample = SampleReader.Read(row, i, _bitDepth);
+            if (_image.Format == PixelFormat.Mono1)
+            {
+                if (sample != 0)
+                {
+                    output[x >> 3] |= (byte)(0x80 >> (x & 7));
+                }
+
+                return;
+            }
+
+            byte g = SampleReader.To8Bit(sample, _bitDepth);
+            if (_trns is null)
+            {
+                output[x] = g;
+                return;
+            }
+
+            int key = (_trns[0] << 8) | _trns[1];
+            Put(output, x, g, g, g, sample == key ? (byte)0 : (byte)255);
+        }
+
+        private void EmitRgb(ReadOnlySpan<byte> row, Span<byte> output, int i, int x)
+        {
+            int r = SampleReader.Read(row, i * 3, _bitDepth);
+            int g = SampleReader.Read(row, (i * 3) + 1, _bitDepth);
+            int b = SampleReader.Read(row, (i * 3) + 2, _bitDepth);
+            byte alpha = 255;
+            if (_trns is not null
+                && r == ((_trns[0] << 8) | _trns[1])
+                && g == ((_trns[2] << 8) | _trns[3])
+                && b == ((_trns[4] << 8) | _trns[5]))
+            {
+                alpha = 0;
+            }
+
+            Put(output, x, SampleReader.To8Bit(r, _bitDepth), SampleReader.To8Bit(g, _bitDepth), SampleReader.To8Bit(b, _bitDepth), alpha);
+        }
+
+        private void EmitIndexed(ReadOnlySpan<byte> row, Span<byte> output, int i, int x)
+        {
+            int index = SampleReader.Read(row, i, _bitDepth);
+            int p = index * 3;
+            if (p + 2 >= _palette.Length)
+            {
+                throw new ImageCodecException($"PNG: palette index {index} is outside the {_palette.Length / 3}-entry palette");
+            }
+
+            byte alpha = _trns is not null && index < _trns.Length ? _trns[index] : (byte)255;
+            Put(output, x, _palette[p], _palette[p + 1], _palette[p + 2], alpha);
+        }
+
+        private void Put(Span<byte> output, int x, byte r, byte g, byte b, byte a)
+        {
+            if (_image.Format == PixelFormat.Rgb24)
+            {
+                int d = x * 3;
+                output[d] = r;
+                output[d + 1] = g;
+                output[d + 2] = b;
+            }
+            else
+            {
+                int d = x * 4;
+                output[d] = r;
+                output[d + 1] = g;
+                output[d + 2] = b;
+                output[d + 3] = a;
+            }
+        }
+    }
+}

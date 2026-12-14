@@ -63,38 +63,40 @@ public sealed class CodecRegistry
 
     /// <summary>
     /// Decodes a document from <paramref name="input"/> by sniffing its magic bytes.
-    /// Non-seekable streams are buffered automatically so random-access formats (PDF, TIFF) work seamlessly.
     /// </summary>
+    /// <remarks>
+    /// Only the first few header bytes are read to select a codec. A seekable stream is rewound to where it
+    /// started; a non-seekable stream is handed to the codec wrapped so that the sniffed bytes are replayed
+    /// first. The stream is never buffered here, so each codec's own input limits apply to the whole input.
+    /// </remarks>
     public Document Decode(Stream input, DecodeOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(input);
 
-        Stream seekable = EnsureSeekable(input, out bool ownsStream);
-        try
+        long startPos = input.CanSeek ? input.Position : 0;
+        byte[] header = new byte[HeaderSniffLength];
+        int bytesRead = ReadUpTo(input, header);
+        if (input.CanSeek)
         {
-            long startPos = seekable.Position;
-            Span<byte> header = stackalloc byte[HeaderSniffLength];
-            int bytesRead = ReadUpTo(seekable, header);
-            seekable.Position = startPos;
+            input.Position = startPos;
+        }
 
-            ReadOnlySpan<byte> headerSlice = header[..bytesRead];
-            foreach (IFormatCodec codec in _codecs)
+        ReadOnlySpan<byte> headerSlice = header.AsSpan(0, bytesRead);
+        foreach (IFormatCodec codec in _codecs)
+        {
+            if (codec.CanDecode(headerSlice))
             {
-                if (codec.CanDecode(headerSlice))
+                if (input.CanSeek)
                 {
-                    return codec.Decode(seekable, options ?? DecodeOptions.Default);
+                    return codec.Decode(input, options ?? DecodeOptions.Default);
                 }
-            }
 
-            throw new NotSupportedException("Unable to detect a registered codec for the provided input stream.");
-        }
-        finally
-        {
-            if (ownsStream)
-            {
-                seekable.Dispose();
+                using var replay = new PrefixedReadStream(header.AsMemory(0, bytesRead), input);
+                return codec.Decode(replay, options ?? DecodeOptions.Default);
             }
         }
+
+        throw new NotSupportedException("Unable to detect a registered codec for the provided input stream.");
     }
 
     /// <summary>Encodes a <see cref="Document"/> into the requested <paramref name="targetFormat"/>.</summary>
@@ -126,21 +128,6 @@ public sealed class CodecRegistry
     {
         Document doc = Decode(input, decodeOptions);
         Encode(doc, targetFormat, output, encodeOptions);
-    }
-
-    private static Stream EnsureSeekable(Stream input, out bool ownsStream)
-    {
-        if (input.CanSeek)
-        {
-            ownsStream = false;
-            return input;
-        }
-
-        var buffer = new MemoryStream();
-        input.CopyTo(buffer);
-        buffer.Position = 0;
-        ownsStream = true;
-        return buffer;
     }
 
     private static int ReadUpTo(Stream stream, Span<byte> buffer)

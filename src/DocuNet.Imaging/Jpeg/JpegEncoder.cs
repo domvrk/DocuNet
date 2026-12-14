@@ -1,0 +1,398 @@
+using System.Buffers.Binary;
+using DocuNet.Core.Imaging;
+
+namespace DocuNet.Imaging.Jpeg;
+
+/// <summary>Writes baseline (SOF0) JFIF JPEG files with the standard Annex K Huffman tables.</summary>
+internal sealed class JpegEncoder
+{
+    private readonly Stream _output;
+    private uint _bitBuffer;
+    private int _bitCount;
+
+    private JpegEncoder(Stream output) => _output = output;
+
+    /// <exception cref="ImageCodecException">The image is wider or taller than the 65535 pixels a JPEG frame can describe.</exception>
+    public static void Encode(RasterImage image, Stream output, int quality, JpegEncoderOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(image);
+        if (image.Width > ushort.MaxValue || image.Height > ushort.MaxValue)
+        {
+            throw new ImageCodecException(
+                $"JPEG: a {image.Width}x{image.Height} image exceeds the 65535 x 65535 pixel limit of the SOF header");
+        }
+
+        var encoder = new JpegEncoder(output);
+        bool gray = image.Format == PixelFormat.Gray8;
+        (int h, int v) = gray
+            ? (1, 1)
+            : options.ChromaSubsampling switch
+            {
+                JpegChromaSubsampling.Yuv444 => (1, 1),
+                JpegChromaSubsampling.Yuv422 => (2, 1),
+                _ => (2, 2),
+            };
+
+        byte[] lumaQuant = JpegTables.ScaleQuantTable(JpegTables.StandardLuminanceQuant, quality);
+        byte[] chromaQuant = JpegTables.ScaleQuantTable(JpegTables.StandardChrominanceQuant, quality);
+
+        encoder.WriteHeaders(image, gray, h, v, lumaQuant, chromaQuant, options.RestartInterval);
+        Plane[] planes = gray ? [Plane.FromGray(image)] : Plane.FromColor(image, h, v);
+        encoder.WriteScan(image, planes, h, v, lumaQuant, chromaQuant, options.RestartInterval);
+        output.Write([0xFF, 0xD9]); // EOI
+    }
+
+    private void WriteHeaders(RasterImage image, bool gray, int h, int v, byte[] lumaQuant, byte[] chromaQuant, int restartInterval)
+    {
+        _output.Write([0xFF, 0xD8]); // SOI
+
+        // APP0 JFIF 1.01 with the density in dots per inch.
+        Span<byte> jfif = stackalloc byte[14];
+        "JFIF\0"u8.CopyTo(jfif);
+        jfif[5] = 1;
+        jfif[6] = 1;
+        jfif[7] = 1; // units: dots per inch
+        BinaryPrimitives.WriteUInt16BigEndian(jfif[8..], ToDensity(image.DpiX));
+        BinaryPrimitives.WriteUInt16BigEndian(jfif[10..], ToDensity(image.DpiY));
+        WriteSegment(0xE0, jfif);
+
+        WriteQuantTable(0, lumaQuant);
+        if (!gray)
+        {
+            WriteQuantTable(1, chromaQuant);
+        }
+
+        // SOF0: precision, height, width, then (id, sampling factors, quant table) per component.
+        int components = gray ? 1 : 3;
+        Span<byte> sof = stackalloc byte[6 + (components * 3)];
+        sof[0] = 8;
+        BinaryPrimitives.WriteUInt16BigEndian(sof[1..], (ushort)image.Height);
+        BinaryPrimitives.WriteUInt16BigEndian(sof[3..], (ushort)image.Width);
+        sof[5] = (byte)components;
+        for (int i = 0; i < components; i++)
+        {
+            sof[6 + (i * 3)] = (byte)(i + 1);
+            sof[7 + (i * 3)] = i == 0 ? (byte)((h << 4) | v) : (byte)0x11;
+            sof[8 + (i * 3)] = i == 0 ? (byte)0 : (byte)1;
+        }
+
+        WriteSegment(0xC0, sof);
+
+        WriteHuffmanTable(0x00, JpegTables.DcLuminanceBits, JpegTables.DcLuminanceValues);
+        WriteHuffmanTable(0x10, JpegTables.AcLuminanceBits, JpegTables.AcLuminanceValues);
+        if (!gray)
+        {
+            WriteHuffmanTable(0x01, JpegTables.DcChrominanceBits, JpegTables.DcChrominanceValues);
+            WriteHuffmanTable(0x11, JpegTables.AcChrominanceBits, JpegTables.AcChrominanceValues);
+        }
+
+        if (restartInterval > 0)
+        {
+            Span<byte> dri = stackalloc byte[2];
+            BinaryPrimitives.WriteUInt16BigEndian(dri, (ushort)restartInterval);
+            WriteSegment(0xDD, dri);
+        }
+
+        // SOS: component selectors with (DC table << 4 | AC table), then Ss=0, Se=63, Ah/Al=0.
+        Span<byte> sos = stackalloc byte[4 + (components * 2)];
+        sos[0] = (byte)components;
+        for (int i = 0; i < components; i++)
+        {
+            sos[1 + (i * 2)] = (byte)(i + 1);
+            sos[2 + (i * 2)] = i == 0 ? (byte)0x00 : (byte)0x11;
+        }
+
+        sos[1 + (components * 2)] = 0;
+        sos[2 + (components * 2)] = 63;
+        sos[3 + (components * 2)] = 0;
+        WriteSegment(0xDA, sos);
+    }
+
+    private static ushort ToDensity(double dpi) => (ushort)Math.Clamp(Math.Round(dpi), 1, ushort.MaxValue);
+
+    private void WriteQuantTable(byte id, byte[] naturalOrder)
+    {
+        Span<byte> segment = stackalloc byte[65];
+        segment[0] = id; // 8-bit precision
+        for (int k = 0; k < 64; k++)
+        {
+            segment[1 + k] = naturalOrder[JpegTables.ZigzagToNatural[k]];
+        }
+
+        WriteSegment(0xDB, segment);
+    }
+
+    private void WriteHuffmanTable(byte classAndId, byte[] bits, byte[] values)
+    {
+        byte[] segment = new byte[17 + values.Length];
+        segment[0] = classAndId;
+        bits.CopyTo(segment, 1);
+        values.CopyTo(segment, 17);
+        WriteSegment(0xC4, segment);
+    }
+
+    private void WriteSegment(byte marker, ReadOnlySpan<byte> payload)
+    {
+        Span<byte> header = [0xFF, marker, 0, 0];
+        BinaryPrimitives.WriteUInt16BigEndian(header[2..], (ushort)(payload.Length + 2));
+        _output.Write(header);
+        _output.Write(payload);
+    }
+
+    private void WriteScan(RasterImage image, Plane[] planes, int h, int v, byte[] lumaQuant, byte[] chromaQuant, int restartInterval)
+    {
+        var lumaDc = HuffmanCode.Build(JpegTables.DcLuminanceBits, JpegTables.DcLuminanceValues);
+        var lumaAc = HuffmanCode.Build(JpegTables.AcLuminanceBits, JpegTables.AcLuminanceValues);
+        var chromaDc = HuffmanCode.Build(JpegTables.DcChrominanceBits, JpegTables.DcChrominanceValues);
+        var chromaAc = HuffmanCode.Build(JpegTables.AcChrominanceBits, JpegTables.AcChrominanceValues);
+
+        int mcusX = (image.Width + (8 * h) - 1) / (8 * h);
+        int mcusY = (image.Height + (8 * v) - 1) / (8 * v);
+        int[] predictors = new int[planes.Length];
+        Span<float> samples = stackalloc float[64];
+        Span<float> coefficients = stackalloc float[64];
+        int total = mcusX * mcusY;
+
+        for (int n = 0; n < total; n++)
+        {
+            if (restartInterval > 0 && n > 0 && n % restartInterval == 0)
+            {
+                FlushBits();
+                _output.Write([0xFF, (byte)(0xD0 + ((n / restartInterval) - 1) % 8)]);
+                Array.Clear(predictors);
+            }
+
+            int mcuX = n % mcusX;
+            int mcuY = n / mcusX;
+            for (int p = 0; p < planes.Length; p++)
+            {
+                Plane plane = planes[p];
+                bool luma = p == 0;
+                int blocksH = luma ? h : 1;
+                int blocksV = luma ? v : 1;
+                for (int by = 0; by < blocksV; by++)
+                {
+                    for (int bx = 0; bx < blocksH; bx++)
+                    {
+                        plane.LoadBlock((((mcuX * blocksH) + bx) * 8), (((mcuY * blocksV) + by) * 8), samples);
+                        JpegDct.Forward(samples, coefficients);
+                        EncodeBlock(coefficients, luma ? lumaQuant : chromaQuant, ref predictors[p], luma ? lumaDc : chromaDc, luma ? lumaAc : chromaAc);
+                    }
+                }
+            }
+        }
+
+        FlushBits();
+    }
+
+    private void EncodeBlock(ReadOnlySpan<float> coefficients, byte[] quant, ref int predictor, HuffmanCode dc, HuffmanCode ac)
+    {
+        Span<int> zz = stackalloc int[64];
+        for (int k = 0; k < 64; k++)
+        {
+            int natural = JpegTables.ZigzagToNatural[k];
+            zz[k] = (int)MathF.Round(coefficients[natural] / quant[natural]);
+        }
+
+        // DC coefficient magnitudes fit in 11 bits and AC in 10 for 8-bit samples.
+        int dcValue = Math.Clamp(zz[0], -2047, 2047);
+        int diff = dcValue - predictor;
+        predictor = dcValue;
+        int size = BitSize(diff);
+        dc.Write(this, size);
+        WriteMagnitude(diff, size);
+
+        int run = 0;
+        for (int k = 1; k < 64; k++)
+        {
+            int value = Math.Clamp(zz[k], -1023, 1023);
+            if (value == 0)
+            {
+                run++;
+                continue;
+            }
+
+            while (run > 15)
+            {
+                ac.Write(this, 0xF0); // ZRL: sixteen zeros
+                run -= 16;
+            }
+
+            size = BitSize(value);
+            ac.Write(this, (run << 4) | size);
+            WriteMagnitude(value, size);
+            run = 0;
+        }
+
+        if (run > 0)
+        {
+            ac.Write(this, 0x00); // EOB
+        }
+    }
+
+    private static int BitSize(int value)
+    {
+        uint magnitude = (uint)Math.Abs(value);
+        return magnitude == 0 ? 0 : 32 - System.Numerics.BitOperations.LeadingZeroCount(magnitude);
+    }
+
+    /// <summary>Writes the low <paramref name="size"/> bits of a value; negatives are stored as value - 1 (one's complement).</summary>
+    private void WriteMagnitude(int value, int size)
+    {
+        if (size > 0)
+        {
+            WriteBits((uint)(value < 0 ? value - 1 : value) & ((1u << size) - 1), size);
+        }
+    }
+
+    private void WriteBits(uint bits, int count)
+    {
+        _bitBuffer = (_bitBuffer << count) | bits;
+        _bitCount += count;
+        while (_bitCount >= 8)
+        {
+            byte b = (byte)(_bitBuffer >> (_bitCount - 8));
+            _output.WriteByte(b);
+            if (b == 0xFF)
+            {
+                _output.WriteByte(0x00); // byte stuffing: FF in data is followed by 00
+            }
+
+            _bitCount -= 8;
+        }
+    }
+
+    /// <summary>Pads the last partial byte with one bits, as T.81 requires before a marker.</summary>
+    private void FlushBits()
+    {
+        if (_bitCount > 0)
+        {
+            WriteBits((1u << (8 - _bitCount)) - 1, 8 - _bitCount);
+        }
+
+        _bitBuffer = 0;
+        _bitCount = 0;
+    }
+
+    /// <summary>Encoding side of a canonical Huffman table: code and length per symbol.</summary>
+    private sealed class HuffmanCode
+    {
+        private readonly ushort[] _codes = new ushort[256];
+        private readonly byte[] _lengths = new byte[256];
+
+        public static HuffmanCode Build(byte[] bits, byte[] values)
+        {
+            var table = new HuffmanCode();
+            int code = 0;
+            int k = 0;
+            for (int length = 1; length <= 16; length++)
+            {
+                for (int i = 0; i < bits[length - 1]; i++)
+                {
+                    table._codes[values[k]] = (ushort)code;
+                    table._lengths[values[k]] = (byte)length;
+                    code++;
+                    k++;
+                }
+
+                code <<= 1;
+            }
+
+            return table;
+        }
+
+        public void Write(JpegEncoder encoder, int symbol) => encoder.WriteBits(_codes[symbol], _lengths[symbol]);
+    }
+
+    /// <summary>A component sample plane (Y, Cb or Cr), read with edge replication beyond its size.</summary>
+    private sealed class Plane(byte[] samples, int width, int height)
+    {
+        public static Plane FromGray(RasterImage image)
+        {
+            byte[] samples = new byte[image.Width * image.Height];
+            for (int y = 0; y < image.Height; y++)
+            {
+                image.GetReadOnlyRowSpan(y).CopyTo(samples.AsSpan(y * image.Width));
+            }
+
+            return new Plane(samples, image.Width, image.Height);
+        }
+
+        /// <summary>
+        /// Converts to YCbCr (alpha over white) and box-filters chroma down by h x v, accumulating each chroma
+        /// row directly at the subsampled width (no full-resolution chroma planes are allocated).
+        /// </summary>
+        /// <remarks>
+        /// Boxes that extend past the right or bottom edge average only the pixels inside the image, which is
+        /// the same as replicating the edge pixels (every real pixel in such a box is repeated equally often).
+        /// </remarks>
+        public static Plane[] FromColor(RasterImage image, int h, int v)
+        {
+            RasterImage source = image.Format is PixelFormat.Rgb24 or PixelFormat.Rgba32 ? image : image.ConvertTo(PixelFormat.Rgb24);
+            int width = image.Width;
+            int height = image.Height;
+            int bpp = source.Format == PixelFormat.Rgba32 ? 4 : 3;
+            int cw = (width + h - 1) / h;
+            int ch = (height + v - 1) / v;
+            byte[] luma = new byte[width * height];
+            byte[] cbPlane = new byte[cw * ch];
+            byte[] crPlane = new byte[cw * ch];
+            float[] cbSum = new float[cw];
+            float[] crSum = new float[cw];
+
+            for (int cy = 0; cy < ch; cy++)
+            {
+                Array.Clear(cbSum);
+                Array.Clear(crSum);
+                int rows = Math.Min(v, height - (cy * v));
+                for (int dy = 0; dy < rows; dy++)
+                {
+                    int y = (cy * v) + dy;
+                    ReadOnlySpan<byte> row = source.GetReadOnlyRowSpan(y);
+                    for (int x = 0; x < width; x++)
+                    {
+                        int s = x * bpp;
+                        float r = row[s];
+                        float g = row[s + 1];
+                        float b = row[s + 2];
+                        if (bpp == 4)
+                        {
+                            float alpha = row[s + 3] / 255f;
+                            r = (r * alpha) + (255f * (1 - alpha));
+                            g = (g * alpha) + (255f * (1 - alpha));
+                            b = (b * alpha) + (255f * (1 - alpha));
+                        }
+
+                        luma[(y * width) + x] = (byte)Math.Clamp(MathF.Round((0.299f * r) + (0.587f * g) + (0.114f * b)), 0, 255);
+                        int cx = x / h;
+                        cbSum[cx] += (-0.168736f * r) - (0.331264f * g) + (0.5f * b) + 128f;
+                        crSum[cx] += (0.5f * r) - (0.418688f * g) - (0.081312f * b) + 128f;
+                    }
+                }
+
+                for (int cx = 0; cx < cw; cx++)
+                {
+                    float count = Math.Min(h, width - (cx * h)) * rows;
+                    cbPlane[(cy * cw) + cx] = (byte)Math.Clamp(MathF.Round(cbSum[cx] / count), 0, 255);
+                    crPlane[(cy * cw) + cx] = (byte)Math.Clamp(MathF.Round(crSum[cx] / count), 0, 255);
+                }
+            }
+
+            return [new Plane(luma, width, height), new Plane(cbPlane, cw, ch), new Plane(crPlane, cw, ch)];
+        }
+
+        /// <summary>Loads the 8x8 block at (x0, y0), level-shifted by -128, replicating edge samples.</summary>
+        public void LoadBlock(int x0, int y0, Span<float> block)
+        {
+            for (int y = 0; y < 8; y++)
+            {
+                int sy = Math.Min(y0 + y, height - 1);
+                for (int x = 0; x < 8; x++)
+                {
+                    int sx = Math.Min(x0 + x, width - 1);
+                    block[(y * 8) + x] = samples[(sy * width) + sx] - 128f;
+                }
+            }
+        }
+    }
+}
