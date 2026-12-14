@@ -10,7 +10,7 @@ namespace DocuNet.Pdf.Parsing;
 /// <see cref="PdfXrefReader"/> merges them so that <b>the newest entry for each object number wins</b>;
 /// this class exposes the result.
 /// </remarks>
-public sealed class PdfCrossReferenceTable
+internal sealed class PdfCrossReferenceTable
 {
     private readonly Dictionary<int, PdfXrefEntry> _entries;
 

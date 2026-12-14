@@ -49,6 +49,20 @@ internal sealed class TiffDecoder : IDisposable
     private readonly Dictionary<(long Offset, uint Count), byte[]?> _iccProfiles = [];
     private long _iccBytes;
 
+    /// <summary>
+    /// The strip tables already validated, with everything their validation depends on: a page whose tables and strip
+    /// geometry match an earlier page's (as when many pages share one large <c>StripOffsets</c>/<c>StripByteCounts</c>
+    /// table) is not re-validated strip by strip.
+    /// </summary>
+    private readonly HashSet<StripTableKey> _validatedStripTables = [];
+
+    /// <summary>
+    /// The strip entries validated so far across all distinct strip tables. Every table entry occupies at least one byte
+    /// of the file, so distinct, non-overlapping tables can never exceed the file size; overlapping tables crafted to
+    /// multiply the validation work are rejected once they exceed <see cref="StripValidationBudget"/>.
+    /// </summary>
+    private long _validatedStrips;
+
     private TiffDecoder(TiffByteSource source, bool bigEndian, ImageDecodeLimits limits)
     {
         _source = source;
@@ -222,23 +236,51 @@ internal sealed class TiffDecoder : IDisposable
 
         CheckCompression(page.Compression);
 
-        // The two tables are read in sequential batches (not one value at a time through the shared window), so a
-        // many-strip page costs a handful of reads rather than ping-ponging between StripOffsets and StripByteCounts.
-        long maxEncodedStrip = MaxEncodedStripBytes;
-        var offsetTable = new StripTable(this, offsets);
-        StripTable? countTable = byteCounts is { } bc ? new StripTable(this, bc) : null;
-        for (long index = 0; index < required; index++)
+        // Strip validation depends only on the two tables and the strip geometry, so a table shared by several pages
+        // with the same geometry is checked once rather than once per page.
+        var tableKey = new StripTableKey(offsets, byteCounts, required, page.RowsPerStrip, page.Height, page.RowBytes, page.Compression == 1);
+        if (!_validatedStripTables.Contains(tableKey))
         {
-            int firstRow = (int)(index % stripsPerPlane) * page.RowsPerStrip;
-            long expected = Math.Min(page.RowsPerStrip, page.Height - firstRow) * page.RowBytes;
-            long stripLength = countTable is { } counts ? counts.Get(index) : expected;
-            long stripOffset = offsetTable.Get(index);
-            CheckStrip(page, index, stripOffset, stripLength, expected, maxEncodedStrip);
+            _validatedStrips += required;
+            if (_validatedStrips > StripValidationBudget)
+            {
+                throw new ImageCodecException(
+                    $"TIFF: the pages' strip tables reference {_validatedStrips} strips, more than a {_source.Length} byte file can hold");
+            }
+
+            // The two tables are read in sequential batches (not one value at a time through the shared window), so a
+            // many-strip page costs a handful of reads rather than ping-ponging between StripOffsets and StripByteCounts.
+            long maxEncodedStrip = MaxEncodedStripBytes;
+            var offsetTable = new StripTable(this, offsets);
+            StripTable? countTable = byteCounts is { } bc ? new StripTable(this, bc) : null;
+            for (long index = 0; index < required; index++)
+            {
+                int firstRow = (int)(index % stripsPerPlane) * page.RowsPerStrip;
+                long expected = Math.Min(page.RowsPerStrip, page.Height - firstRow) * page.RowBytes;
+                long stripLength = countTable is { } counts ? counts.Get(index) : expected;
+                long stripOffset = offsetTable.Get(index);
+                CheckStrip(page, index, stripOffset, stripLength, expected, maxEncodedStrip);
+            }
+
+            _validatedStripTables.Add(tableKey);
         }
 
         (double dpiX, double dpiY) = ReadResolution(ifd);
         return new PageInfo(page, offsets, byteCounts, colorMap, dpiX, dpiY, ReadIccProfile(ifd), pixelBytes);
     }
+
+    /// <summary>
+    /// The most strip entries validated across all distinct strip tables of a document: twice the file size (each
+    /// entry takes at least one byte, so legitimate files stay well below it) plus slack for tiny files.
+    /// </summary>
+    private long StripValidationBudget => _source.Length > (long.MaxValue - 4096) / 2 ? long.MaxValue : (_source.Length * 2) + 4096;
+
+    /// <summary>
+    /// Identifies one strip-table validation: the <c>StripOffsets</c> and <c>StripByteCounts</c> fields plus the page
+    /// geometry that determines each strip's expected size.
+    /// </summary>
+    private readonly record struct StripTableKey(
+        Entry Offsets, Entry? ByteCounts, long Required, int RowsPerStrip, int Height, long RowBytes, bool Uncompressed);
 
     /// <summary>
     /// The largest compressed strip accepted: twice the pixel buffer limit plus 4 KiB to cover worst-case

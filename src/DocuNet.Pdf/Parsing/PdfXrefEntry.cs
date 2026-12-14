@@ -1,7 +1,7 @@
 namespace DocuNet.Pdf.Parsing;
 
 /// <summary>Where an object lives, according to the cross-reference data.</summary>
-public enum PdfXrefEntryType
+internal enum PdfXrefEntryType
 {
     /// <summary>The object number is free (deleted or never used). References to it resolve to <c>null</c>.</summary>
     Free = 0,
@@ -23,7 +23,7 @@ public enum PdfXrefEntryType
 /// For <see cref="PdfXrefEntryType.InUse"/>/<see cref="PdfXrefEntryType.Free"/>: the generation number.
 /// For <see cref="PdfXrefEntryType.Compressed"/>: the index of the object inside its object stream.
 /// </param>
-public readonly record struct PdfXrefEntry(PdfXrefEntryType Type, long Offset, int Generation)
+internal readonly record struct PdfXrefEntry(PdfXrefEntryType Type, long Offset, int Generation)
 {
     /// <summary>For a compressed entry, the object number of the containing <c>/ObjStm</c>.</summary>
     public int ObjectStreamNumber => Type == PdfXrefEntryType.Compressed ? (int)Offset : 0;

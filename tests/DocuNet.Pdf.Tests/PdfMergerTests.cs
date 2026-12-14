@@ -1,3 +1,4 @@
+using System.Text;
 using DocuNet.Core.Imaging;
 using DocuNet.Imaging;
 using DocuNet.Imaging.Tests;
@@ -866,6 +867,45 @@ public sealed class PdfMergerTests
     }
 
     // ---- helpers ---------------------------------------------------------------------------------------------------
+
+    [Fact]
+    public void Merge_Copies_Overlong_Numbers_As_Finite_Reals()
+    {
+        // Regression: a 400-digit number parsed as infinity, which PdfDocument.Open accepted but PdfMerger.Merge then
+        // failed to write with an ArgumentOutOfRangeException. It must now open, merge and read back as a finite real.
+        byte[] source = OverlongNumberPdf();
+        using (PdfDocument opened = PdfDocument.Open(source))
+        {
+            PdfArray numbers = Assert.IsType<PdfArray>(opened.Pages[0].Dictionary.Get("Numbers", opened));
+            Assert.All(numbers, n => Assert.True(n.TryGetNumber(out double v) && double.IsFinite(v)));
+        }
+
+        byte[] merged = MergeBytes([source, source]);
+
+        using PdfDocument result = PdfDocument.Open(merged);
+        Assert.Equal(2, result.PageCount);
+        foreach (PdfPage page in result.Pages)
+        {
+            PdfArray numbers = Assert.IsType<PdfArray>(page.Dictionary.Get("Numbers", result));
+            Assert.Equal((double)float.MaxValue, Assert.IsType<PdfReal>(numbers[0]).Value);
+            Assert.Equal(-(double)float.MaxValue, Assert.IsType<PdfReal>(numbers[1]).Value);
+        }
+    }
+
+    /// <summary>
+    /// A one-page PDF whose page has <c>/Numbers [9…9 -9…9]</c> with 400-digit numbers. The numbers replace same-length
+    /// string placeholders after writing, so the cross-reference offsets stay valid.
+    /// </summary>
+    private static byte[] OverlongNumberPdf()
+    {
+        string placeholder = new('X', 399); // written as "(XXX…)": 401 bytes
+        byte[] pdf = RenderTestHelpers.PagePdf("", pageEntries: ("Numbers", A(new PdfString(Encoding.Latin1.GetBytes(placeholder)), new PdfString(Encoding.Latin1.GetBytes(placeholder.ToLowerInvariant())))));
+        string text = Encoding.Latin1.GetString(pdf);
+        Assert.Contains($"({placeholder})", text, StringComparison.Ordinal);
+        text = text.Replace($"({placeholder})", " " + new string('9', 400), StringComparison.Ordinal)
+                   .Replace($"({placeholder.ToLowerInvariant()})", "-" + new string('9', 400), StringComparison.Ordinal);
+        return Encoding.Latin1.GetBytes(text);
+    }
 
     private static byte[] Fixture(string name) => File.ReadAllBytes(TestHelpers.FixturePath(name));
 

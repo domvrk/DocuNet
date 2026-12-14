@@ -7,7 +7,7 @@ namespace DocuNet.Pdf.Parsing;
 /// Tokens are small value types. Numbers carry their parsed value; names and strings carry their
 /// decoded bytes (escapes resolved); every token carries the raw source slice it was read from.
 /// </remarks>
-public readonly struct PdfToken
+internal readonly struct PdfToken
 {
     internal PdfToken(PdfTokenKind kind, int offset, ReadOnlyMemory<byte> raw, long integerValue = 0, double realValue = 0, byte[]? bytes = null)
     {

@@ -1,4 +1,4 @@
-<img src="assets/icon.svg" width="64" height="64" alt="DocuNet">
+<img src="https://raw.githubusercontent.com/domvrk/DocuNet/main/assets/icon.svg" width="64" height="64" alt="DocuNet">
 
 # DocuNet
 
@@ -160,8 +160,10 @@ await PdfMerger.MergeAsync(inputStreams, blobWriteStream, new PdfMergeOptions { 
 
 ```csharp
 using FileStream file = File.OpenRead("large.pdf");
-using PdfDocument pdf = PdfDocument.OpenStreaming(file, PdfOpenOptions.Strict, maxInputBytes: 4L << 30);
+using PdfDocument pdf = PdfDocument.OpenStreaming(file, PdfOpenOptions.Strict, maxInputBytes: 1L << 30);
 ```
+
+Streaming inputs are additionally capped at `Array.MaxLength` bytes (just under 2 GiB) regardless of `maxInputBytes`, so larger PDFs are rejected.
 
 Image and PDF codecs accept `ImageDecodeLimits` to tune bounds (`MaxInputBytes`, `MaxWidth`, `MaxHeight`, `MaxPixelBufferBytes`, `MaxTotalPixelBytes`, `MaxPages`, `MaxIccProfileBytes`). For multi-page TIFF and PDF, pixel limits are enforced **per page**, keeping peak memory bounded to one page at a time.
 
@@ -198,4 +200,4 @@ dotnet pack DocuNet.slnx -c Release
 
 ## License
 
-Licensed under the [GNU General Public License v2.0](LICENSE.md) (`GPL-2.0-only`).
+Licensed under the [GNU General Public License v2.0](https://github.com/domvrk/DocuNet/blob/main/LICENSE.md) (`GPL-2.0-only`).

@@ -42,8 +42,18 @@ public sealed class PngCodec : IFormatCodec
 
     /// <inheritdoc />
     /// <exception cref="ImageCodecException">The data is not a valid PNG, or exceeds the decode limits.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <see cref="DecodeOptions.StartPage"/> or <see cref="DecodeOptions.PageCount"/> is negative, or the start is past the only page.
+    /// </exception>
+    /// <remarks>With <see cref="DecodeOptions.PageCount"/> = 0 an empty document is returned without reading <paramref name="input"/>.</remarks>
     public Document Decode(Stream input, DecodeOptions? options = null)
     {
+        ArgumentNullException.ThrowIfNull(input);
+        if (!ImageIO.IsSinglePageRequested(options))
+        {
+            return new Document([], DocumentFormat.Png);
+        }
+
         byte[] data = ImageIO.ReadAll(input, _limits, "PNG");
         return Document.FromRaster(PngDecoder.Decode(data, _limits), DocumentFormat.Png);
     }
@@ -57,10 +67,20 @@ public sealed class PngCodec : IFormatCodec
     }
 
     /// <inheritdoc />
-    /// <remarks>The input is read with asynchronous reads only (it is read whole into memory, as by <see cref="Decode"/>).</remarks>
+    /// <remarks>The input is read with asynchronous reads only (it is read whole into memory, as by <see cref="Decode"/>); with <see cref="DecodeOptions.PageCount"/> = 0 an empty document is returned without reading it.</remarks>
     /// <exception cref="ImageCodecException">The data is not a valid PNG, or exceeds the decode limits.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <see cref="DecodeOptions.StartPage"/> or <see cref="DecodeOptions.PageCount"/> is negative, or the start is past the only page.
+    /// </exception>
     public async ValueTask<Document> DecodeAsync(Stream input, DecodeOptions? options = null, CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(input);
+        if (!ImageIO.IsSinglePageRequested(options))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return new Document([], DocumentFormat.Png);
+        }
+
         byte[] data = await ImageIO.ReadAllAsync(input, _limits, "PNG", cancellationToken).ConfigureAwait(false);
         return Document.FromRaster(PngDecoder.Decode(data, _limits), DocumentFormat.Png);
     }

@@ -18,7 +18,7 @@ namespace DocuNet.Pdf.Parsing;
 /// without <c>obj</c>/<c>endobj</c> wrappers.
 /// </para>
 /// </remarks>
-public sealed class PdfObjectStream
+internal sealed class PdfObjectStream
 {
     /// <summary>The shortest possible header pair, e.g. <c>"1 0 "</c> (the last pair may omit the separator).</summary>
     private const int MinBytesPerHeaderPair = 4;

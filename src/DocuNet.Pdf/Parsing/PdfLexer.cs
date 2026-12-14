@@ -21,7 +21,7 @@ namespace DocuNet.Pdf.Parsing;
 /// the cross-reference table, or step past stream data that is not tokenized.
 /// </para>
 /// </remarks>
-public sealed class PdfLexer
+internal sealed class PdfLexer
 {
     private readonly ReadOnlyMemory<byte> _data;
 
@@ -192,8 +192,16 @@ public sealed class PdfLexer
                 return new PdfToken(PdfTokenKind.Integer, start, raw, integerValue: integer, realValue: integer);
             }
 
-            // Reals (and integers too large for 64 bits) are parsed as doubles.
+            // Reals (and integers too large for 64 bits) are parsed as doubles. An overlong digit run (hundreds of
+            // digits) overflows to infinity, which no PDF object can hold or be written back as: clamp it to the
+            // implementation limit for reals (about +/-3.403e38, ISO 32000-1 Annex C), as other readers do, so every
+            // parsed number stays finite.
             double real = double.Parse(text, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture);
+            if (!double.IsFinite(real))
+            {
+                real = double.IsNegative(real) ? -float.MaxValue : float.MaxValue;
+            }
+
             return new PdfToken(PdfTokenKind.Real, start, raw, realValue: real);
         }
 

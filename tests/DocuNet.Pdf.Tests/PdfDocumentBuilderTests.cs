@@ -11,7 +11,7 @@ using static DocuNet.Pdf.Tests.PdfImageTestHelpers;
 
 namespace DocuNet.Pdf.Tests;
 
-/// <summary>Round-trip tests for <see cref="PdfDocumentBuilder"/>: write → <see cref="PdfDocument.Open(ReadOnlyMemory{byte}, Filters.PdfFilterPipeline?)"/> → extract.</summary>
+/// <summary>Round-trip tests for <see cref="PdfDocumentBuilder"/>: write → <see cref="PdfDocument.Open(ReadOnlyMemory{byte}, PdfOpenOptions)"/> → extract.</summary>
 public sealed class PdfDocumentBuilderTests
 {
     private static PdfDocument Open(PdfDocumentBuilder builder)

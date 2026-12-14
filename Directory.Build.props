@@ -10,20 +10,23 @@
     <NuGetAudit>true</NuGetAudit>
     <NuGetAuditMode>all</NuGetAuditMode>
     <NuGetAuditLevel>low</NuGetAuditLevel>
+    <!-- Keep audit findings visible as warnings, but don't let a newly published advisory (e.g. on a test-only
+         dependency) fail an otherwise unchanged release build under TreatWarningsAsErrors. -->
+    <WarningsNotAsErrors>$(WarningsNotAsErrors);NU1901;NU1902;NU1903;NU1904</WarningsNotAsErrors>
   </PropertyGroup>
 
   <!-- NuGet package metadata (used by the packable library projects under src/; tests and tools set IsPackable=false). -->
   <PropertyGroup>
     <Version>0.1.0</Version>
     <Authors>dom</Authors>
-    <Copyright>Copyright (c) DocuNet contributors</Copyright>
+    <Copyright>Copyright (c) 2026 dom</Copyright>
     <PackageLicenseExpression>GPL-2.0-only</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageIcon>icon.png</PackageIcon>
     <PackageTags>pdf;tiff;png;jpeg;bmp;ccitt;image;codec;render;convert;merge;aot;trimming</PackageTags>
-    <!-- TODO: replace OWNER with the GitHub account or organization once the repository is pushed. -->
     <RepositoryType>git</RepositoryType>
-    <RepositoryUrl>https://github.com/OWNER/docunet</RepositoryUrl>
-    <PackageProjectUrl>https://github.com/OWNER/docunet</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/domvrk/DocuNet</RepositoryUrl>
+    <PackageProjectUrl>https://github.com/domvrk/DocuNet</PackageProjectUrl>
     <PublishRepositoryUrl>true</PublishRepositoryUrl>
     <IncludeSymbols>true</IncludeSymbols>
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
@@ -38,5 +41,6 @@
   <!-- Item conditions are evaluated after all properties, so IsPackable set in a project file is already known here. -->
   <ItemGroup Condition="'$(IsPackable)' != 'false'">
     <None Include="$(MSBuildThisFileDirectory)README.md" Pack="true" PackagePath="\" Visible="false" />
+    <None Include="$(MSBuildThisFileDirectory)assets/icon.png" Pack="true" PackagePath="\" Visible="false" />
   </ItemGroup>
 </Project>

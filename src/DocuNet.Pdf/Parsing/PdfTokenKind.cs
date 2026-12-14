@@ -1,7 +1,7 @@
 namespace DocuNet.Pdf.Parsing;
 
 /// <summary>The kinds of token produced by <see cref="PdfLexer"/>.</summary>
-public enum PdfTokenKind
+internal enum PdfTokenKind
 {
     /// <summary>No more input.</summary>
     EndOfInput = 0,

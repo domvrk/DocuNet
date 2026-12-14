@@ -33,7 +33,7 @@ namespace DocuNet.Pdf;
 /// bounded by one page; if a page fails to render, the output holds an incomplete PDF.
 /// </para>
 /// </remarks>
-public sealed class PdfCodec : IFormatCodec
+public sealed class PdfCodec : IFormatCodec, ILeadingSignatureCodec
 {
     private static readonly string[] Extensions = [".pdf"];
 
@@ -86,6 +86,8 @@ public sealed class PdfCodec : IFormatCodec
     /// <inheritdoc />
     /// <remarks>Accepts <c>%PDF-</c> anywhere in the sniffed header (some files have leading junk bytes).</remarks>
     public bool CanDecode(ReadOnlySpan<byte> header) => header.IndexOf("%PDF-"u8) >= 0;
+
+    bool ILeadingSignatureCodec.CanDecodeLeading(ReadOnlySpan<byte> header) => header.StartsWith("%PDF-"u8);
 
     /// <inheritdoc />
     /// <exception cref="ImageCodecException">The input exceeds <see cref="ImageDecodeLimits.MaxInputBytes"/>.</exception>
@@ -168,7 +170,8 @@ public sealed class PdfCodec : IFormatCodec
 
         int pageTotal = allPages.Count;
 
-        if (start >= pageTotal && pageTotal > 0)
+        // StartPage 0 of an empty document is an empty range; any later start is out of range, pages or not.
+        if (start > 0 && start >= pageTotal)
         {
 #pragma warning disable S3928 // The parameter is the caller's DecodeOptions, as in Decode.
             throw new ArgumentOutOfRangeException("options", $"StartPage {start} is beyond the last page ({pageTotal} pages).");

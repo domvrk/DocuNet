@@ -166,7 +166,7 @@ public sealed class RasterImage
     /// True when both formats belong to the same color family, RGB (<c>Rgb24</c>, <c>Rgba32</c>) or gray
     /// (<c>Gray8</c>, <c>Mono1</c>), so that a color profile valid for one is valid for the other.
     /// </summary>
-    public static bool IsSameColorFamily(PixelFormat a, PixelFormat b) => IsGrayFamily(a) == IsGrayFamily(b);
+    internal static bool IsSameColorFamily(PixelFormat a, PixelFormat b) => IsGrayFamily(a) == IsGrayFamily(b);
 
     private static bool IsGrayFamily(PixelFormat format) => format is PixelFormat.Gray8 or PixelFormat.Mono1;
 

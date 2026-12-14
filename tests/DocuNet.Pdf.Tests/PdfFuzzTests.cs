@@ -218,7 +218,7 @@ public sealed class PdfFuzzTests
     {
         try
         {
-            PdfDocument doc = PdfDocument.Open(input, FuzzPipeline);
+            PdfDocument doc = PdfDocument.Open(input, new PdfOpenOptions { Filters = FuzzPipeline });
             foreach (PdfPage page in doc.Pages)
             {
                 _ = page.MediaBox;

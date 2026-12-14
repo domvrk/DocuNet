@@ -16,6 +16,20 @@ public sealed class PdfWriterTests
     private static PdfObject RoundTrip(PdfObject value) => new PdfObjectParser(PdfWriter.Serialize(value)).ParseObject();
 
     [Fact]
+    public void Overlong_Parsed_Numbers_Serialize_And_Round_Trip()
+    {
+        // Regression: a 400-digit number used to parse as infinity and then throw from FormatRealExact on write.
+        PdfObject parsed = new PdfObjectParser(Encoding.Latin1.GetBytes($"[{new string('9', 400)} -{new string('1', 400)}.5]")).ParseObject();
+
+        PdfObject reparsed = RoundTrip(parsed);
+
+        PdfArray array = Assert.IsType<PdfArray>(reparsed);
+        Assert.Equal((double)float.MaxValue, Assert.IsType<PdfReal>(array[0]).Value);
+        Assert.Equal(-(double)float.MaxValue, Assert.IsType<PdfReal>(array[1]).Value);
+        Assert.DoesNotContain("E", S(parsed), StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public void Serializes_Scalars()
     {
         Assert.Equal("null", S(PdfNull.Instance));

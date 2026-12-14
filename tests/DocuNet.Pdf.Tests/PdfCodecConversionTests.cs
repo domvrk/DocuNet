@@ -182,6 +182,21 @@ public sealed class PdfCodecConversionTests
     }
 
     [Fact]
+    public void Decode_Rejects_A_Positive_Start_Page_Of_An_Empty_Document()
+    {
+        using var output = new MemoryStream();
+        var writer = new PdfWriter(output);
+        PdfIndirectReference root = writer.WriteObject(D(("Type", N("Pages")), ("Kids", A()), ("Count", I(0))));
+        writer.Finish(writer.WriteObject(D(("Type", N("Catalog")), ("Pages", root))));
+        byte[] empty = output.ToArray();
+
+        Assert.Empty(Decode(_codec, empty).Pages);
+        Assert.Empty(Decode(_codec, empty, new DecodeOptions { StartPage = 0 }).Pages);
+        Assert.Throws<ArgumentOutOfRangeException>(() => Decode(_codec, empty, new DecodeOptions { StartPage = 1 }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => Decode(_codec, empty, new DecodeOptions { StartPage = -1 }));
+    }
+
+    [Fact]
     public void Decode_Reads_Non_Seekable_Input_Through_The_Registry()
     {
         RasterImage source = Pattern(13, 11, PixelFormat.Rgb24);
@@ -191,6 +206,25 @@ public sealed class PdfCodecConversionTests
         Document document = Registry().Decode(new ForwardOnlyStream(backing, readable: true));
         Assert.Equal(DocumentFormat.Pdf, document.SourceFormat);
         AssertPixelsEqual(source, document.Pages[0].RenderToRaster());
+    }
+
+    [Fact]
+    public void Registry_Detects_A_Pdf_Header_After_Leading_Junk_Within_The_First_Kilobyte()
+    {
+        RasterImage source = Pattern(9, 7, PixelFormat.Rgb24);
+        byte[] pdf = new PdfDocumentBuilder().AddImagePage(source).ToArray();
+        byte[] prefixed = [.. System.Text.Encoding.ASCII.GetBytes(new string('j', 900) + "\n"), .. pdf];
+        Assert.Equal(DocumentFormat.Pdf, Registry().DetectFormat(prefixed));
+
+        using (Document seekable = Registry().Decode(new MemoryStream(prefixed)))
+        {
+            AssertPixelsEqual(source, seekable.Pages[0].RenderToRaster());
+        }
+
+        using var backing = new MemoryStream(prefixed);
+        using Document forwardOnly = Registry().Decode(new ForwardOnlyStream(backing, readable: true));
+        Assert.Equal(DocumentFormat.Pdf, forwardOnly.SourceFormat);
+        AssertPixelsEqual(source, forwardOnly.Pages[0].RenderToRaster());
     }
 
     [Fact]

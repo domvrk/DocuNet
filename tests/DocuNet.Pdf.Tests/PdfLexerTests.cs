@@ -65,6 +65,21 @@ public sealed class PdfLexerTests
     }
 
     [Theory]
+    [InlineData("", 1)]
+    [InlineData("+", 1)]
+    [InlineData("-", -1)]
+    [InlineData("", 1, ".5")]
+    [InlineData("-", -1, ".")]
+    public void Overlong_Number_Is_Clamped_To_A_Finite_Real(string sign, int expectedSign, string suffix = "")
+    {
+        // 400 digits overflow double to infinity; PDF objects must stay finite so they can be written back.
+        PdfToken token = Assert.Single(Tokenize(sign + new string('9', 400) + suffix));
+        Assert.Equal(PdfTokenKind.Real, token.Kind);
+        Assert.True(double.IsFinite(token.RealValue));
+        Assert.Equal(expectedSign * (double)float.MaxValue, token.RealValue);
+    }
+
+    [Theory]
     [InlineData("-")]
     [InlineData("+.")]
     [InlineData("1.2.3")]

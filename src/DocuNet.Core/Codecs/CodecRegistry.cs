@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using DocuNet.Core.Documents;
 
 namespace DocuNet.Core.Codecs;
@@ -6,9 +7,32 @@ namespace DocuNet.Core.Codecs;
 /// Explicit, Native-AOT-safe registry of format codecs supporting magic-byte format detection,
 /// decoding, encoding, and format-to-format conversion.
 /// </summary>
+/// <remarks>
+/// <para>
+/// A registry is meant to be configured once, at startup, and then shared: after the last <see cref="Register"/> call,
+/// any number of threads may concurrently call the lookup, <see cref="DetectFormat"/>, decode, encode and convert
+/// methods (the built-in codecs are stateless and thread-safe). <see cref="Register"/> itself is not thread-safe and
+/// must not run concurrently with any other call on the same registry; to change the codec set of a registry in use,
+/// build a new registry and swap the reference.
+/// </para>
+/// <para>
+/// Format detection on a stream reads up to the first 1 KiB, so a PDF whose <c>%PDF-</c> header follows some leading
+/// junk within the first kilobyte (as ISO 32000 allows) is still recognized.
+/// </para>
+/// </remarks>
 public sealed class CodecRegistry
 {
-    private const int HeaderSniffLength = 16;
+    /// <summary>
+    /// How many leading bytes are read to sniff a stream's format: enough for every magic number, and for a PDF header
+    /// anywhere in the first kilobyte, where the specification allows it (and where strict PDF reading looks for it).
+    /// </summary>
+    private const int HeaderSniffLength = 1024;
+
+    /// <summary>
+    /// How many leading bytes the first sniffing pass offers each codec: enough for every fixed-offset magic number, so
+    /// a signature at the start of the input takes precedence over a later match anywhere in the sniffed header.
+    /// </summary>
+    private const int LeadingSignatureLength = 16;
 
     private readonly List<IFormatCodec> _codecs = [];
     private readonly Dictionary<DocumentFormat, IFormatCodec> _byFormat = [];
@@ -94,24 +118,19 @@ public sealed class CodecRegistry
     }
 
     /// <summary>Sniffs the format from leading file bytes using registered codecs.</summary>
-    public DocumentFormat DetectFormat(ReadOnlySpan<byte> header)
-    {
-        foreach (IFormatCodec codec in _codecs)
-        {
-            if (codec.CanDecode(header))
-            {
-                return codec.Format;
-            }
-        }
-
-        return DocumentFormat.Unknown;
-    }
+    /// <remarks>
+    /// Leading magic numbers win: every codec is first offered only the first <see cref="LeadingSignatureLength"/>
+    /// bytes, in registration order, and only when none matches is the whole header offered (so a PDF header after
+    /// leading junk is still found, but a PNG whose text chunk happens to contain <c>%PDF-</c> is still a PNG).
+    /// </remarks>
+    public DocumentFormat DetectFormat(ReadOnlySpan<byte> header) =>
+        TryFindDecoder(header, out IFormatCodec? codec) ? codec.Format : DocumentFormat.Unknown;
 
     /// <summary>
     /// Decodes a document from <paramref name="input"/> by sniffing its magic bytes.
     /// </summary>
     /// <remarks>
-    /// Only the first few header bytes are read to select a codec. A seekable stream is rewound to where it
+    /// Only the first header bytes (up to 1 KiB) are read to select a codec. A seekable stream is rewound to where it
     /// started; a non-seekable stream is handed to the codec wrapped so that the sniffed bytes are replayed
     /// first. The stream is never buffered here, so each codec's own input limits apply to the whole input.
     /// </remarks>
@@ -279,17 +298,43 @@ public sealed class CodecRegistry
         Encode(doc, targetFormat, output, encodeOptions);
     }
 
-    private IFormatCodec FindDecoder(ReadOnlySpan<byte> header)
+    private IFormatCodec FindDecoder(ReadOnlySpan<byte> header) =>
+        TryFindDecoder(header, out IFormatCodec? codec)
+            ? codec
+            : throw new NotSupportedException("Unable to detect a registered codec for the provided input stream.");
+
+    /// <summary>
+    /// Two-pass sniffing: first the leading signature bytes only (so a magic number at offset 0 always wins, whatever
+    /// the registration order), then, when no codec claimed those, the whole header (for formats such as PDF whose
+    /// header may follow leading junk).
+    /// </summary>
+    private bool TryFindDecoder(ReadOnlySpan<byte> header, [NotNullWhen(true)] out IFormatCodec? codec)
     {
-        foreach (IFormatCodec codec in _codecs)
+        ReadOnlySpan<byte> leading = header[..Math.Min(LeadingSignatureLength, header.Length)];
+        foreach (IFormatCodec candidate in _codecs)
         {
-            if (codec.CanDecode(header))
+            bool matched = candidate is ILeadingSignatureCodec leadingCodec
+                ? leadingCodec.CanDecodeLeading(header)
+                : candidate.CanDecode(leading);
+            if (matched)
             {
-                return codec;
+                codec = candidate;
+                return true;
             }
         }
 
-        throw new NotSupportedException("Unable to detect a registered codec for the provided input stream.");
+        foreach (IFormatCodec candidate in _codecs)
+        {
+            if ((header.Length > LeadingSignatureLength || candidate is ILeadingSignatureCodec)
+                && candidate.CanDecode(header))
+            {
+                codec = candidate;
+                return true;
+            }
+        }
+
+        codec = null;
+        return false;
     }
 
     private IFormatCodec FindEncoder(DocumentFormat targetFormat)

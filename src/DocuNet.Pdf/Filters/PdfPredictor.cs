@@ -20,7 +20,7 @@ namespace DocuNet.Pdf.Filters;
 /// 4 Paeth); the value 10–15 in <c>/Predictor</c> only says "PNG", the per-row byte is authoritative.
 /// </para>
 /// </remarks>
-public static class PdfPredictor
+internal static class PdfPredictor
 {
     /// <summary>The largest accepted <c>/Colors</c> value (DeviceN allows at most 32 components; leave headroom).</summary>
     public const int MaxColors = 256;

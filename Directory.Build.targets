@@ -1,0 +1,24 @@
+<Project>
+
+  <!--
+    Pin sibling package dependencies to the exact version being packed.
+
+    DocuNet.Core and DocuNet.Imaging grant InternalsVisibleTo to DocuNet.Imaging and DocuNet.Pdf, so the packages are only
+    binary compatible with each other at the same version. NuGet turns a ProjectReference into a ">= version" dependency
+    (NuGet/Home#5556); rewrite the referenced projects' versions to "[version]" before the .nuspec is generated so
+    DocuNet.Imaging depends on DocuNet.Core [x.y.z] and DocuNet.Pdf on DocuNet.Core/DocuNet.Imaging [x.y.z].
+  -->
+  <Target Name="_DocuNetPinSiblingPackageVersions"
+          AfterTargets="_GetProjectReferenceVersions"
+          Condition="'$(IsPackable)' != 'false'">
+    <PropertyGroup>
+      <_DocuNetSourceRoot>$([MSBuild]::NormalizeDirectory('$(MSBuildThisFileDirectory)', 'src'))</_DocuNetSourceRoot>
+    </PropertyGroup>
+    <ItemGroup>
+      <_ProjectReferencesWithVersions Condition="$([System.String]::Copy('%(FullPath)').ToUpperInvariant().StartsWith($(_DocuNetSourceRoot.ToUpperInvariant()))) and !$([System.String]::Copy('%(ProjectVersion)').StartsWith('['))">
+        <ProjectVersion>[%(ProjectVersion)]</ProjectVersion>
+      </_ProjectReferencesWithVersions>
+    </ItemGroup>
+  </Target>
+
+</Project>

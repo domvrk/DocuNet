@@ -328,8 +328,9 @@ public sealed class CorruptPdfResilienceTests
         byte[] png;
         if (fileName == GarbagePrefixAndSuffix)
         {
-            // Stream conversion sniffs only the first 16 bytes, so a file with 2 KiB of junk before %PDF- is not
-            // auto-detected; decode it with the registered (lenient) PDF codec and encode through the registry.
+            // Stream conversion sniffs only the first 1 KiB (where the specification allows the header), so a file with
+            // 2 KiB of junk before %PDF- is not auto-detected; decode it with the registered (lenient) PDF codec and
+            // encode through the registry.
             Assert.Throws<NotSupportedException>(() => Convert(registry, Fixture(fileName), DocumentFormat.Png));
             Assert.True(registry.TryGetCodec(DocumentFormat.Pdf, out IFormatCodec pdfCodec));
             Document document = Decode(pdfCodec, Fixture(fileName));
@@ -853,8 +854,10 @@ public sealed class CorruptPdfResilienceTests
     public void Existing_Overloads_Bind_Without_Ambiguity()
     {
         byte[] pdf = File.ReadAllBytes(TestHelpers.FixturePath("01-minimal-uncompressed.pdf"));
-        Assert.False(PdfDocument.Open(pdf, null).IsLenient);
+        Assert.False(PdfDocument.Open(pdf).IsLenient);
+        Assert.False(PdfDocument.Open(pdf, default).IsLenient);
         Assert.False(PdfDocument.Open(pdf, default(PdfOpenOptions)).IsLenient);
+        Assert.False(PdfDocument.Open(new MemoryStream(pdf), default).IsLenient);
         Assert.False(new PdfCodec(null).IsLenient);
         Assert.False(new PdfCodec(null, null).IsLenient);
         Assert.True(new PdfCodec(null, null, PdfOpenOptions.LenientMode).IsLenient);

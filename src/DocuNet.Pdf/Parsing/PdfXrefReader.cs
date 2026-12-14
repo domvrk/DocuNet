@@ -22,7 +22,7 @@ namespace DocuNet.Pdf.Parsing;
 /// <see cref="Rebuild(PdfByteSource, PdfFilterPipeline?)"/>, which scans the whole file for <c>N G obj</c> headers.
 /// </para>
 /// </remarks>
-public static class PdfXrefReader
+internal static class PdfXrefReader
 {
     /// <summary>How far from the end of the file to look for <c>startxref</c>.</summary>
     private const int StartXrefSearchWindow = 4096;

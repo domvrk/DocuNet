@@ -15,6 +15,80 @@ public sealed class CodecConversionTests
 {
     private readonly CodecRegistry _registry = new CodecRegistry().RegisterDefaultImageCodecs();
 
+    public static TheoryData<string> SingleImageCodecs => new() { "png", "jpeg", "bmp" };
+
+    private static IFormatCodec SingleImageCodec(string name) => name switch
+    {
+        "png" => new PngCodec(),
+        "jpeg" => new JpegCodec(),
+        _ => new BmpCodec(),
+    };
+
+    [Theory]
+    [MemberData(nameof(SingleImageCodecs))]
+    public async Task Single_Image_Codecs_Validate_The_Page_Range(string name)
+    {
+        IFormatCodec codec = SingleImageCodec(name);
+        byte[] data = Encode(codec, Pattern(8, 6, PixelFormat.Rgb24));
+
+        Assert.Single(Decode(codec, data).Pages);
+        Assert.Single(Decode(codec, data, new DecodeOptions { StartPage = 0, PageCount = 1 }).Pages);
+        Assert.Single(Decode(codec, data, new DecodeOptions { PageCount = 5 }).Pages);
+        Assert.Empty(Decode(codec, data, new DecodeOptions { PageCount = 0 }).Pages);
+
+        DecodeOptions[] invalid =
+        [
+            new() { StartPage = 1 },
+            new() { StartPage = -1 },
+            new() { PageCount = -1 },
+        ];
+        foreach (DecodeOptions options in invalid)
+        {
+            Assert.Throws<ArgumentOutOfRangeException>(() => Decode(codec, data, options));
+            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () => await codec.DecodeAsync(new MemoryStream(data), options));
+        }
+
+        Assert.Empty((await codec.DecodeAsync(new MemoryStream(data), new DecodeOptions { PageCount = 0 })).Pages);
+    }
+
+    [Theory]
+    [MemberData(nameof(SingleImageCodecs))]
+    public async Task Single_Image_Codecs_With_PageCount_Zero_Do_Not_Read_Or_Decode_The_Input(string name)
+    {
+        IFormatCodec codec = SingleImageCodec(name);
+        var options = new DecodeOptions { PageCount = 0 };
+
+        // A valid header followed by garbage: decoding it would throw, so an empty result proves no pixel data was decoded.
+        byte[] valid = Encode(codec, Pattern(8, 6, PixelFormat.Rgb24));
+        byte[] broken = [.. valid.AsSpan(0, 8), .. Enumerable.Repeat((byte)0xEE, 64)];
+        Assert.ThrowsAny<Exception>(() => Decode(codec, broken));
+
+        AssertEmptyWithoutReading(codec, broken, options);
+
+        var asyncStream = new MemoryStream(broken);
+        Document asyncDoc = await codec.DecodeAsync(asyncStream, options);
+        Assert.Empty(asyncDoc.Pages);
+        Assert.Equal(codec.Format, asyncDoc.SourceFormat);
+        Assert.Equal(0, asyncStream.Position);
+
+        await Assert.ThrowsAsync<ArgumentNullException>(async () => await codec.DecodeAsync(null!, options));
+
+        using var cts = new CancellationTokenSource();
+        await cts.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            await codec.DecodeAsync(new MemoryStream(broken), options, cts.Token));
+    }
+
+    private static void AssertEmptyWithoutReading(IFormatCodec codec, byte[] data, DecodeOptions options)
+    {
+        var stream = new MemoryStream(data);
+        Document document = codec.Decode(stream, options);
+        Assert.Empty(document.Pages);
+        Assert.Equal(codec.Format, document.SourceFormat);
+        Assert.Equal(0, stream.Position);
+        Assert.Throws<ArgumentNullException>(() => codec.Decode(null!, options));
+    }
+
     [Fact]
     public void RegisterDefaultImageCodecs_Registers_All_Four()
     {

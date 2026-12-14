@@ -19,8 +19,7 @@ namespace DocuNet.Pdf;
 /// and <see cref="PdfFilterPipeline.MaxDecodedStreamBytes"/> are enforced in both modes.
 /// </para>
 /// <para>
-/// This is a value type so that <c>PdfDocument.Open(data, null)</c> keeps binding unambiguously to the
-/// <see cref="PdfFilterPipeline"/> overload; <c>default(PdfOpenOptions)</c> equals <see cref="Strict"/>.
+/// This is a value type, so it can be an optional parameter: <c>default(PdfOpenOptions)</c> equals <see cref="Strict"/>.
 /// </para>
 /// </remarks>
 public readonly record struct PdfOpenOptions

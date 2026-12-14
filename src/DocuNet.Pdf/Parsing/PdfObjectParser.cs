@@ -5,7 +5,7 @@ namespace DocuNet.Pdf.Parsing;
 /// <summary>An indirect object definition <c>N G obj ... endobj</c>: its id plus its value.</summary>
 /// <param name="Id">The object number and generation.</param>
 /// <param name="Value">The object's value (a <see cref="PdfStream"/> if the definition contained stream data).</param>
-public sealed record PdfIndirectObject(PdfObjectId Id, PdfObject Value);
+internal sealed record PdfIndirectObject(PdfObjectId Id, PdfObject Value);
 
 /// <summary>
 /// Builds <see cref="PdfObject"/> trees from the tokens of a <see cref="PdfLexer"/> (ISO 32000-1, §7.3).
@@ -23,7 +23,7 @@ public sealed record PdfIndirectObject(PdfObjectId Id, PdfObject Value);
 /// is unavailable or wrong, the parser falls back to scanning for the <c>endstream</c> keyword.
 /// </para>
 /// </remarks>
-public sealed class PdfObjectParser
+internal sealed class PdfObjectParser
 {
     /// <summary>Maximum nesting of arrays/dictionaries; protects against stack overflow on hostile input.</summary>
     public const int MaxNestingDepth = 256;

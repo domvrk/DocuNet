@@ -22,6 +22,9 @@ jobs:
   release:
     name: Build, test, pack & push to NuGet.org
     runs-on: ubuntu-latest
+    permissions:
+      contents: write   # create the GitHub Release for tag pushes
+      id-token: write   # NuGet Trusted Publishing (OIDC)
     steps:
       - uses: actions/checkout@v4
 
@@ -72,11 +75,54 @@ jobs:
           path: artifacts/packages
           if-no-files-found: error
 
+      - name: NuGet Login (Trusted Publishing)
+        id: nuget-login
+        uses: NuGet/login@v1
+        with:
+          user: ${{ vars.NUGET_USER }}
+
       - name: Push to NuGet.org
         env:
-          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+          NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
         run: >
           dotnet nuget push "artifacts/packages/*.nupkg"
           --api-key "$NUGET_API_KEY"
           --source https://api.nuget.org/v3/index.json
           --skip-duplicate
+
+      - name: Create GitHub Release
+        # Tag pushes only: a manual dispatch run against a tag may publish a different version than the tag names, and
+        # must never attach those packages to the tag's release.
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          prerelease=()
+          if [[ "$VERSION" == *-* ]]; then
+            prerelease=(--prerelease)
+          fi
+
+          # A published release is complete; a draft may hold maintainer-staged notes or come from an interrupted run.
+          if is_draft=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2> /dev/null); then
+            if [ "$is_draft" = "false" ]; then
+              echo "Release $GITHUB_REF_NAME already exists; skipping."
+              exit 0
+            fi
+            echo "Uploading packages and publishing existing draft release $GITHUB_REF_NAME."
+            gh release upload "$GITHUB_REF_NAME" artifacts/packages/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
+            gh release edit "$GITHUB_REF_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --draft=false \
+              "${prerelease[@]}"
+            exit 0
+          fi
+
+          gh release create "$GITHUB_REF_NAME" artifacts/packages/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --generate-notes \
+            --title "$GITHUB_REF_NAME" \
+            "${prerelease[@]}"

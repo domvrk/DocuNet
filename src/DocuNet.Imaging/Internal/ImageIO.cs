@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.IO.Compression;
+using DocuNet.Core.Codecs;
 using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
 
@@ -323,6 +324,37 @@ internal static class ImageIO
         }
 
         return output.ToArray();
+    }
+
+    /// <summary>
+    /// Validates the page range of <paramref name="options"/> for a single-image format (PNG, JPEG, BMP), the same way
+    /// the multi-page TIFF and PDF codecs do: <c>StartPage</c> and <c>PageCount</c> must not be negative, and the only
+    /// page is page 0.
+    /// </summary>
+    /// <returns>
+    /// True when the page is requested; false for <c>PageCount = 0</c>, in which case the caller returns an empty document
+    /// without reading the input or decoding any pixel data.
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">The range is negative or starts after the only page.</exception>
+    public static bool IsSinglePageRequested(DecodeOptions? options)
+    {
+        if (options is null)
+        {
+            return true;
+        }
+
+        int start = options.StartPage ?? 0;
+        if (start < 0 || options.PageCount < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "StartPage and PageCount must not be negative.");
+        }
+
+        if (start >= 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), $"StartPage {start} is beyond the last page (1 page).");
+        }
+
+        return options.PageCount != 0;
     }
 
     /// <summary>Returns the first page of a document as a raster, for single-image encoders.</summary>
