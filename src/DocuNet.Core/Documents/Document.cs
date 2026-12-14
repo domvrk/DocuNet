@@ -59,6 +59,56 @@ public sealed class Document : IDisposable
     /// <param name="pageIndex">The 0-based page index.</param>
     public DocumentPage this[int pageIndex] => _pages[pageIndex];
 
+    /// <summary>Returns a new document with every page rotated clockwise by <paramref name="angle"/>.</summary>
+    /// <remarks>
+    /// Pages are rotated with <see cref="DocumentPage.Rotate(RotationAngle)"/>: raster pages are rotated now, lazily
+    /// decoded pages stay lazy and are rotated when rendered. The result keeps <see cref="SourceFormat"/> but does not
+    /// take over this document's backing resource: when this document owns one (a lazily decoded PDF or TIFF), keep
+    /// this document undisposed for as long as the rotated document's lazy pages are rendered. Disposing the rotated
+    /// document does not release it.
+    /// </remarks>
+    /// <param name="angle">The clockwise rotation.</param>
+    /// <returns>The rotated document.</returns>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="angle"/> is not a defined <see cref="RotationAngle"/>.</exception>
+    public Document Rotate(RotationAngle angle)
+    {
+        RotationAngleHelpers.ThrowIfUndefined(angle);
+
+        var pages = new List<DocumentPage>(_pages.Count);
+        foreach (DocumentPage page in _pages)
+        {
+            pages.Add(page.Rotate(angle));
+        }
+
+        return new Document(pages, SourceFormat, backingResource: null);
+    }
+
+    /// <summary>Returns a new document in which only the page at <paramref name="pageIndex"/> is rotated clockwise by <paramref name="angle"/>.</summary>
+    /// <remarks>
+    /// The other pages are kept as they are (the same <see cref="DocumentPage"/> instances). The rotated page follows
+    /// <see cref="DocumentPage.Rotate(RotationAngle)"/>. The result keeps <see cref="SourceFormat"/> but does not take
+    /// over this document's backing resource: when this document owns one (a lazily decoded PDF or TIFF), keep this
+    /// document undisposed for as long as the new document's lazy pages are rendered. Disposing the new document does
+    /// not release it.
+    /// </remarks>
+    /// <param name="pageIndex">The 0-based index of the page to rotate.</param>
+    /// <param name="angle">The clockwise rotation.</param>
+    /// <returns>The new document.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="pageIndex"/> is outside <c>0 .. PageCount - 1</c>, or <paramref name="angle"/> is not a defined
+    /// <see cref="RotationAngle"/>.
+    /// </exception>
+    public Document RotatePage(int pageIndex, RotationAngle angle)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(pageIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(pageIndex, _pages.Count);
+        RotationAngleHelpers.ThrowIfUndefined(angle);
+
+        var pages = new List<DocumentPage>(_pages);
+        pages[pageIndex] = _pages[pageIndex].Rotate(angle);
+        return new Document(pages, SourceFormat, backingResource: null);
+    }
+
     /// <summary>Releases the owned backing resource, if any. Safe to call more than once and from several threads.</summary>
     /// <remarks>
     /// Concurrent callers are serialised: every call returns only once the resource has been released (which may wait
