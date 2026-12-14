@@ -1,3 +1,5 @@
+using DocuNet.Core.Imaging;
+using DocuNet.Imaging;
 using DocuNet.Pdf.Objects;
 
 namespace DocuNet.Pdf;
@@ -84,26 +86,62 @@ public sealed class PdfPage
     /// Decodes and concatenates all content streams. Streams are joined with a newline because the specification
     /// treats them as if separated by whitespace (an operator may never be split across two streams).
     /// </summary>
-    public byte[] GetDecodedContentBytes()
+    /// <remarks>
+    /// The combined output is bounded by the document's per-stream decode budget
+    /// (<see cref="Filters.PdfFilterPipeline.MaxDecodedStreamBytes"/>), so a <c>/Contents</c> array that repeats a
+    /// reference to one highly compressed stream cannot expand into unbounded memory.
+    /// </remarks>
+    /// <exception cref="Filters.PdfFilterException">A stream cannot be decoded or the combined content exceeds the budget.</exception>
+    public byte[] GetDecodedContentBytes() => GetDecodedContentBytes(_document.MaxDecodedStreamBytes);
+
+    /// <summary>Like <see cref="GetDecodedContentBytes()"/>, with an explicit bound on the combined decoded size.</summary>
+    internal byte[] GetDecodedContentBytes(long maxTotalBytes)
     {
         IReadOnlyList<PdfStream> streams = GetContentStreams();
-        if (streams.Count == 1)
+        long limit = Math.Min(maxTotalBytes, Array.MaxLength);
+        int maxStep = (int)Math.Clamp(limit, 1, int.MaxValue);
+
+        // A stream referenced several times is decoded once (its bytes still count every time it is used).
+        var decoded = new Dictionary<PdfStream, byte[]>(ReferenceEqualityComparer.Instance);
+        long total = 0;
+        var parts = new List<byte[]>(streams.Count);
+        foreach (PdfStream stream in streams)
         {
-            return _document.DecodeStream(streams[0]);
+            if (!decoded.TryGetValue(stream, out byte[]? bytes))
+            {
+                bytes = _document.DecodeStreamDetailed(stream, maxStep).Data;
+                decoded[stream] = bytes;
+            }
+
+            total += bytes.Length + (parts.Count > 0 ? 1 : 0);
+            if (total > limit)
+            {
+                throw new Filters.PdfFilterException(
+                    $"Page {Index + 1}: the combined content streams exceed the limit of {limit} decoded bytes");
+            }
+
+            parts.Add(bytes);
         }
 
-        using var output = new MemoryStream();
-        for (int i = 0; i < streams.Count; i++)
+        if (parts.Count == 1)
+        {
+            return parts[0];
+        }
+
+        byte[] output = new byte[total];
+        int offset = 0;
+        for (int i = 0; i < parts.Count; i++)
         {
             if (i > 0)
             {
-                output.WriteByte((byte)'\n');
+                output[offset++] = (byte)'\n';
             }
 
-            output.Write(_document.DecodeStream(streams[i]));
+            parts[i].CopyTo(output, offset);
+            offset += parts[i].Length;
         }
 
-        return output.ToArray();
+        return output;
     }
 
     /// <summary>
@@ -128,6 +166,16 @@ public sealed class PdfPage
 
         return images;
     }
+
+    /// <summary>
+    /// Decodes every image XObject of <see cref="GetImageXObjects"/> into a <see cref="RasterImage"/>, in the same order.
+    /// </summary>
+    /// <exception cref="PdfParseException">An image is malformed or unsupported.</exception>
+    /// <exception cref="ImageCodecException">An image exceeds <paramref name="limits"/> or its JPEG data is corrupt.</exception>
+    public IReadOnlyList<RasterImage> ExtractImages(ImageDecodeLimits? limits = null) => PdfImageExtractor.ExtractImages(this, limits);
+
+    /// <summary>The owning document.</summary>
+    internal PdfDocument Document => _document;
 
     /// <inheritdoc />
     public override string ToString() => $"Page {Index + 1} {MediaBox} rotate {Rotation}";

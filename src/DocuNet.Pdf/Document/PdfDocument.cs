@@ -95,7 +95,7 @@ public sealed class PdfDocument : IPdfObjectResolver
         {
             lock (_sync)
             {
-                return _pages ??= LoadPages().AsReadOnly();
+                return _pages ??= LoadPages(int.MaxValue)!.AsReadOnly();
             }
         }
     }
@@ -219,6 +219,38 @@ public sealed class PdfDocument : IPdfObjectResolver
     /// <summary>Like <see cref="DecodeStream"/>, but also reports which image codec filters were left unapplied.</summary>
     public PdfDecodedStream DecodeStreamDetailed(PdfStream stream) => _filters.Decode(stream, this);
 
+    /// <summary>Like <see cref="DecodeStreamDetailed(PdfStream)"/>, with an explicit per-step output budget.</summary>
+    internal PdfDecodedStream DecodeStreamDetailed(PdfStream stream, int maxDecodedBytes) => _filters.Decode(stream, this, maxDecodedBytes);
+
+    /// <summary>The per-stream output budget of this document's filter pipeline.</summary>
+    internal int MaxDecodedStreamBytes => _filters.MaxDecodedStreamBytes;
+
+    /// <summary>
+    /// Returns the pages, walking the page tree only until more than <paramref name="maxPages"/> pages are found, so
+    /// a huge (or hostile) page tree is rejected without being loaded completely.
+    /// </summary>
+    /// <returns>False when the document has more than <paramref name="maxPages"/> pages.</returns>
+    internal bool TryGetPages(int maxPages, out IReadOnlyList<PdfPage> pages)
+    {
+        lock (_sync)
+        {
+            if (_pages is null)
+            {
+                List<PdfPage>? loaded = LoadPages(maxPages);
+                if (loaded is null)
+                {
+                    pages = [];
+                    return false;
+                }
+
+                _pages = loaded.AsReadOnly();
+            }
+
+            pages = _pages;
+            return _pages.Count <= maxPages;
+        }
+    }
+
     private static bool IsCurrentGeneration(PdfXrefEntry entry, int generation) => entry.Type switch
     {
         PdfXrefEntryType.InUse => entry.Generation == generation,
@@ -336,7 +368,8 @@ public sealed class PdfDocument : IPdfObjectResolver
     /// Walks the page tree depth-first (iteratively, so deep trees cannot overflow the stack), passing inheritable
     /// attributes down from <c>/Pages</c> nodes to their <c>/Page</c> leaves.
     /// </summary>
-    private List<PdfPage> LoadPages()
+    /// <returns>The pages, or null as soon as more than <paramref name="maxPages"/> pages are found.</returns>
+    private List<PdfPage>? LoadPages(int maxPages)
     {
         var pages = new List<PdfPage>();
         if (!Catalog.TryGetDictionary("Pages", out PdfDictionary root, this))
@@ -361,6 +394,11 @@ public sealed class PdfDocument : IPdfObjectResolver
 
             if (node.IsName("Type", "Page", this) || (!hasKids && !node.IsName("Type", "Pages", this)))
             {
+                if (pages.Count >= maxPages)
+                {
+                    return null;
+                }
+
                 pages.Add(new PdfPage(this, pages.Count, node, attributes));
                 continue;
             }

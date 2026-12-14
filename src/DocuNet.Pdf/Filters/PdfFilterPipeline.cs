@@ -125,12 +125,22 @@ public sealed class PdfFilterPipeline
     /// <summary>Applies <paramref name="filters"/> in order, stopping in front of image codec filters.</summary>
     /// <exception cref="PdfFilterException">A filter is unsupported, the data is corrupt, or it exceeds the budget.</exception>
     public PdfDecodedStream Decode(ReadOnlyMemory<byte> data, IReadOnlyList<PdfFilterStep> filters) =>
-        Decode(data, filters, strict: false);
+        Decode(data, filters, strict: false, _maxDecodedStreamBytes);
 
-    private PdfDecodedStream Decode(ReadOnlyMemory<byte> data, IReadOnlyList<PdfFilterStep> filters, bool strict)
+    /// <summary>
+    /// Like <see cref="Decode(PdfStream, IPdfObjectResolver?)"/>, but with a caller-chosen per-step output budget
+    /// (used for image data, whose expected size is known from the image dictionary).
+    /// </summary>
+    internal PdfDecodedStream Decode(PdfStream stream, IPdfObjectResolver? resolver, int maxDecodedBytes)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        return Decode(stream.RawData, GetFilters(stream.Dictionary, resolver), strict: false, maxDecodedBytes);
+    }
+
+    private PdfDecodedStream Decode(ReadOnlyMemory<byte> data, IReadOnlyList<PdfFilterStep> filters, bool strict, int maxDecodedBytes)
     {
         ArgumentNullException.ThrowIfNull(filters);
-        var context = new PdfFilterContext(_maxDecodedStreamBytes, strict);
+        var context = new PdfFilterContext(maxDecodedBytes, strict);
         ReadOnlyMemory<byte> current = data;
         byte[]? decoded = null; // the latest filter output, reused to avoid a final copy
 
@@ -139,6 +149,11 @@ public sealed class PdfFilterPipeline
             PdfFilterStep step = filters[i];
             if (ImageCodecFilters.Contains(step.Name))
             {
+                if (decoded is null)
+                {
+                    context.EnsureWithinBudget(current.Length, step.Name);
+                }
+
                 return new PdfDecodedStream(decoded ?? current.ToArray(), [.. filters.Skip(i)]);
             }
 
@@ -163,6 +178,11 @@ public sealed class PdfFilterPipeline
             current = decoded;
         }
 
+        if (decoded is null)
+        {
+            context.EnsureWithinBudget(current.Length, "raw");
+        }
+
         return new PdfDecodedStream(decoded ?? current.ToArray(), []);
     }
 
@@ -174,7 +194,7 @@ public sealed class PdfFilterPipeline
     public byte[] DecodeStructural(PdfStream stream, IPdfObjectResolver? resolver = null)
     {
         ArgumentNullException.ThrowIfNull(stream);
-        PdfDecodedStream decoded = Decode(stream.RawData, GetFilters(stream.Dictionary, resolver), strict: true);
+        PdfDecodedStream decoded = Decode(stream.RawData, GetFilters(stream.Dictionary, resolver), strict: true, _maxDecodedStreamBytes);
         if (!decoded.IsFullyDecoded)
         {
             throw new PdfFilterException($"A structural stream cannot use the image filter /{decoded.RemainingFilters[0].Name}");

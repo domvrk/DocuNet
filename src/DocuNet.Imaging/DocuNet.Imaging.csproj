@@ -7,6 +7,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="DocuNet.Pdf" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\DocuNet.Core\DocuNet.Core.csproj" />
   </ItemGroup>
 

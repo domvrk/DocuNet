@@ -41,14 +41,24 @@ internal sealed class JpegDecoder
     private double _dpiX = 72.0;
     private double _dpiY = 72.0;
     private bool _decodedScan;
+    private readonly int? _colorTransform;
 
-    private JpegDecoder(byte[] data, ImageDecodeLimits limits)
+    private JpegDecoder(byte[] data, ImageDecodeLimits limits, int? colorTransform)
     {
         _data = data;
         _limits = limits;
+        _colorTransform = colorTransform;
     }
 
-    public static RasterImage Decode(byte[] data, ImageDecodeLimits limits) => new JpegDecoder(data, limits).Run();
+    public static RasterImage Decode(byte[] data, ImageDecodeLimits limits) => new JpegDecoder(data, limits, colorTransform: null).Run();
+
+    /// <summary>
+    /// Decodes with an external color-transform hint for 3-component images (PDF <c>/DCTDecode /ColorTransform</c>):
+    /// 0 keeps the samples as RGB, any other value converts YCbCr to RGB. An Adobe <c>APP14</c> marker in the data
+    /// takes precedence over the hint; without either, the component ids decide (as in <see cref="Decode(byte[], ImageDecodeLimits)"/>).
+    /// </summary>
+    internal static RasterImage Decode(byte[] data, ImageDecodeLimits limits, int? colorTransform) =>
+        new JpegDecoder(data, limits, colorTransform).Run();
 
     private RasterImage Run()
     {
@@ -401,7 +411,9 @@ internal sealed class JpegDecoder
         }
 
         byte[] rgb = new byte[ImageIO.CheckPixelBuffer(width, height, PixelFormat.Rgb24, _limits, Fmt)];
-        bool isRgb = _adobeTransform == 0 || (comps[0].Id == 'R' && comps[1].Id == 'G' && comps[2].Id == 'B');
+        bool isRgb = _adobeTransform >= 0 || _colorTransform is null
+            ? _adobeTransform == 0 || (comps[0].Id == 'R' && comps[1].Id == 'G' && comps[2].Id == 'B')
+            : _colorTransform == 0;
 
         // Nearest-sample upsampling: pixel x maps to component sample x * H / Hmax.
         int[][] columns = new int[3][];

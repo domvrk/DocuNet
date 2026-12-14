@@ -1,3 +1,5 @@
+using DocuNet.Core.Imaging;
+using DocuNet.Imaging;
 using DocuNet.Pdf.Filters;
 using DocuNet.Pdf.Objects;
 
@@ -51,6 +53,9 @@ public sealed class PdfImageXObject
         ImageCodecFilter = Filters.FirstOrDefault(f => PdfFilterPipeline.ImageCodecFilters.Contains(f.Name))?.Name;
     }
 
+    /// <summary>The document that owns the image (used to resolve references such as <c>/SMask</c>).</summary>
+    internal PdfDocument Document => _document;
+
     /// <summary>The resource name the page uses for this image (e.g. <c>ImRgb</c> for <c>/ImRgb Do</c>).</summary>
     public string Name { get; }
 
@@ -84,8 +89,18 @@ public sealed class PdfImageXObject
     /// <summary>Applies all general-purpose filters, stopping in front of an image codec.</summary>
     public PdfDecodedStream Decode() => _document.DecodeStreamDetailed(Stream);
 
+    /// <summary>Like <see cref="Decode()"/>, but no filter step may output more than <paramref name="maxDecodedBytes"/>.</summary>
+    internal PdfDecodedStream Decode(int maxDecodedBytes) => _document.DecodeStreamDetailed(Stream, maxDecodedBytes);
+
     /// <summary>The decoded sample bytes, or for codec images the encoded image file (e.g. JPEG bytes).</summary>
     public byte[] GetDecodedBytes() => Decode().Data;
+
+    /// <summary>
+    /// Decodes the image into a <see cref="RasterImage"/> (see <see cref="PdfImageExtractor.ToRasterImage"/>).
+    /// </summary>
+    /// <exception cref="PdfParseException">The image is malformed or uses an unsupported color space or codec.</exception>
+    /// <exception cref="ImageCodecException">The image exceeds <paramref name="limits"/> or its JPEG data is corrupt.</exception>
+    public RasterImage ToRasterImage(ImageDecodeLimits? limits = null) => PdfImageExtractor.ToRasterImage(this, limits);
 
     /// <inheritdoc />
     public override string ToString() => $"/{Name} {Width}x{Height} {ColorSpace} {BitsPerComponent}bpc";

@@ -1,0 +1,818 @@
+using DocuNet.Core.Imaging;
+using DocuNet.Imaging;
+using DocuNet.Imaging.Jpeg;
+using DocuNet.Pdf.Filters;
+using DocuNet.Pdf.Objects;
+using DocuNet.Pdf.Parsing;
+
+namespace DocuNet.Pdf;
+
+/// <summary>
+/// Converts PDF image XObjects (§8.9.5) into canonical <see cref="RasterImage"/>s.
+/// </summary>
+/// <remarks>
+/// <para>Supported input:</para>
+/// <list type="bullet">
+///   <item><c>/DCTDecode</c> (JPEG) streams, decoded with <see cref="JpegCodec"/>.</item>
+///   <item>
+///     Uncompressed or Flate/LZW/RunLength/ASCIIHex/ASCII85 streams with 1, 2, 4, 8 or 16 bits per component in
+///     <c>/DeviceGray</c>, <c>/DeviceRGB</c>, <c>/DeviceCMYK</c>, <c>/CalGray</c>, <c>/CalRGB</c>, <c>/ICCBased</c>
+///     (by component count) and <c>/Indexed</c> over any of those (string or stream lookup table).
+///   </item>
+///   <item>The <c>/Decode</c> array (e.g. <c>[1 0]</c> inverts a grayscale image) and <c>/ImageMask</c> stencils.</item>
+///   <item>An <c>/SMask</c> soft mask, which turns the result into <see cref="PixelFormat.Rgba32"/>.</item>
+/// </list>
+/// <para>Output formats: 1-bit gray images and stencil masks give <c>Mono1</c> (1 = white / unpainted),
+/// other gray images <c>Gray8</c>, color images <c>Rgb24</c> (16-bit samples keep their high byte), and images
+/// with a soft mask <c>Rgba32</c>.</para>
+/// <para>
+/// Every size is validated against <see cref="ImageDecodeLimits"/> before anything is allocated. Malformed or
+/// unsupported images raise <see cref="PdfParseException"/>; images over the limits (and corrupt JPEG data) raise
+/// <see cref="ImageCodecException"/>.
+/// </para>
+/// </remarks>
+public static class PdfImageExtractor
+{
+    private const int MaxColorSpaceDepth = 8;
+
+    /// <summary>Decode budget of an <c>/Indexed</c> lookup stream (at most 256 entries × 4 components are used).</summary>
+    private const int MaxLookupBytes = 64 * 1024;
+
+    /// <summary>Decodes <paramref name="image"/> into a <see cref="RasterImage"/>.</summary>
+    /// <exception cref="PdfParseException">The image is malformed or uses an unsupported color space or codec.</exception>
+    /// <exception cref="ImageCodecException">The image exceeds <paramref name="limits"/> or its JPEG data is corrupt.</exception>
+    public static RasterImage ToRasterImage(PdfImageXObject image, ImageDecodeLimits? limits = null)
+    {
+        ArgumentNullException.ThrowIfNull(image);
+        return Decode(image, limits ?? ImageDecodeLimits.Default, allowSoftMask: true);
+    }
+
+    /// <summary>Decodes every image XObject on <paramref name="page"/>, in resource-dictionary order.</summary>
+    /// <exception cref="PdfParseException">An image is malformed or unsupported.</exception>
+    /// <exception cref="ImageCodecException">An image exceeds the limits (including the per-page total).</exception>
+    public static IReadOnlyList<RasterImage> ExtractImages(PdfPage page, ImageDecodeLimits? limits = null)
+    {
+        ArgumentNullException.ThrowIfNull(page);
+        limits ??= ImageDecodeLimits.Default;
+
+        var images = new List<RasterImage>();
+        long total = 0;
+        foreach (PdfImageXObject xobject in page.GetImageXObjects())
+        {
+            // Every buffer of the next image must fit in what is left of the per-page total, checked before decoding.
+            long remaining = limits.MaxTotalPixelBytes - total;
+            if (remaining <= 0)
+            {
+                throw new ImageCodecException($"PDF: decoded page images exceed the {limits.MaxTotalPixelBytes} byte total limit");
+            }
+
+            ImageDecodeLimits budget = remaining < limits.MaxPixelBufferBytes ? limits with { MaxPixelBufferBytes = remaining } : limits;
+            RasterImage image = Decode(xobject, budget, allowSoftMask: true);
+            total += (long)image.Stride * image.Height;
+            if (total > limits.MaxTotalPixelBytes)
+            {
+                throw new ImageCodecException($"PDF: decoded page images exceed the {limits.MaxTotalPixelBytes} byte total limit");
+            }
+
+            images.Add(image);
+        }
+
+        return images;
+    }
+
+    private static RasterImage Decode(PdfImageXObject image, ImageDecodeLimits limits, bool allowSoftMask)
+    {
+        int width = image.Width;
+        int height = image.Height;
+        if (width <= 0 || height <= 0)
+        {
+            throw new PdfParseException($"Image /{image.Name} has an invalid size {width}x{height}");
+        }
+
+        if (width > limits.MaxWidth || height > limits.MaxHeight)
+        {
+            throw new ImageCodecException(
+                $"PDF: image /{image.Name} size {width}x{height} exceeds the {limits.MaxWidth}x{limits.MaxHeight} limit");
+        }
+
+        PdfDocument document = image.Document;
+        PdfImageXObject? mask = null;
+        RasterImage? alpha = null;
+        if (allowSoftMask && !image.IsImageMask && image.Stream.Dictionary.Get("SMask", document) is PdfStream maskStream)
+        {
+            mask = new PdfImageXObject(document, image.Name + "/SMask", maskStream);
+            ValidateSoftMask(mask);
+            alpha = Decode(mask, limits, allowSoftMask: false);
+        }
+
+        ColorSpaceInfo colorSpace;
+        bool matteHandledInParentSpace = false;
+        RasterImage result = image.ImageCodecFilter switch
+        {
+            null => DecodeSamples(image, limits, mask, alpha, out colorSpace, out matteHandledInParentSpace),
+            "DCTDecode" => DecodeJpeg(image, limits, out colorSpace),
+            string codec => throw new PdfParseException($"Image /{image.Name} uses the unsupported image codec /{codec}"),
+        };
+
+        if (mask is not null && alpha is not null)
+        {
+            byte[]? matte = matteHandledInParentSpace ? null : ReadMatte(mask, colorSpace, result, alpha);
+            return ApplySoftMask(result, alpha, matte, limits, image.Name);
+        }
+
+        return result;
+    }
+
+    /// <summary>A soft mask must be a plain <c>/DeviceGray</c> image (§11.6.5.3), not a stencil or a color image.</summary>
+    private static void ValidateSoftMask(PdfImageXObject mask)
+    {
+        if (mask.IsImageMask)
+        {
+            throw new PdfParseException($"Image /{mask.Name} cannot be an /ImageMask stencil");
+        }
+
+        if (mask.ColorSpace is not PdfName csName || !csName.Is("DeviceGray"))
+        {
+            throw new PdfParseException($"Image /{mask.Name} must use /DeviceGray, found {mask.ColorSpace}");
+        }
+    }
+
+    /// <summary>
+    /// Reads the soft mask's <c>/Matte</c> color (in the parent's color space) and converts it to the parent's output
+    /// samples (one gray or three RGB bytes); null when absent.
+    /// </summary>
+    private static byte[]? ReadMatte(PdfImageXObject mask, ColorSpaceInfo parentSpace, RasterImage color, RasterImage alpha)
+    {
+        PdfDocument document = mask.Document;
+        PdfObject? value = mask.Stream.Dictionary.Get("Matte", document);
+        if (value is null or PdfNull)
+        {
+            return null;
+        }
+
+        if (parentSpace.Model == ColorModel.Indexed)
+        {
+            throw new PdfParseException($"Image /{mask.Name}: /Matte is not supported for /Indexed images");
+        }
+
+        if (value is not PdfArray array || !array.TryGetNumbers(out double[] numbers, document)
+            || numbers.Length != parentSpace.Components || !numbers.All(double.IsFinite))
+        {
+            throw new PdfParseException($"Image /{mask.Name} has a malformed /Matte {value}");
+        }
+
+        if (alpha.Width != color.Width || alpha.Height != color.Height)
+        {
+            throw new PdfParseException(
+                $"Image /{mask.Name}: a soft mask with /Matte must match the image size ({alpha.Width}x{alpha.Height} vs {color.Width}x{color.Height})");
+        }
+
+        Span<byte> pixel = stackalloc byte[4];
+        for (int i = 0; i < numbers.Length; i++)
+        {
+            pixel[i] = (byte)Math.Round(Math.Clamp(numbers[i], 0.0, 1.0) * 255.0);
+        }
+
+        byte[] matte = new byte[parentSpace.Model == ColorModel.Gray ? 1 : 3];
+        WritePixel(matte, 0, parentSpace.Model, pixel);
+        return matte;
+    }
+
+    private static RasterImage DecodeJpeg(PdfImageXObject image, ImageDecodeLimits limits, out ColorSpaceInfo colorSpace)
+    {
+        colorSpace = ParseColorSpace(image.ColorSpace, image.Document, depth: 0, image.Name);
+        int declared = colorSpace.Model == ColorModel.Indexed ? 0 : colorSpace.Components;
+        if (declared is not (1 or 3))
+        {
+            throw new PdfParseException(
+                $"Image /{image.Name}: /DCTDecode images must use a 1- or 3-component color space, found {image.ColorSpace}");
+        }
+
+        bool hasBpc = image.Stream.Dictionary.ContainsKey("BitsPerComponent");
+        if (hasBpc && image.BitsPerComponent != 8)
+        {
+            throw new PdfParseException($"Image /{image.Name}: /DCTDecode images must have /BitsPerComponent 8, found {image.BitsPerComponent}");
+        }
+
+        // A JPEG file may legitimately be larger than its pixels (metadata, ICC profiles), but not without bound.
+        long expected = (long)image.Width * image.Height * declared;
+        long budget = Math.Min(Math.Min(limits.MaxInputBytes, limits.MaxPixelBufferBytes), (2 * expected) + (1 << 20));
+        byte[] jpeg = DecodeStreamData(image, budget).Data;
+        if (jpeg.Length > limits.MaxInputBytes)
+        {
+            throw new ImageCodecException($"PDF: image /{image.Name} JPEG data of {jpeg.Length} bytes exceeds the {limits.MaxInputBytes} byte limit");
+        }
+
+        RasterImage decoded = JpegDecoder.Decode(jpeg, limits, ReadColorTransform(image));
+
+        if (decoded.Width != image.Width || decoded.Height != image.Height)
+        {
+            throw new PdfParseException(
+                $"Image /{image.Name}: JPEG size {decoded.Width}x{decoded.Height} does not match /Width {image.Width} /Height {image.Height}");
+        }
+
+        int components = decoded.Format == PixelFormat.Gray8 ? 1 : 3;
+        if (components != declared)
+        {
+            throw new PdfParseException(
+                $"Image /{image.Name}: the JPEG has {components} component(s) but /ColorSpace {image.ColorSpace} needs {declared}");
+        }
+
+        byte[][]? luts = BuildComponentLuts(image, components, bitsPerComponent: 8);
+        if (luts is null)
+        {
+            return new RasterImage(decoded.Width, decoded.Height, decoded.Format, decoded.ReadOnlyData.ToArray());
+        }
+
+        // Apply a non-default /Decode mapping (e.g. [1 0 1 0 1 0] for an inverted JPEG) to the decoded samples.
+        byte[] pixels = decoded.ReadOnlyData.ToArray();
+        for (int i = 0; i < pixels.Length; i++)
+        {
+            pixels[i] = luts[i % components][pixels[i]];
+        }
+
+        return new RasterImage(decoded.Width, decoded.Height, decoded.Format, pixels);
+    }
+
+    /// <summary>Reads <c>/ColorTransform</c> from the <c>/DCTDecode</c> step's <c>/DecodeParms</c>; null when absent.</summary>
+    private static int? ReadColorTransform(PdfImageXObject image)
+    {
+        foreach (PdfFilterStep step in image.Filters)
+        {
+            if (step.Name == "DCTDecode" && step.DecodeParms is { } parms && parms.TryGetInt("ColorTransform", out int transform, image.Document))
+            {
+                return transform;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>Decodes an image whose stream holds raw samples (after the general-purpose filters).</summary>
+    private static RasterImage DecodeSamples(
+        PdfImageXObject image,
+        ImageDecodeLimits limits,
+        PdfImageXObject? mask,
+        RasterImage? alpha,
+        out ColorSpaceInfo colorSpace,
+        out bool matteHandledInParentSpace)
+    {
+        matteHandledInParentSpace = false;
+        PdfDocument document = image.Document;
+        int width = image.Width;
+        int height = image.Height;
+        int bpc = image.BitsPerComponent;
+
+        colorSpace = image.IsImageMask
+            ? ColorSpaceInfo.Gray
+            : ParseColorSpace(image.ColorSpace, document, depth: 0, image.Name);
+
+        if (bpc is not (1 or 2 or 4 or 8 or 16) || (colorSpace.Model == ColorModel.Indexed && bpc == 16))
+        {
+            throw new PdfParseException($"Image /{image.Name} has an unsupported /BitsPerComponent {bpc}");
+        }
+
+        int components = colorSpace.Model == ColorModel.Indexed ? 1 : colorSpace.Components;
+        long rowBytes = ((long)width * components * bpc + 7) / 8;
+        CheckBuffer(rowBytes * height, limits, image.Name, "sample data");
+
+        // No filter step may produce more than the caller's pixel buffer limit or the samples needed (plus PNG predictor tag bytes).
+        long expected = rowBytes * height;
+        long decodeBudget = Math.Min(limits.MaxPixelBufferBytes, expected + height + Math.Max(4096, expected / 16));
+        byte[] samples = DecodeStreamData(image, decodeBudget).Data;
+        if (samples.Length < rowBytes * height)
+        {
+            throw new PdfParseException(
+                $"Image /{image.Name} is truncated: {samples.Length} bytes of sample data, {rowBytes * height} expected");
+        }
+
+        var layout = new SampleLayout(width, height, components, bpc, (int)rowBytes);
+
+        if (image.IsImageMask)
+        {
+            // Stencil: sample 0 paints (black) and 1 leaves the page alone (white), unless /Decode is [1 0].
+            return ToMono(samples, layout, Inverted(image, image.Name), limits, image.Name);
+        }
+
+        if (colorSpace.Model == ColorModel.Gray && bpc == 1 && TryGetMonoDecode(image, out bool invert))
+        {
+            return ToMono(samples, layout, invert, limits, image.Name);
+        }
+
+        if (colorSpace.Model == ColorModel.Indexed)
+        {
+            return DecodeIndexed(image, samples, layout, colorSpace, limits);
+        }
+
+        byte[]? cmykMatte = null;
+        RasterImage? cmykAlpha = null;
+        if (colorSpace.Model == ColorModel.Cmyk && mask is not null && alpha is not null)
+        {
+            cmykMatte = ReadRawMatte(mask, colorSpace, layout.Width, layout.Height, alpha);
+            if (cmykMatte is not null)
+            {
+                if (alpha.Format != PixelFormat.Gray8)
+                {
+                    CheckPixelBuffer(alpha.Width, alpha.Height, PixelFormat.Gray8, limits, image.Name + "/SMask");
+                }
+
+                cmykAlpha = alpha.Format == PixelFormat.Gray8 ? alpha : alpha.ConvertTo(PixelFormat.Gray8);
+                matteHandledInParentSpace = true;
+            }
+        }
+
+        return DecodeDirect(image, samples, layout, colorSpace, limits, cmykMatte, cmykAlpha);
+    }
+
+    private static byte[]? ReadRawMatte(PdfImageXObject mask, ColorSpaceInfo parentSpace, int width, int height, RasterImage alpha)
+    {
+        PdfDocument document = mask.Document;
+        PdfObject? value = mask.Stream.Dictionary.Get("Matte", document);
+        if (value is null or PdfNull)
+        {
+            return null;
+        }
+
+        if (value is not PdfArray array || !array.TryGetNumbers(out double[] numbers, document)
+            || numbers.Length != parentSpace.Components || !numbers.All(double.IsFinite))
+        {
+            throw new PdfParseException($"Image /{mask.Name} has a malformed /Matte {value}");
+        }
+
+        if (alpha.Width != width || alpha.Height != height)
+        {
+            throw new PdfParseException(
+                $"Image /{mask.Name}: a soft mask with /Matte must match the image size ({alpha.Width}x{alpha.Height} vs {width}x{height})");
+        }
+
+        byte[] matte = new byte[numbers.Length];
+        for (int i = 0; i < numbers.Length; i++)
+        {
+            matte[i] = (byte)Math.Round(Math.Clamp(numbers[i], 0.0, 1.0) * 255.0);
+        }
+
+        return matte;
+    }
+
+    private static RasterImage DecodeDirect(
+        PdfImageXObject image,
+        byte[] samples,
+        SampleLayout layout,
+        ColorSpaceInfo colorSpace,
+        ImageDecodeLimits limits,
+        byte[]? cmykMatte = null,
+        RasterImage? cmykAlpha = null)
+    {
+        int effectiveBpc = Math.Min(layout.BitsPerComponent, 8);
+        byte[][] luts = BuildComponentLuts(image, layout.Components, layout.BitsPerComponent) ?? IdentityLuts(layout.Components, effectiveBpc);
+
+        PixelFormat format = colorSpace.Model == ColorModel.Gray ? PixelFormat.Gray8 : PixelFormat.Rgb24;
+        int outputBytes = CheckPixelBuffer(layout.Width, layout.Height, format, limits, image.Name);
+        byte[] output = new byte[outputBytes];
+        Span<byte> pixel = stackalloc byte[4];
+
+        int o = 0;
+        for (int y = 0; y < layout.Height; y++)
+        {
+            ReadOnlySpan<byte> row = samples.AsSpan(y * layout.RowBytes, layout.RowBytes);
+            ReadOnlySpan<byte> alphaRow = cmykAlpha is not null ? cmykAlpha.GetReadOnlyRowSpan(y) : default;
+            for (int x = 0; x < layout.Width; x++)
+            {
+                for (int c = 0; c < layout.Components; c++)
+                {
+                    pixel[c] = luts[c][ReadSample(row, (x * layout.Components) + c, layout.BitsPerComponent)];
+                }
+
+                // Undo CMYK /Matte premixing in CMYK space before the nonlinear CMYK -> RGB conversion (§11.6.5.3).
+                if (cmykMatte is not null)
+                {
+                    Unpremultiply(pixel[..4], cmykMatte, alphaRow[x]);
+                }
+
+                o = WritePixel(output, o, colorSpace.Model, pixel);
+            }
+        }
+
+        return new RasterImage(layout.Width, layout.Height, format, output);
+    }
+
+    private static RasterImage DecodeIndexed(
+        PdfImageXObject image,
+        byte[] samples,
+        SampleLayout layout,
+        ColorSpaceInfo colorSpace,
+        ImageDecodeLimits limits)
+    {
+        int bpc = layout.BitsPerComponent;
+        int maxSample = (1 << bpc) - 1;
+        int hival = colorSpace.HiVal;
+        byte[] palette = colorSpace.Palette!;
+        int baseComponents = colorSpace.Base!.Components;
+
+        // Map every possible sample to a palette index through /Decode (default [0 2^bpc-1]).
+        double dmin = 0;
+        double dmax = maxSample;
+        if (TryGetDecode(image, components: 1, out double[] decode))
+        {
+            dmin = decode[0];
+            dmax = decode[1];
+        }
+
+        int[] indexOf = new int[maxSample + 1];
+        for (int s = 0; s <= maxSample; s++)
+        {
+            double mapped = dmin + (s * (dmax - dmin) / maxSample);
+            indexOf[s] = (int)Math.Clamp(Math.Round(mapped), 0, hival);
+        }
+
+        PixelFormat format = colorSpace.Base.Model == ColorModel.Gray ? PixelFormat.Gray8 : PixelFormat.Rgb24;
+        byte[] output = new byte[CheckPixelBuffer(layout.Width, layout.Height, format, limits, image.Name)];
+
+        int o = 0;
+        for (int y = 0; y < layout.Height; y++)
+        {
+            ReadOnlySpan<byte> row = samples.AsSpan(y * layout.RowBytes, layout.RowBytes);
+            for (int x = 0; x < layout.Width; x++)
+            {
+                int index = indexOf[ReadSample(row, x, bpc)];
+                o = WritePixel(output, o, colorSpace.Base.Model, palette.AsSpan(index * baseComponents, baseComponents));
+            }
+        }
+
+        return new RasterImage(layout.Width, layout.Height, format, output);
+    }
+
+    /// <summary>Writes one pixel of <paramref name="model"/> components as Gray8 or Rgb24 and returns the next offset.</summary>
+    private static int WritePixel(byte[] output, int offset, ColorModel model, ReadOnlySpan<byte> pixel)
+    {
+        switch (model)
+        {
+            case ColorModel.Gray:
+                output[offset] = pixel[0];
+                return offset + 1;
+            case ColorModel.Rgb:
+                output[offset] = pixel[0];
+                output[offset + 1] = pixel[1];
+                output[offset + 2] = pixel[2];
+                return offset + 3;
+            default: // CMYK: a simple, device-independent conversion
+                int k = 255 - pixel[3];
+                output[offset] = (byte)(((255 - pixel[0]) * k + 127) / 255);
+                output[offset + 1] = (byte)(((255 - pixel[1]) * k + 127) / 255);
+                output[offset + 2] = (byte)(((255 - pixel[2]) * k + 127) / 255);
+                return offset + 3;
+        }
+    }
+
+    private static RasterImage ToMono(byte[] samples, SampleLayout layout, bool invert, ImageDecodeLimits limits, string name)
+    {
+        int stride = CheckPixelBuffer(layout.Width, 1, PixelFormat.Mono1, limits, name);
+        byte[] output = new byte[CheckPixelBuffer(layout.Width, layout.Height, PixelFormat.Mono1, limits, name)];
+        for (int y = 0; y < layout.Height; y++)
+        {
+            ReadOnlySpan<byte> row = samples.AsSpan(y * layout.RowBytes, stride);
+            Span<byte> target = output.AsSpan(y * stride, stride);
+            row.CopyTo(target);
+            if (invert)
+            {
+                for (int i = 0; i < target.Length; i++)
+                {
+                    target[i] = (byte)~target[i];
+                }
+            }
+        }
+
+        return new RasterImage(layout.Width, layout.Height, PixelFormat.Mono1, output);
+    }
+
+    private static RasterImage ApplySoftMask(RasterImage color, RasterImage alpha, byte[]? matte, ImageDecodeLimits limits, string name)
+    {
+        if (alpha.Format != PixelFormat.Gray8)
+        {
+            CheckPixelBuffer(alpha.Width, alpha.Height, PixelFormat.Gray8, limits, name + "/SMask");
+        }
+
+        RasterImage gray = alpha.Format == PixelFormat.Gray8 ? alpha : alpha.ConvertTo(PixelFormat.Gray8);
+        int bytes = CheckPixelBuffer(color.Width, color.Height, PixelFormat.Rgba32, limits, name);
+        RasterImage rgba = color.Format == PixelFormat.Rgba32 ? color : color.ConvertTo(PixelFormat.Rgba32);
+        Span<byte> pixels = rgba.Data[..bytes];
+
+        // The soft mask may have its own resolution; sample it nearest-neighbour onto the image grid (§11.6.5.3).
+        for (int y = 0; y < color.Height; y++)
+        {
+            int maskY = (int)((long)y * gray.Height / color.Height);
+            ReadOnlySpan<byte> maskRow = gray.GetReadOnlyRowSpan(maskY);
+            int rowOffset = y * rgba.Stride;
+            for (int x = 0; x < color.Width; x++)
+            {
+                int maskX = (int)((long)x * gray.Width / color.Width);
+                int a = maskRow[maskX];
+                int p = rowOffset + (x * 4);
+                pixels[p + 3] = (byte)a;
+                if (matte is not null)
+                {
+                    Unpremultiply(pixels.Slice(p, 3), matte, a);
+                }
+            }
+        }
+
+        return rgba;
+    }
+
+    /// <summary>
+    /// Undoes <c>/Matte</c> pre-blending (§11.6.5.3): the stored color is <c>c = m + α(c' − m)</c>, so the straight
+    /// color is <c>c' = m + (c − m) / α</c>, clamped to the valid range. Fully transparent pixels keep their color.
+    /// </summary>
+    private static void Unpremultiply(Span<byte> rgb, byte[] matte, int alpha)
+    {
+        if (alpha == 0)
+        {
+            return;
+        }
+
+        for (int c = 0; c < 3; c++)
+        {
+            int m = matte[matte.Length == 1 ? 0 : c];
+            int value = m + ((((rgb[c] - m) * 255) + ((alpha / 2) * Math.Sign(rgb[c] - m))) / alpha);
+            rgb[c] = (byte)Math.Clamp(value, 0, 255);
+        }
+    }
+
+    private static int ReadSample(ReadOnlySpan<byte> row, int index, int bpc) => bpc switch
+    {
+        8 => row[index],
+        16 => row[index * 2], // keep the high byte
+        _ => (row[(index * bpc) >> 3] >> (8 - bpc - ((index * bpc) & 7))) & ((1 << bpc) - 1),
+    };
+
+    /// <summary>
+    /// Builds one lookup table per component mapping each (8-bit-capped) sample to its 0..255 output through
+    /// <c>/Decode</c>, or returns null when the image has the default mapping.
+    /// </summary>
+    private static byte[][]? BuildComponentLuts(PdfImageXObject image, int components, int bitsPerComponent)
+    {
+        if (!TryGetDecode(image, components, out double[] decode))
+        {
+            return null;
+        }
+
+        int effectiveBpc = Math.Min(bitsPerComponent, 8);
+        int maxSample = (1 << effectiveBpc) - 1;
+        var luts = new byte[components][];
+        for (int c = 0; c < components; c++)
+        {
+            double dmin = decode[2 * c];
+            double dmax = decode[(2 * c) + 1];
+            var lut = new byte[maxSample + 1];
+            for (int s = 0; s <= maxSample; s++)
+            {
+                double value = dmin + (s * (dmax - dmin) / maxSample);
+                lut[s] = (byte)Math.Round(Math.Clamp(value, 0.0, 1.0) * 255.0);
+            }
+
+            luts[c] = lut;
+        }
+
+        return luts;
+    }
+
+    private static byte[][] IdentityLuts(int components, int bpc)
+    {
+        int maxSample = (1 << bpc) - 1;
+        var lut = new byte[maxSample + 1];
+        for (int s = 0; s <= maxSample; s++)
+        {
+            lut[s] = (byte)((s * 255 + (maxSample / 2)) / maxSample);
+        }
+
+        var luts = new byte[components][];
+        Array.Fill(luts, lut);
+        return luts;
+    }
+
+    /// <summary>Reads a <c>/Decode</c> array with <c>2 × components</c> finite numbers; false when absent.</summary>
+    private static bool TryGetDecode(PdfImageXObject image, int components, out double[] decode)
+    {
+        PdfDocument document = image.Document;
+        PdfObject? value = image.Stream.Dictionary.Get("Decode", document);
+        if (value is null or PdfNull)
+        {
+            decode = [];
+            return false;
+        }
+
+        if (value is not PdfArray array || !array.TryGetNumbers(out decode, document)
+            || decode.Length != 2 * components || !decode.All(double.IsFinite))
+        {
+            throw new PdfParseException($"Image /{image.Name} has a malformed /Decode array {value}");
+        }
+
+        return true;
+    }
+
+    /// <summary>True when the 1-bit image's <c>/Decode</c> is <c>[1 0]</c> (sample 0 means white).</summary>
+    private static bool Inverted(PdfImageXObject image, string name)
+    {
+        if (!TryGetDecode(image, components: 1, out double[] decode))
+        {
+            return false;
+        }
+
+        if (decode is [0, 1])
+        {
+            return false;
+        }
+
+        if (decode is [1, 0])
+        {
+            return true;
+        }
+
+        throw new PdfParseException($"Image /{name}: unsupported stencil /Decode [{decode[0]} {decode[1]}]");
+    }
+
+    /// <summary>For 1-bit gray images: succeeds when <c>/Decode</c> is absent, <c>[0 1]</c> or <c>[1 0]</c>.</summary>
+    private static bool TryGetMonoDecode(PdfImageXObject image, out bool invert)
+    {
+        invert = false;
+        if (!TryGetDecode(image, components: 1, out double[] decode))
+        {
+            return true;
+        }
+
+        if (decode is [0, 1])
+        {
+            return true;
+        }
+
+        if (decode is [1, 0])
+        {
+            invert = true;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static ColorSpaceInfo ParseColorSpace(PdfObject? value, PdfDocument document, int depth, string name)
+    {
+        if (depth > MaxColorSpaceDepth)
+        {
+            throw new PdfParseException($"Image /{name}: color space nesting is too deep");
+        }
+
+        PdfObject resolved = document.Resolve(value);
+        switch (resolved)
+        {
+            case PdfName family:
+                return FromFamily(family.Value, name);
+
+            case PdfArray { Count: > 0 } array when array.TryGetName(0, out PdfName family, document):
+                return FromArray(array, family.Value, document, depth, name);
+
+            case PdfNull:
+                throw new PdfParseException($"Image /{name} has no /ColorSpace");
+
+            default:
+                throw new PdfParseException($"Image /{name} has a malformed /ColorSpace {resolved}");
+        }
+    }
+
+    private static ColorSpaceInfo FromFamily(string family, string name) => family switch
+    {
+        "DeviceGray" or "G" or "CalGray" => ColorSpaceInfo.Gray,
+        "DeviceRGB" or "RGB" or "CalRGB" => ColorSpaceInfo.Rgb,
+        "DeviceCMYK" or "CMYK" => ColorSpaceInfo.Cmyk,
+        _ => throw new PdfParseException($"Image /{name} uses the unsupported color space /{family}"),
+    };
+
+    private static ColorSpaceInfo FromArray(PdfArray array, string family, PdfDocument document, int depth, string name)
+    {
+        switch (family)
+        {
+            case "DeviceGray" or "G" or "CalGray" or "DeviceRGB" or "RGB" or "CalRGB" or "DeviceCMYK" or "CMYK":
+                return FromFamily(family, name);
+
+            case "ICCBased":
+                if (!array.TryGetStream(1, out PdfStream profile, document))
+                {
+                    throw new PdfParseException($"Image /{name}: /ICCBased color space without a profile stream");
+                }
+
+                if (profile.Dictionary.TryGetInt("N", out int n, document))
+                {
+                    return n switch
+                    {
+                        1 => ColorSpaceInfo.Gray,
+                        3 => ColorSpaceInfo.Rgb,
+                        4 => ColorSpaceInfo.Cmyk,
+                        _ => throw new PdfParseException($"Image /{name}: /ICCBased profile has an unsupported /N {n}"),
+                    };
+                }
+
+                return ParseColorSpace(profile.Dictionary.Get("Alternate"), document, depth + 1, name);
+
+            case "Indexed" or "I":
+                return ParseIndexed(array, document, depth, name);
+
+            default:
+                throw new PdfParseException($"Image /{name} uses the unsupported color space /{family}");
+        }
+    }
+
+    private static ColorSpaceInfo ParseIndexed(PdfArray array, PdfDocument document, int depth, string name)
+    {
+        if (array.Count < 4)
+        {
+            throw new PdfParseException($"Image /{name}: /Indexed color space needs [/Indexed base hival lookup]");
+        }
+
+        ColorSpaceInfo baseSpace = ParseColorSpace(array[1], document, depth + 1, name);
+        if (baseSpace.Model == ColorModel.Indexed)
+        {
+            throw new PdfParseException($"Image /{name}: the base of an /Indexed color space cannot be /Indexed");
+        }
+
+        if (!array.TryGetInt(2, out int hival, document) || hival is < 0 or > 255)
+        {
+            throw new PdfParseException($"Image /{name}: /Indexed hival must be an integer in 0..255");
+        }
+
+        byte[] lookup = array.Get(3, document) switch
+        {
+            PdfString text => text.Bytes.ToArray(),
+            PdfStream stream => DecodeLookupStream(stream, document, name),
+            PdfObject other => throw new PdfParseException($"Image /{name}: /Indexed lookup must be a string or stream, found {other}"),
+        };
+
+        int required = (hival + 1) * baseSpace.Components;
+        if (lookup.Length < required)
+        {
+            throw new PdfParseException($"Image /{name}: /Indexed lookup has {lookup.Length} bytes, {required} required");
+        }
+
+        return new ColorSpaceInfo(ColorModel.Indexed, 1, baseSpace, lookup, hival);
+    }
+
+    private static byte[] DecodeLookupStream(PdfStream stream, PdfDocument document, string name)
+    {
+        try
+        {
+            PdfDecodedStream decoded = document.DecodeStreamDetailed(stream, MaxLookupBytes);
+            return decoded.IsFullyDecoded
+                ? decoded.Data
+                : throw new PdfParseException($"Image /{name}: /Indexed lookup stream uses an image codec");
+        }
+        catch (PdfFilterException ex)
+        {
+            throw new PdfParseException($"Image /{name}: cannot decode the /Indexed lookup stream ({ex.Message})", ex);
+        }
+    }
+
+    private static PdfDecodedStream DecodeStreamData(PdfImageXObject image, long maxDecodedBytes)
+    {
+        try
+        {
+            return image.Decode((int)Math.Clamp(maxDecodedBytes, 1, Array.MaxLength));
+        }
+        catch (PdfFilterException ex)
+        {
+            throw new PdfParseException($"Image /{image.Name}: cannot decode the image stream ({ex.Message})", ex);
+        }
+    }
+
+    private static int CheckPixelBuffer(int width, int height, PixelFormat format, ImageDecodeLimits limits, string name)
+    {
+        long stride = format == PixelFormat.Mono1 ? (width + 7L) / 8 : (long)width * (format.GetBitsPerPixel() / 8);
+        return CheckBuffer(stride * height, limits, name, "pixel buffer");
+    }
+
+    private static int CheckBuffer(long bytes, ImageDecodeLimits limits, string name, string what)
+    {
+        if (bytes < 0 || bytes > limits.MaxPixelBufferBytes || bytes > Array.MaxLength)
+        {
+            throw new ImageCodecException($"PDF: image /{name} {what} of {bytes} bytes exceeds the {limits.MaxPixelBufferBytes} byte limit");
+        }
+
+        return (int)bytes;
+    }
+
+    private readonly record struct SampleLayout(int Width, int Height, int Components, int BitsPerComponent, int RowBytes);
+}
+
+/// <summary>The color models the image extractor understands.</summary>
+internal enum ColorModel
+{
+    Gray,
+    Rgb,
+    Cmyk,
+    Indexed,
+}
+
+/// <summary>A parsed image color space.</summary>
+internal sealed record ColorSpaceInfo(ColorModel Model, int Components, ColorSpaceInfo? Base = null, byte[]? Palette = null, int HiVal = 0)
+{
+    public static readonly ColorSpaceInfo Gray = new(ColorModel.Gray, 1);
+    public static readonly ColorSpaceInfo Rgb = new(ColorModel.Rgb, 3);
+    public static readonly ColorSpaceInfo Cmyk = new(ColorModel.Cmyk, 4);
+}
