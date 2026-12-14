@@ -44,7 +44,7 @@ Pure C# PDF 1.4 / 1.5+ parser, writer, image extractor, and 2D software renderer
 - **Objects (`Objects/`)** — Closed PDF object hierarchy (`PdfNull`, `PdfBoolean`, `PdfInteger`, `PdfReal`, `PdfName`, `PdfString` with full PDFDocEncoding + UTF-16BE/UTF-8 BOM, `PdfArray`, `PdfDictionary`, `PdfIndirectReference`, `PdfStream`).
 - **Parsing (`Parsing/`)** — Byte-level span `PdfLexer`, recursive-descent `PdfObjectParser`, `PdfXrefReader` (classic ASCII `xref` tables, incremental `/Prev` chains where newer entries & deletions shadow older ones, PDF 1.5+ `/XRef` streams + `/ObjStm` compressed objects, hybrid `/XRefStm`, and damaged-file `Rebuild`).
 - **Filters (`Filters/`)** — Explicit AOT-safe `PdfFilterPipeline` with `FlateDecode` (RFC 1950 Adler-32 + PNG/TIFF predictors), `ASCIIHexDecode`, `ASCII85Decode`, `LZWDecode`, `RunLengthDecode`, chained filter arrays, decode budgets, and raw passthrough for image codec filters (`DCTDecode`, `JPXDecode`, `CCITTFaxDecode`, `JBIG2Decode`).
-- **Writing (`Writing/`)** — `PdfWriter` (exact 64-bit byte offsets on seekable & non-seekable streams, strict escaping, atomic object allocation, classic `xref` + `trailer`) and `PdfDocumentBuilder` (multi-page PDFs from `RasterImage` with `/SMask` alpha for `Rgba32`, DPI-derived `MediaBox`, `/Info` metadata, and zero-recompression `/DCTDecode` JPEG passthrough via `AddJpegPage`).
+- **Writing (`Writing/`)** — `PdfWriter` (exact 64-bit byte offsets on seekable & non-seekable streams, strict escaping, atomic object allocation, classic `xref` + `trailer`) and `PdfDocumentBuilder` (multi-page PDFs from `RasterImage` with `/SMask` alpha for `Rgba32`, DPI-derived `MediaBox`, `/Info` metadata, and zero-recompression `/DCTDecode` JPEG passthrough via `AddJpegPage`). Text and vector pages (`AddTextPage`, `AddPage` with a fluent `PdfPageBuilder`: `DrawText`, word-wrapping `DrawParagraph`, `DrawLine`, `DrawRectangle`, `DrawImage`) use the PDF Standard 14 fonts (`PdfStandardFont`, Helvetica by default) with built-in Adobe AFM metrics (`PdfStandardFontMetrics.MeasureText`) and a pure C# `/WinAnsiEncoding` (Windows-1252) table, so generation is font-independent and the layout (measuring, wrapping, pagination and the written `/Widths` + `/FontDescriptor`) is byte-for-byte deterministic on Linux, Windows and macOS with **no OS font or code-page dependencies**. No font program is embedded: PDF viewers draw Standard 14 text with their own built-in or metric-compatible substitute fonts (positions follow the written widths, glyph shapes may differ slightly between viewers), and DocuNet's own renderer draws it with its built-in vector fallback font (Symbol and ZapfDingbats codes appear as their Latin fallback characters, not as symbol glyphs). Sizes must be at least `PdfPageSize.MinimumDimension` (0.001 pt) so they are never written as `0`, and a drawing call that throws leaves the page unchanged. Page sizes come from `PdfPageSize` (`Letter` default, `A4`, `Legal`, `A5`, `Tabloid`, `FromInches`, `FromMillimeters`, `Landscape()`/`Portrait()`); content streams are Flate-compressed and fonts, `/ExtGState` alpha states and ICC profiles are written once per document. All numbers are formatted with the invariant culture.
 - **Image Extraction (`Imaging/PdfImageExtractor.cs`)** — Extracts embedded Image XObjects (`/DeviceRGB`, `/DeviceGray`, `/DeviceCMYK`, `/ICCBased`, `/Indexed`, `/DCTDecode`, `/CCITTFaxDecode` Group 4, `/SMask` with `/Matte` unpremultiplication, `/Decode`, `/ImageMask`) into `RasterImage`, attaching the `/ICCBased` profile (also under `/Indexed`) when it matches the output pixel format. `PdfDocumentBuilder` writes profiled images as `[/ICCBased N 0 R]` (Flate-compressed, `/N`, `/Alternate`), embedding each distinct profile once per document (SHA-256), and the renderer color-manages Matrix/TRC `/ICCBased` images and fill/stroke colors to sRGB (falling back to the device or `/Alternate` space otherwise). `/CCITTFaxDecode` follows ISO 32000-1 Table 11: `/Columns` defaults to 1728, `/Rows` caps the decoded rows only when `/EndOfBlock` is `false` (otherwise rows decode up to `/Height` or EOFB), `/BlackIs1` and `/EncodedByteAlign` are honoured, and wrongly typed or negative parameters are rejected.
 - **2D Renderer (`Rendering/`)** — Two-pass renderer (`ProbeDevice` preserves pixel-exact lossless round-trips for single full-page image PDFs; `RasterDevice` renders full content streams):
   - 4× sub-scanline anti-aliased `ScanlineRasterizer` (nonzero `f` & even-odd `f*` fills), adaptive cubic Bézier flattening (`c`/`v`/`y`), polygon `Stroker` (line widths, caps, joins, miters, dashes), rectangular & coverage-mask `ClipRegion` (`W`/`W*`).
@@ -100,6 +100,75 @@ IReadOnlyList<RasterImage> embeddedImages = page.ExtractImages();
 
 // Render the full page (vectors + text + embedded images) at 150 DPI
 RasterImage rendered = page.Render(dpi: 150.0);
+```
+
+### Opening & Rendering Damaged PDFs (Lenient Mode)
+```csharp
+using DocuNet.Pdf;
+
+// Strict (the default) rejects files that break the specification...
+// PdfDocument strict = PdfDocument.OpenFile("damaged.pdf");
+
+// ...lenient mode recovers what it can, like a browser's PDF viewer: misplaced headers, wrong generation numbers,
+// truncated streams, orphaned pages and broken images (resource limits still apply).
+PdfDocument pdf = PdfDocument.OpenFile("damaged.pdf", PdfOpenOptions.LenientMode);
+
+// Render with diagnostics: skipped or repaired elements are reported instead of failing the page.
+PdfRenderResult result = pdf.Pages[0].RenderWithDiagnostics(new PdfRenderOptions { Dpi = 150, Lenient = true });
+foreach (string warning in result.Warnings)
+{
+    Console.WriteLine(warning);
+}
+```
+
+### ICC Profiles & Color Conversion to sRGB
+```csharp
+using DocuNet.Core.Imaging;
+using DocuNet.Imaging.Color;
+using DocuNet.Pdf;
+using DocuNet.Pdf.Writing;
+
+// Embedded profiles (PNG iCCP, JPEG APP2, TIFF tag 34675, PDF /ICCBased) are preserved on decode...
+RasterImage photo = PdfDocument.OpenFile("display-p3.pdf").Pages[0].ExtractImages()[0];
+Console.WriteLine(photo.HasIccProfile);
+
+// ...convert Matrix/TRC RGB or gray profiles to sRGB in pure C# (falls back unchanged when unsupported)...
+RasterImage srgb = IccColorConverter.ConvertToSrgb(photo);
+
+// ...or keep the profile: PdfDocumentBuilder writes it as [/ICCBased], embedding each distinct profile once.
+byte[] pdfBytes = new PdfDocumentBuilder().AddImagePage(photo).ToByteArray();
+```
+
+### Generating PDFs from Text, Shapes & Images (Cross-Platform, No Fonts Needed)
+```csharp
+using DocuNet.Core.Imaging;
+using DocuNet.Pdf.Writing;
+
+// Two Letter pages, Helvetica 12pt, 1-inch margins: works the same on Linux, Windows and macOS (and Native AOT).
+byte[] simple = new PdfDocumentBuilder()
+    .AddTextPage("Test PDF Page 1")
+    .AddTextPage("Test PDF Page 2")
+    .ToByteArray();
+
+// Full control: PDF points, origin at the bottom-left (like PdfRectangle / MediaBox).
+RasterImage logo = new(64, 64, PixelFormat.Rgba32);
+byte[] report = new PdfDocumentBuilder { Title = "Report" }
+    .AddPage(page =>
+    {
+        page.DrawText("Quarterly Report", 72, page.Height - 72, fontSize: 24, font: PdfStandardFont.HelveticaBold)
+            .DrawLine(72, page.Height - 82, page.Width - 72, page.Height - 82, lineWidth: 0.5)
+            .DrawRectangle(72, 500, 200, 80, fillColor: new RgbaColor(0, 102, 204, 64), strokeColor: RgbaColor.Black)
+            .DrawImage(logo, page.Width - 172, page.Height - 172, 100, 100); // alpha (/SMask) and ICC profile kept
+
+        // Word-wrapped text flowing down from the top; returns where it ended so you can continue below.
+        double y = page.DrawParagraph("Café — 100€ © 2026 “quoted” text wraps automatically…", 72, page.Height - 100, maxWidth: 300);
+        page.DrawParagraph("Next paragraph", 72, y - 12, 300, font: PdfStandardFont.TimesItalic);
+    }, PdfPageSize.A4)
+    .AddTextPage("Landscape notes", PdfPageSize.Letter.Landscape(), font: PdfStandardFont.Courier)
+    .AddJpegPage(File.ReadAllBytes("photo.jpg")) // text, drawn, image and JPEG pages mix freely
+    .ToByteArray();
+
+double width = PdfStandardFontMetrics.MeasureText("Hello", 12, PdfStandardFont.Helvetica); // 27.336 pt
 ```
 
 ### Building a Multi-Page PDF with Zero-Recompression JPEG Passthrough

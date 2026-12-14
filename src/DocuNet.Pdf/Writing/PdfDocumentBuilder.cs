@@ -12,11 +12,18 @@ using DocuNet.Pdf.Objects;
 namespace DocuNet.Pdf.Writing;
 
 /// <summary>
-/// Builds multi-page PDF documents in which every page shows one image at its physical size.
+/// Builds multi-page PDF documents from text (<see cref="AddTextPage"/>), drawn content (<see cref="AddPage"/>) and
+/// images shown at their physical size (<see cref="AddImagePage"/>, <see cref="AddJpegPage"/>), in any mix.
 /// </summary>
 /// <remarks>
 /// <para>
-/// Each page's <c>/MediaBox</c> is the image size in points (<c>pixels × 72 / DPI</c>), and its content stream simply
+/// Text pages and drawn pages use the <see cref="PdfStandardFont"/> fonts (Helvetica by default), which every PDF
+/// viewer provides, so no font is embedded and no OS font is needed on Linux, Windows or macOS. Their content streams
+/// are Flate-compressed, and each font, transparency state (<c>/ExtGState</c>) and ICC profile is written once per
+/// document and shared by all pages that use it.
+/// </para>
+/// <para>
+/// Each image page's <c>/MediaBox</c> is the image size in points (<c>pixels × 72 / DPI</c>), and its content stream simply
 /// paints the image over the whole page: <c>q w 0 0 h 0 0 cm /Im0 Do Q</c>.
 /// </para>
 /// <para>Pixel formats are mapped losslessly:</para>
@@ -41,7 +48,7 @@ public sealed class PdfDocumentBuilder
     /// <summary>The largest JPEG <c>APP2</c> ICC profile carried into an <c>/ICCBased</c> space (255 full chunks).</summary>
     private const int MaxJpegIccProfileBytes = 255 * JpegEncoder.MaxIccChunkBytes;
 
-    private readonly List<PageEntry> _pages = [];
+    private readonly List<IPageEntry> _pages = [];
 
     /// <summary>The document title (<c>/Title</c> in the <c>/Info</c> dictionary).</summary>
     public string? Title { get; set; }
@@ -69,27 +76,117 @@ public sealed class PdfDocumentBuilder
     public PdfDocumentBuilder AddImagePage(RasterImage image, PdfImageEncodingOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(image);
-        options ??= PdfImageEncodingOptions.Default;
-        if (options.Compression == PdfImageCompression.Jpeg && options.JpegQuality is < 1 or > 100)
+        ImageEntry entry = EncodeImage(image, options);
+        _pages.Add(new ImagePage(PageSize(image.WidthPoints), PageSize(image.HeightPoints), entry));
+        return this;
+    }
+
+    /// <summary>
+    /// Adds a page of <paramref name="size"/> (default <see cref="PdfPageSize.Letter"/>) and lets
+    /// <paramref name="draw"/> put text, lines, rectangles and images on it.
+    /// </summary>
+    /// <example>
+    /// <code>
+    /// builder.AddPage(page => page
+    ///     .DrawText("Invoice", 72, page.Height - 72, fontSize: 24, font: PdfStandardFont.HelveticaBold)
+    ///     .DrawLine(72, page.Height - 80, page.Width - 72, page.Height - 80)
+    ///     .DrawRectangle(72, 72, 200, 100, fillColor: new RgbaColor(230, 240, 255)));
+    /// </code>
+    /// </example>
+    /// <param name="draw">
+    /// Draws the page content; the page builder cannot be used after it returns. If it throws, the exception propagates,
+    /// no page is added and the page builder is closed all the same.
+    /// </param>
+    /// <param name="size">The page size (default US Letter, 612 × 792 pt).</param>
+    /// <exception cref="ArgumentException"><paramref name="size"/> is <c>default(PdfPageSize)</c>.</exception>
+    public PdfDocumentBuilder AddPage(Action<PdfPageBuilder> draw, PdfPageSize? size = null)
+    {
+        ArgumentNullException.ThrowIfNull(draw);
+
+        // The size is validated before the callback runs, so it never draws on a page that cannot be saved.
+        var page = new PdfPageBuilder(ResolveSize(size, nameof(size)));
+        try
         {
-            throw new ArgumentOutOfRangeException(nameof(options), options.JpegQuality, "JpegQuality must be between 1 and 100.");
+            draw(page);
+        }
+        finally
+        {
+            page.Close();
         }
 
-        ImageEntry entry = image.Format switch
-        {
-            PixelFormat.Rgb24 => EncodeColor(image, image, options),
-            PixelFormat.Gray8 => EncodeColor(image, image, options),
-            PixelFormat.Mono1 => EncodeFlate(image, Pixels(image), "DeviceGray", bitsPerComponent: 1, colors: 1, options),
-            PixelFormat.Rgba32 => EncodeRgba(image, options),
-            _ => throw new ArgumentException($"Unsupported pixel format {image.Format}.", nameof(image)),
-        };
+        _pages.Add(page.Complete());
+        return this;
+    }
 
-        if (image.HasIccProfile && IccProfile.IsCompatible(image.IccProfile, image.Format))
+    /// <summary>
+    /// Adds <paramref name="text"/> as a simple text page: word-wrapped between the margins and flowing from the top
+    /// margin downwards. Text that does not fit continues on further pages of the same size.
+    /// </summary>
+    /// <example>
+    /// <code>
+    /// byte[] pdf = new PdfDocumentBuilder()
+    ///     .AddTextPage("Test PDF Page 1")
+    ///     .AddTextPage("Test PDF Page 2")
+    ///     .ToByteArray();
+    /// </code>
+    /// </example>
+    /// <param name="text">The text; line breaks start new lines and blank lines are kept.</param>
+    /// <param name="size">The page size (default US Letter, 612 × 792 pt).</param>
+    /// <param name="fontSize">The font size in points (default 12).</param>
+    /// <param name="font">The font (default Helvetica, built into every PDF viewer).</param>
+    /// <param name="color">The text color (default opaque black).</param>
+    /// <param name="margin">The margin on all four sides, in points (default 72 = 1 inch).</param>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// The font size or margin is invalid, or the page height between the margins cannot fit one line of text
+    /// (<paramref name="fontSize"/>).
+    /// </exception>
+    public PdfDocumentBuilder AddTextPage(
+        string text,
+        PdfPageSize? size = null,
+        double fontSize = 12,
+        PdfStandardFont font = PdfStandardFont.Helvetica,
+        RgbaColor? color = null,
+        double margin = 72)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        PdfPageSize pageSize = ResolveSize(size, nameof(size));
+        PdfStandardFontMetrics.ValidateFontSize(fontSize, nameof(fontSize));
+        PdfStandardFontMetrics.EnsureDefined(font);
+        if (!double.IsFinite(margin) || margin < 0 || margin * 2 >= pageSize.Width || margin * 2 >= pageSize.Height)
         {
-            entry = entry with { IccProfile = image.GetIccProfileBytes() };
+            throw new ArgumentOutOfRangeException(nameof(margin), margin, "The margin must be non-negative and leave room for text on the page.");
         }
 
-        _pages.Add(new PageEntry(PageSize(image.WidthPoints), PageSize(image.HeightPoints), entry));
+        double maxWidth = pageSize.Width - (2 * margin);
+        double usableHeight = pageSize.Height - (2 * margin);
+        double descent = Math.Max(0, -PdfStandardFontMetrics.GetDescriptor(font).Descent) * fontSize / 1000.0;
+        double minLineHeight = fontSize + descent;
+        if (usableHeight < minLineHeight)
+        {
+            // The first line (including its descenders below the baseline) would extend past the bottom margin.
+            throw new ArgumentOutOfRangeException(
+                nameof(fontSize), fontSize, "The page height between the margins is too small for one line of text at this font size.");
+        }
+
+        double top = pageSize.Height - margin;
+        double lineHeight = fontSize * PdfPageBuilder.DefaultParagraphLineHeight;
+        List<string> lines = PdfPageBuilder.WrapText(text, maxWidth, fontSize, font);
+
+        // Capped in double first: a tiny font on a huge page fits more lines than an int holds.
+        double capacity = Math.Floor((usableHeight - minLineHeight) / lineHeight) + 1;
+        int linesPerPage = (int)Math.Clamp(capacity, 1, lines.Count);
+
+        // All pages are built before any is added, so a failure never leaves part of the text in the document.
+        var pages = new List<IPageEntry>((lines.Count + linesPerPage - 1) / linesPerPage);
+        for (int start = 0; start < lines.Count; start += linesPerPage)
+        {
+            var page = new PdfPageBuilder(pageSize);
+            List<string> chunk = lines.GetRange(start, Math.Min(linesPerPage, lines.Count - start));
+            page.WriteTextLines(chunk, margin, top - fontSize, fontSize, lineHeight, font, color ?? RgbaColor.Black);
+            pages.Add(page.Complete());
+        }
+
+        _pages.AddRange(pages);
         return this;
     }
 
@@ -125,7 +222,7 @@ public sealed class PdfDocumentBuilder
         byte[]? profile = JpegDecoder.ReadIccProfile(jpegBytes.Span, MaxJpegIccProfileBytes);
         PixelFormat format = info.Components == 1 ? PixelFormat.Gray8 : PixelFormat.Rgb24;
         var entry = new ImageEntry(entries, jpegBytes.ToArray(), SoftMask: null, profile is not null && IccProfile.IsCompatible(profile, format) ? profile : null);
-        _pages.Add(new PageEntry(PageSize(info.Width * 72.0 / resolvedX), PageSize(info.Height * 72.0 / resolvedY), entry));
+        _pages.Add(new ImagePage(PageSize(info.Width * 72.0 / resolvedX), PageSize(info.Height * 72.0 / resolvedY), entry));
         return this;
     }
 
@@ -144,10 +241,15 @@ public sealed class PdfDocumentBuilder
         PdfIndirectReference pagesRoot = writer.Allocate();
 
         var kids = new List<PdfObject>(_pages.Count);
-        var iccStreams = new Dictionary<string, PdfIndirectReference>(StringComparer.Ordinal);
-        foreach (PageEntry page in _pages)
+        var resources = new SharedResources();
+        foreach (IPageEntry page in _pages)
         {
-            kids.Add(WritePage(writer, page, pagesRoot, iccStreams));
+            kids.Add(page switch
+            {
+                ImagePage image => WriteImagePage(writer, image, pagesRoot, resources),
+                DrawnPage drawn => WriteDrawnPage(writer, drawn, pagesRoot, resources),
+                _ => throw new InvalidOperationException("Unknown page kind."),
+            });
         }
 
         writer.WriteObject(pagesRoot, Dict(
@@ -169,10 +271,42 @@ public sealed class PdfDocumentBuilder
         return buffer.ToArray();
     }
 
-    private static PdfIndirectReference WritePage(
-        PdfWriter writer, PageEntry page, PdfIndirectReference parent, Dictionary<string, PdfIndirectReference> iccStreams)
+    /// <summary>Returns the document as a byte array (same as <see cref="ToArray"/>).</summary>
+    public byte[] ToByteArray() => ToArray();
+
+    /// <summary>
+    /// Encodes <paramref name="image"/> as an image XObject (with <c>/SMask</c> for alpha and an ICC profile when it
+    /// matches the pixel format).
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">The JPEG quality is outside 1..100.</exception>
+    internal static ImageEntry EncodeImage(RasterImage image, PdfImageEncodingOptions? options)
     {
-        PdfIndirectReference image = WriteImage(writer, page.Image, iccStreams);
+        options ??= PdfImageEncodingOptions.Default;
+        if (options.Compression == PdfImageCompression.Jpeg && options.JpegQuality is < 1 or > 100)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), options.JpegQuality, "JpegQuality must be between 1 and 100.");
+        }
+
+        ImageEntry entry = image.Format switch
+        {
+            PixelFormat.Rgb24 => EncodeColor(image, image, options),
+            PixelFormat.Gray8 => EncodeColor(image, image, options),
+            PixelFormat.Mono1 => EncodeFlate(image, Pixels(image), "DeviceGray", bitsPerComponent: 1, colors: 1, options),
+            PixelFormat.Rgba32 => EncodeRgba(image, options),
+            _ => throw new ArgumentException($"Unsupported pixel format {image.Format}.", nameof(image)),
+        };
+
+        if (image.HasIccProfile && IccProfile.IsCompatible(image.IccProfile, image.Format))
+        {
+            entry = entry with { IccProfile = image.GetIccProfileBytes() };
+        }
+
+        return entry;
+    }
+
+    private static PdfIndirectReference WriteImagePage(PdfWriter writer, ImagePage page, PdfIndirectReference parent, SharedResources shared)
+    {
+        PdfIndirectReference image = WriteImage(writer, page.Image, shared.IccStreams);
 
         string width = PdfWriter.FormatReal(page.Width);
         string height = PdfWriter.FormatReal(page.Height);
@@ -189,6 +323,149 @@ public sealed class PdfDocumentBuilder
             ("MediaBox", new PdfArray(new PdfInteger(0), new PdfInteger(0), Number(page.Width), Number(page.Height))),
             ("Resources", resources),
             ("Contents", contents)));
+    }
+
+    /// <summary>
+    /// Writes a page drawn with <see cref="PdfPageBuilder"/>: a Flate-compressed content stream and resources whose
+    /// fonts and transparency states are shared document-wide.
+    /// </summary>
+    private static PdfIndirectReference WriteDrawnPage(PdfWriter writer, DrawnPage page, PdfIndirectReference parent, SharedResources shared)
+    {
+        var resources = new List<KeyValuePair<string, PdfObject>>();
+        if (page.Fonts.Count > 0)
+        {
+            var fonts = new List<KeyValuePair<string, PdfObject>>(page.Fonts.Count);
+            foreach (PdfStandardFont font in page.Fonts)
+            {
+                fonts.Add(new(PdfPageBuilder.FontResourceName(font), WriteFont(writer, font, shared.Fonts)));
+            }
+
+            resources.Add(new("Font", new PdfDictionary(fonts)));
+        }
+
+        if (page.ExtGStates.Count > 0)
+        {
+            var states = new List<KeyValuePair<string, PdfObject>>(page.ExtGStates.Count);
+            foreach ((string name, PdfPageBuilder.AlphaState state) in page.ExtGStates)
+            {
+                states.Add(new(name, WriteExtGState(writer, state, shared.ExtGStates)));
+            }
+
+            resources.Add(new("ExtGState", new PdfDictionary(states)));
+        }
+
+        if (page.Images.Count > 0)
+        {
+            var images = new List<KeyValuePair<string, PdfObject>>(page.Images.Count);
+            foreach ((string name, ImageEntry image) in page.Images)
+            {
+                images.Add(new(name, WriteImage(writer, image, shared.IccStreams)));
+            }
+
+            resources.Add(new("XObject", new PdfDictionary(images)));
+        }
+
+        resources.Add(new("ProcSet", new PdfArray(new PdfName("PDF"), new PdfName("Text"), new PdfName("ImageB"), new PdfName("ImageC"))));
+
+        PdfIndirectReference contents = writer.WriteObject(new PdfStream(
+            Dict(("Filter", new PdfName("FlateDecode"))),
+            ZlibCompress(page.Content, CompressionLevel.Optimal)));
+
+        double width = PageSize(page.Size.Width);
+        double height = PageSize(page.Size.Height);
+        return writer.WriteObject(Dict(
+            ("Type", new PdfName("Page")),
+            ("Parent", parent),
+            ("MediaBox", new PdfArray(new PdfInteger(0), new PdfInteger(0), Number(width), Number(height))),
+            ("Resources", new PdfDictionary(resources)),
+            ("Contents", contents)));
+    }
+
+    /// <summary>
+    /// Writes a Standard 14 font dictionary (<c>/Type1</c>, no embedded program) and its <c>/FontDescriptor</c> once per
+    /// document. Text fonts get <c>/WinAnsiEncoding</c>; every font gets its built-in <c>/Widths</c>, so all readers lay
+    /// text out identically. Because <c>/FirstChar</c>, <c>/LastChar</c> and <c>/Widths</c> are present, ISO 32000-1
+    /// Table 111 requires the <c>/FontDescriptor</c> too; it carries the Adobe AFM font-wide metrics.
+    /// </summary>
+    private static PdfIndirectReference WriteFont(PdfWriter writer, PdfStandardFont font, Dictionary<PdfStandardFont, PdfIndirectReference> written)
+    {
+        if (written.TryGetValue(font, out PdfIndirectReference? existing))
+        {
+            return existing;
+        }
+
+        bool winAnsi = PdfStandardFontMetrics.UsesWinAnsiEncoding(font);
+        int first = PdfStandardFontMetrics.FirstCode;
+        int last = winAnsi ? PdfStandardFontMetrics.LastCode : 0x7E;
+        ReadOnlySpan<short> table = PdfStandardFontMetrics.WidthTable(font);
+        var widths = new List<PdfObject>(last - first + 1);
+        for (int code = first; code <= last; code++)
+        {
+            widths.Add(new PdfInteger(table[code - first]));
+        }
+
+        string baseFont = PdfStandardFontMetrics.GetBaseFontName(font);
+        PdfIndirectReference descriptor = writer.WriteObject(FontDescriptor(baseFont, PdfStandardFontMetrics.GetDescriptor(font)));
+
+        var entries = new List<KeyValuePair<string, PdfObject>>
+        {
+            new("Type", new PdfName("Font")),
+            new("Subtype", new PdfName("Type1")),
+            new("BaseFont", new PdfName(baseFont)),
+        };
+        if (winAnsi)
+        {
+            entries.Add(new("Encoding", new PdfName("WinAnsiEncoding")));
+        }
+
+        entries.Add(new("FirstChar", new PdfInteger(first)));
+        entries.Add(new("LastChar", new PdfInteger(last)));
+        entries.Add(new("Widths", new PdfArray(widths)));
+        entries.Add(new("FontDescriptor", descriptor));
+
+        PdfIndirectReference reference = writer.WriteObject(new PdfDictionary(entries));
+        written[font] = reference;
+        return reference;
+    }
+
+    /// <summary>A <c>/FontDescriptor</c> dictionary (ISO 32000-1 Table 122) for a non-embedded Standard 14 font.</summary>
+    private static PdfDictionary FontDescriptor(string baseFont, FontDescriptorMetrics metrics) => Dict(
+        ("Type", new PdfName("FontDescriptor")),
+        ("FontName", new PdfName(baseFont)),
+        ("Flags", new PdfInteger(metrics.Flags)),
+        ("FontBBox", new PdfArray(
+            new PdfInteger(metrics.BBoxLeft), new PdfInteger(metrics.BBoxBottom), new PdfInteger(metrics.BBoxRight), new PdfInteger(metrics.BBoxTop))),
+        ("ItalicAngle", Number(metrics.ItalicAngle)),
+        ("Ascent", new PdfInteger(metrics.Ascent)),
+        ("Descent", new PdfInteger(metrics.Descent)),
+        ("CapHeight", new PdfInteger(metrics.CapHeight)),
+        ("StemV", new PdfInteger(metrics.StemV)));
+
+    /// <summary>Writes a constant-alpha <c>/ExtGState</c> once per distinct fill/stroke alpha pair.</summary>
+    private static PdfIndirectReference WriteExtGState(
+        PdfWriter writer, PdfPageBuilder.AlphaState state, Dictionary<PdfPageBuilder.AlphaState, PdfIndirectReference> written)
+    {
+        if (written.TryGetValue(state, out PdfIndirectReference? existing))
+        {
+            return existing;
+        }
+
+        var entries = new List<KeyValuePair<string, PdfObject>> { new("Type", new PdfName("ExtGState")) };
+        if (state.Fill is { } fill)
+        {
+            entries.Add(new("ca", Alpha(fill)));
+        }
+
+        if (state.Stroke is { } stroke)
+        {
+            entries.Add(new("CA", Alpha(stroke)));
+        }
+
+        PdfIndirectReference reference = writer.WriteObject(new PdfDictionary(entries));
+        written[state] = reference;
+        return reference;
+
+        static PdfObject Alpha(byte value) => new PdfReal(Math.Round(value / 255.0, 4));
     }
 
     private static PdfIndirectReference WriteImage(PdfWriter writer, ImageEntry image, Dictionary<string, PdfIndirectReference> iccStreams)
@@ -463,12 +740,46 @@ public sealed class PdfDocumentBuilder
         return new PdfDictionary(list);
     }
 
+    private static PdfPageSize ResolveSize(PdfPageSize? size, string paramName)
+    {
+        PdfPageSize resolved = size ?? PdfPageSize.Letter;
+        resolved.EnsureValid(paramName);
+        return resolved;
+    }
+
     /// <param name="Entries">The image dictionary entries (with a device <c>/ColorSpace</c>).</param>
     /// <param name="Data">The encoded samples.</param>
     /// <param name="SoftMask">The alpha channel as a soft-mask image, or null.</param>
     /// <param name="IccProfile">An ICC profile replacing the device color space with <c>/ICCBased</c>, or null.</param>
-    private sealed record ImageEntry(
+    internal sealed record ImageEntry(
         IReadOnlyList<KeyValuePair<string, PdfObject>> Entries, byte[] Data, ImageEntry? SoftMask, byte[]? IccProfile = null);
 
-    private sealed record PageEntry(double Width, double Height, ImageEntry Image);
+    /// <summary>A page of the document, written by <see cref="Save"/>.</summary>
+    internal interface IPageEntry;
+
+    /// <summary>A page showing one image over its whole area (<see cref="AddImagePage"/>, <see cref="AddJpegPage"/>).</summary>
+    private sealed record ImagePage(double Width, double Height, ImageEntry Image) : IPageEntry;
+
+    /// <summary>A page drawn with <see cref="PdfPageBuilder"/>.</summary>
+    /// <param name="Size">The page size.</param>
+    /// <param name="Content">The uncompressed content stream.</param>
+    /// <param name="Fonts">The fonts the content selects (resource names from <see cref="PdfPageBuilder.FontResourceName"/>).</param>
+    /// <param name="ExtGStates">The transparency states, by resource name.</param>
+    /// <param name="Images">The image XObjects, by resource name.</param>
+    internal sealed record DrawnPage(
+        PdfPageSize Size,
+        byte[] Content,
+        IReadOnlyList<PdfStandardFont> Fonts,
+        IReadOnlyList<(string Name, PdfPageBuilder.AlphaState State)> ExtGStates,
+        IReadOnlyList<(string Name, ImageEntry Image)> Images) : IPageEntry;
+
+    /// <summary>Objects written once per document and shared by every page that uses them.</summary>
+    private sealed class SharedResources
+    {
+        public Dictionary<string, PdfIndirectReference> IccStreams { get; } = new(StringComparer.Ordinal);
+
+        public Dictionary<PdfStandardFont, PdfIndirectReference> Fonts { get; } = [];
+
+        public Dictionary<PdfPageBuilder.AlphaState, PdfIndirectReference> ExtGStates { get; } = [];
+    }
 }
