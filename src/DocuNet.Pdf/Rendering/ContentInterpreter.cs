@@ -53,6 +53,19 @@ internal sealed partial class ContentInterpreter
 
     private IRenderDevice Device => _context.Device;
 
+    /// <summary>
+    /// Executes content made of several streams in order with one graphics state, lexing each stream on its own: a
+    /// stream that ends mid-token (an unterminated string or array) ends only that stream.
+    /// </summary>
+    /// <exception cref="ImageCodecException">The content exceeds a limit of the render budget.</exception>
+    public void Run(IReadOnlyList<byte[]> streams)
+    {
+        foreach (byte[] content in streams)
+        {
+            Run(content);
+        }
+    }
+
     /// <summary>Executes <paramref name="content"/>.</summary>
     /// <exception cref="ImageCodecException">The content exceeds a limit of the render budget.</exception>
     public void Run(byte[] content)
@@ -76,9 +89,10 @@ internal sealed partial class ContentInterpreter
                 ProcessToken(token, lexer, parser);
             }
         }
-        catch (PdfParseException)
+        catch (PdfParseException ex)
         {
             // Malformed syntax ends the stream; everything painted before it stays.
+            _context.Warnings.Add($"Malformed content ended a content stream early ({ex.Message})");
         }
     }
 
@@ -141,9 +155,9 @@ internal sealed partial class ContentInterpreter
                 ExecuteObject(op, lexer, parser);
             }
         }
-        catch (PdfFilterException)
+        catch (PdfFilterException ex) when (!ex.IsLimitExceeded)
         {
-            // A resource with an undecodable stream (e.g. a malformed filter chain) is skipped.
+            // A resource with an undecodable stream (e.g. a malformed filter chain) is skipped; a budget violation is not.
         }
     }
 
@@ -154,7 +168,7 @@ internal sealed partial class ContentInterpreter
             case ContentOperator.Save:
                 if (_stack.Count >= RenderBudget.MaxGraphicsStateDepth)
                 {
-                    throw new ImageCodecException($"PDF: graphics state nesting (q) exceeds the limit of {RenderBudget.MaxGraphicsStateDepth}");
+                    throw ImageCodecException.LimitExceeded($"PDF: graphics state nesting (q) exceeds the limit of {RenderBudget.MaxGraphicsStateDepth}");
                 }
 
                 _stack.Push(_state);
@@ -300,7 +314,7 @@ internal sealed partial class ContentInterpreter
 
         if (_path.CommandCount > RenderBudget.MaxPathSegments)
         {
-            throw new ImageCodecException($"PDF: a path has more than {RenderBudget.MaxPathSegments} segments");
+            throw ImageCodecException.LimitExceeded($"PDF: a path has more than {RenderBudget.MaxPathSegments} segments");
         }
     }
 

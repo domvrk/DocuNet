@@ -1,3 +1,4 @@
+using DocuNet.Imaging;
 using DocuNet.Pdf.Objects;
 using DocuNet.Pdf.Parsing;
 
@@ -44,14 +45,23 @@ internal sealed partial class ContentInterpreter
 
     /// <summary>
     /// Executes a form XObject (§8.10): its <c>/Matrix</c> is concatenated to the CTM, its <c>/BBox</c> clips, and its
-    /// own <c>/Resources</c> (or the caller's) are used. Too-deep nesting and self-recursion are skipped.
+    /// own <c>/Resources</c> (or the caller's) are used. A form that draws itself (a cycle) is skipped; nesting deeper
+    /// than <see cref="RenderBudget.MaxFormDepth"/> is a limit violation.
     /// </summary>
+    /// <exception cref="ImageCodecException">Forms are nested deeper than <see cref="RenderBudget.MaxFormDepth"/>.</exception>
     private void PaintForm(PdfStream form)
     {
-        if (_formDepth + 1 > RenderBudget.MaxFormDepth || !_context.ActiveForms.Add(form))
+        if (_context.ActiveForms.Contains(form))
         {
-            return;
+            return; // a direct or indirect cycle: the form is already being drawn
         }
+
+        if (_formDepth + 1 > RenderBudget.MaxFormDepth)
+        {
+            throw ImageCodecException.LimitExceeded($"PDF: form XObjects are nested deeper than the limit of {RenderBudget.MaxFormDepth}");
+        }
+
+        _context.ActiveForms.Add(form);
 
         try
         {
@@ -78,6 +88,11 @@ internal sealed partial class ContentInterpreter
 
             PdfDictionary resources = dictionary.TryGetDictionary("Resources", out PdfDictionary own, Document) ? own : _resources;
             new ContentInterpreter(_context, resources, state, _formDepth + 1).Run(content);
+        }
+        catch (ImageCodecException ex) when (_context.Warnings.Lenient && !ex.IsLimitExceeded)
+        {
+            // Lenient: a corrupt element inside the form ends just this form; what it painted before stays.
+            _context.Warnings.Add($"A form XObject was cut short by corrupt data ({ex.Message})");
         }
         finally
         {
@@ -118,7 +133,7 @@ internal sealed partial class ContentInterpreter
         }
 
         bool hasExplicitLength = entries.TryGetValue("Length", out PdfObject? lengthEntry) && lengthEntry is PdfInteger { Value: >= 0 };
-        ReadOnlyMemory<byte> data = ReadInlineImageData(lexer, ExpectedInlineLength(entries), hasExplicitLength);
+        ReadOnlyMemory<byte> data = ReadInlineImageData(lexer, ExpectedInlineLength(entries), hasExplicitLength, _context.Warnings.Lenient);
 
         entries["Subtype"] = new PdfName("Image");
         var stream = new PdfStream(new PdfDictionary(entries), data);
@@ -201,9 +216,11 @@ internal sealed partial class ContentInterpreter
 
     /// <summary>
     /// Returns the data after <c>ID</c> and moves the lexer past the <c>EI</c> that ends it. <c>EI</c> must be a whole
-    /// token preceded by whitespace; when the unfiltered length is known, the search starts after the data.
+    /// token preceded by whitespace; when the unfiltered length is known, the search starts after the data. In lenient
+    /// mode, when no <c>EI</c> follows the expected length (truncated data), the search falls back to the start of the
+    /// data so the image cannot swallow the rest of the content stream.
     /// </summary>
-    private static ReadOnlyMemory<byte> ReadInlineImageData(PdfLexer lexer, long expectedLength, bool hasExplicitLength)
+    private static ReadOnlyMemory<byte> ReadInlineImageData(PdfLexer lexer, long expectedLength, bool hasExplicitLength, bool lenient)
     {
         ReadOnlySpan<byte> data = lexer.Data.Span;
         int start = Math.Min(lexer.Position + 1, data.Length); // a single whitespace byte follows ID
@@ -227,19 +244,35 @@ internal sealed partial class ContentInterpreter
         }
 
         int searchFrom = expectedLength >= 0 && expectedLength <= data.Length - start ? start + (int)expectedLength : start;
+        int ei = FindInlineImageEnd(data, Math.Max(searchFrom, start + 1));
+        if (ei < 0 && lenient && searchFrom > start)
+        {
+            ei = FindInlineImageEnd(data, start + 1); // truncated data: EI comes before the expected end
+        }
 
-        for (int i = Math.Max(searchFrom, start + 1); i + 1 < data.Length; i++)
+        if (ei >= 0)
+        {
+            lexer.Position = ei + 2;
+            return lexer.Data[start..(ei - 1)];
+        }
+
+        lexer.Position = data.Length;
+        return lexer.Data[start..];
+    }
+
+    /// <summary>The offset of the first whitespace-preceded, delimited <c>EI</c> at or after <paramref name="from"/>; -1 if none.</summary>
+    private static int FindInlineImageEnd(ReadOnlySpan<byte> data, int from)
+    {
+        for (int i = from; i + 1 < data.Length; i++)
         {
             bool before = PdfLexer.IsWhitespace(data[i - 1]);
             bool after = i + 2 >= data.Length || !PdfLexer.IsRegular(data[i + 2]);
             if (data[i] == (byte)'E' && data[i + 1] == (byte)'I' && before && after)
             {
-                lexer.Position = i + 2;
-                return lexer.Data[start..(i - 1)];
+                return i;
             }
         }
 
-        lexer.Position = data.Length;
-        return lexer.Data[start..];
+        return -1;
     }
 }

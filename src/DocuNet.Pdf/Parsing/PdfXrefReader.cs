@@ -48,7 +48,7 @@ public static class PdfXrefReader
                 return table;
             }
         }
-        catch (Exception ex) when (ex is PdfParseException or PdfFilterException or OverflowException)
+        catch (Exception ex) when ((ex is PdfParseException or PdfFilterException or OverflowException) && !PdfFilterException.IsLimit(ex))
         {
             // Fall through to reconstruction below, preserving any newer revision entries already read.
         }
@@ -67,6 +67,29 @@ public static class PdfXrefReader
 
         MergeTrailer(partialTrailer, rebuilt.Trailer);
         return new PdfCrossReferenceTable(partialEntries, new PdfDictionary(partialTrailer), wasRebuilt: true);
+    }
+
+    /// <summary>
+    /// Reads the cross-reference chain without any reconstruction: succeeds only when every section parses and the
+    /// merged trailer names a <c>/Root</c>. Used to pick the offset basis of a file with bytes before <c>%PDF-</c>.
+    /// </summary>
+    internal static bool TryReadChain(ReadOnlyMemory<byte> data, PdfFilterPipeline filters, out PdfCrossReferenceTable table)
+    {
+        try
+        {
+            table = ReadChain(data, filters, [], new Dictionary<string, PdfObject>(StringComparer.Ordinal));
+            if (table.Trailer.ContainsKey("Root"))
+            {
+                return true;
+            }
+        }
+        catch (Exception ex) when ((ex is PdfParseException or PdfFilterException or OverflowException) && !PdfFilterException.IsLimit(ex))
+        {
+            // Not a clean chain on this basis.
+        }
+
+        table = null!;
+        return false;
     }
 
     /// <summary>Finds the byte offset stored after the last <c>startxref</c> keyword.</summary>
@@ -538,7 +561,7 @@ public static class PdfXrefReader
                         }
                     }
                 }
-                catch (Exception ex) when (ex is PdfParseException or PdfFilterException)
+                catch (Exception ex) when ((ex is PdfParseException or PdfFilterException) && !PdfFilterException.IsLimit(ex))
                 {
                     // Skip unreadable object streams (or the unreadable rest of one).
                 }

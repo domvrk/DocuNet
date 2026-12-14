@@ -42,15 +42,19 @@ internal sealed class JpegDecoder
     private double _dpiY = 72.0;
     private bool _decodedScan;
     private readonly int? _colorTransform;
+    private readonly bool _lenient;
+    private string? _recovery;
 
-    private JpegDecoder(byte[] data, ImageDecodeLimits limits, int? colorTransform)
+    private JpegDecoder(byte[] data, ImageDecodeLimits limits, int? colorTransform, bool lenient)
     {
         _data = data;
         _limits = limits;
         _colorTransform = colorTransform;
+        _lenient = lenient;
     }
 
-    public static RasterImage Decode(byte[] data, ImageDecodeLimits limits) => new JpegDecoder(data, limits, colorTransform: null).Run();
+    public static RasterImage Decode(byte[] data, ImageDecodeLimits limits) =>
+        new JpegDecoder(data, limits, colorTransform: null, lenient: false).Run();
 
     /// <summary>
     /// Decodes with an external color-transform hint for 3-component images (PDF <c>/DCTDecode /ColorTransform</c>):
@@ -58,7 +62,26 @@ internal sealed class JpegDecoder
     /// takes precedence over the hint; without either, the component ids decide (as in <see cref="Decode(byte[], ImageDecodeLimits)"/>).
     /// </summary>
     internal static RasterImage Decode(byte[] data, ImageDecodeLimits limits, int? colorTransform) =>
-        new JpegDecoder(data, limits, colorTransform).Run();
+        new JpegDecoder(data, limits, colorTransform, lenient: false).Run();
+
+    /// <summary>
+    /// Decodes like <see cref="Decode(byte[], ImageDecodeLimits, int?)"/>; with <paramref name="lenient"/> set, damaged
+    /// entropy-coded data (a truncated scan, a missing or out-of-sequence restart marker, a missing <c>EOI</c>, an
+    /// invalid Huffman code) no longer fails the image: every MCU decoded before the damage is kept and the remaining
+    /// blocks stay neutral gray.
+    /// </summary>
+    /// <remarks>
+    /// Leniency covers only the entropy-coded data. The headers (SOF, DQT, DHT, SOS) are validated as strictly as
+    /// ever, and every <see cref="ImageDecodeLimits"/> budget is enforced before anything is allocated.
+    /// </remarks>
+    /// <param name="recovery">Describes what was recovered from, or null when the data was intact.</param>
+    internal static RasterImage Decode(byte[] data, ImageDecodeLimits limits, int? colorTransform, bool lenient, out string? recovery)
+    {
+        var decoder = new JpegDecoder(data, limits, colorTransform, lenient);
+        RasterImage image = decoder.Run();
+        recovery = decoder._recovery;
+        return image;
+    }
 
     private RasterImage Run()
     {
@@ -110,18 +133,29 @@ internal sealed class JpegDecoder
 
         if (!sawEoi)
         {
-            throw new ImageCodecException("JPEG: missing EOI marker (the file is truncated)");
+            Recover("JPEG: missing EOI marker (the file is truncated)");
         }
 
         foreach (Component c in _frame.Components)
         {
             if (!c.Decoded)
             {
-                throw new ImageCodecException($"JPEG: component {c.Id} is declared in the frame but never decoded by a scan");
+                Recover($"JPEG: component {c.Id} is declared in the frame but never decoded by a scan");
             }
         }
 
         return BuildImage(_frame);
+    }
+
+    /// <summary>Strict mode: throws <paramref name="message"/>. Lenient mode: records it (the first one) and carries on.</summary>
+    private void Recover(string message)
+    {
+        if (!_lenient)
+        {
+            throw new ImageCodecException(message);
+        }
+
+        _recovery ??= message;
     }
 
     /// <summary>Advances to the next marker (skipping fill bytes and any junk) and returns its code.</summary>
@@ -332,7 +366,7 @@ internal sealed class JpegDecoder
             components[i] = new Component(c[0], h, v, c[2]);
         }
 
-        _frame = new Frame(width, height, components, baseline, _limits);
+        _frame = new Frame(width, height, components, baseline, _limits, neutralFill: _lenient);
     }
 
     private int ReadScan(ReadOnlySpan<byte> segment, int pos)
@@ -387,7 +421,26 @@ internal sealed class JpegDecoder
             throw new ImageCodecException("JPEG: an MCU may hold at most 10 blocks");
         }
 
-        int end = new ScanDecoder(frame, scan, _restartInterval, _data, pos).Run();
+        int end;
+        try
+        {
+            end = new ScanDecoder(frame, scan, _restartInterval, _data, pos).Run();
+        }
+        catch (ImageCodecException ex) when (_lenient && !ex.IsLimitExceeded)
+        {
+            // Not a single complete MCU: there is nothing to recover, and painting a uniform gray box over the page
+            // would be worse than skipping the image.
+            if (frame.CompletedMcus == 0)
+            {
+                throw new ImageCodecException($"{ex.Message}; no complete MCU could be decoded", ex);
+            }
+
+            // Damaged entropy data: keep the MCUs decoded so far (the rest stay neutral) and stop reading the file,
+            // since the position of any later marker is unknown.
+            Recover($"{ex.Message}; the image was decoded up to the damage");
+            end = _data.Length;
+        }
+
         _decodedScan = true;
         return end;
     }
@@ -469,7 +522,7 @@ internal sealed class JpegDecoder
     /// <summary>The SOF header: image size, components and MCU geometry.</summary>
     private sealed class Frame
     {
-        public Frame(int width, int height, Component[] components, bool baseline, ImageDecodeLimits limits)
+        public Frame(int width, int height, Component[] components, bool baseline, ImageDecodeLimits limits, bool neutralFill)
         {
             Baseline = baseline;
             Width = width;
@@ -497,11 +550,19 @@ internal sealed class JpegDecoder
             foreach (Component c in components)
             {
                 c.Plane = new byte[c.PlaneWidth * c.BlocksY * 8];
+                if (neutralFill)
+                {
+                    // Blocks a damaged scan never reaches stay mid-gray (Y = Cb = Cr = 128) instead of black/green.
+                    Array.Fill(c.Plane, (byte)128);
+                }
             }
         }
 
         /// <summary>True for SOF0 (baseline), false for SOF1 (extended sequential).</summary>
         public bool Baseline { get; }
+
+        /// <summary>MCUs (or, in a non-interleaved scan, blocks) fully decoded and committed to the planes, over all scans.</summary>
+        public int CompletedMcus { get; set; }
         public int Width { get; }
         public int Height { get; }
         public Component[] Components { get; }
@@ -580,33 +641,61 @@ internal sealed class JpegDecoder
                 for (int n = 0; n < total; n++)
                 {
                     HandleRestart(ref reader, n);
-                    DecodeBlock(ref reader, c, n % blocksX, n / blocksX, block);
+                    DecodeBlock(ref reader, c, block, c.Plane.AsSpan(BlockOffset(c, n % blocksX, n / blocksX)), c.PlaneWidth);
+                    _frame.CompletedMcus++;
                 }
             }
             else
             {
+                // The blocks of an MCU are decoded into a scratch buffer and committed together, so damage in the
+                // middle of an MCU never leaves a half-decoded (mixed-color) MCU behind.
+                byte[] mcu = new byte[Frame.BlocksPerMcu(_scan) * 64];
                 int total = _frame.McusX * _frame.McusY;
                 for (int n = 0; n < total; n++)
                 {
                     HandleRestart(ref reader, n);
-                    int mcuX = n % _frame.McusX;
-                    int mcuY = n / _frame.McusX;
+                    int index = 0;
                     foreach (Component c in _scan)
                     {
-                        for (int v = 0; v < c.V; v++)
+                        for (int b = 0; b < c.H * c.V; b++)
                         {
-                            for (int h = 0; h < c.H; h++)
-                            {
-                                DecodeBlock(ref reader, c, (mcuX * c.H) + h, (mcuY * c.V) + v, block);
-                            }
+                            DecodeBlock(ref reader, c, block, mcu.AsSpan(index * 64, 64), 8);
+                            index++;
                         }
                     }
+
+                    CommitMcu(mcu, n % _frame.McusX, n / _frame.McusX);
+                    _frame.CompletedMcus++;
                 }
             }
 
             reader.FinishScan();
             return reader.Position;
         }
+
+        /// <summary>Copies the scratch blocks of one fully decoded MCU into the component planes.</summary>
+        private void CommitMcu(byte[] mcu, int mcuX, int mcuY)
+        {
+            int index = 0;
+            foreach (Component c in _scan)
+            {
+                for (int v = 0; v < c.V; v++)
+                {
+                    for (int h = 0; h < c.H; h++)
+                    {
+                        int offset = BlockOffset(c, (mcuX * c.H) + h, (mcuY * c.V) + v);
+                        for (int row = 0; row < 8; row++)
+                        {
+                            mcu.AsSpan((index * 64) + (row * 8), 8).CopyTo(c.Plane.AsSpan(offset + (row * c.PlaneWidth), 8));
+                        }
+
+                        index++;
+                    }
+                }
+            }
+        }
+
+        private static int BlockOffset(Component c, int blockX, int blockY) => (blockY * 8 * c.PlaneWidth) + (blockX * 8);
 
         private void HandleRestart(ref JpegBitReader reader, int mcu)
         {
@@ -620,7 +709,7 @@ internal sealed class JpegDecoder
             }
         }
 
-        private static void DecodeBlock(ref JpegBitReader reader, Component c, int blockX, int blockY, Span<int> block)
+        private static void DecodeBlock(ref JpegBitReader reader, Component c, Span<int> block, Span<byte> output, int stride)
         {
             block.Clear();
             ushort[] quant = c.Quant!;
@@ -683,7 +772,7 @@ internal sealed class JpegDecoder
                 k++;
             }
 
-            JpegDct.Inverse(block, c.Plane.AsSpan((blockY * 8 * c.PlaneWidth) + (blockX * 8)), c.PlaneWidth);
+            JpegDct.Inverse(block, output, stride);
         }
 
         /// <summary>Multiplies in 64-bit and clamps to well past any valid 8-bit coefficient, so nothing overflows.</summary>

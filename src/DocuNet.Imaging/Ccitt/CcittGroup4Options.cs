@@ -27,4 +27,12 @@ public sealed record CcittGroup4Options
     /// The decoder always accepts streams with or without it.
     /// </summary>
     public bool EndOfBlock { get; init; } = true;
+
+    /// <summary>
+    /// Decoder only: when true, invalid or truncated coded data (a stream that ends in the middle of a row, an invalid
+    /// code) ends decoding instead of throwing. The rows decoded before the damage are kept, the damaged row and every
+    /// row after it stay white, and <see cref="CcittGroup4DecodeResult.StopReason"/> is
+    /// <see cref="CcittGroup4StopReason.CorruptData"/>. Buffer and size checks are unaffected.
+    /// </summary>
+    public bool Lenient { get; init; }
 }

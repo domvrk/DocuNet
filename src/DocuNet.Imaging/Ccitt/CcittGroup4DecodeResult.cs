@@ -11,6 +11,12 @@ public enum CcittGroup4StopReason
 
     /// <summary>The data ended on a row boundary (optionally followed by zero fill) without an EOFB marker.</summary>
     EndOfData,
+
+    /// <summary>
+    /// Lenient decoding only (<see cref="CcittGroup4Options.Lenient"/>): invalid or truncated data ended decoding; the
+    /// rows before it were kept and the rest left white.
+    /// </summary>
+    CorruptData,
 }
 
 /// <summary>The outcome of decoding a CCITT Group 4 stream.</summary>

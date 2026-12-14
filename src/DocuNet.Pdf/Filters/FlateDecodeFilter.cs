@@ -32,7 +32,7 @@ public sealed class FlateDecodeFilter : IPdfStreamFilter
 
     /// <inheritdoc />
     public byte[] Decode(ReadOnlyMemory<byte> input, PdfDictionary? decodeParms, PdfFilterContext context) =>
-        PdfPredictor.Decode(Inflate(input, context), decodeParms);
+        PdfPredictor.Decode(Inflate(input, context), decodeParms, lenient: !context.Strict);
 
     /// <summary>Inflates zlib data, or raw deflate data when the zlib header is missing.</summary>
     /// <exception cref="PdfFilterException">The data is corrupt or exceeds the output budget.</exception>
@@ -86,22 +86,6 @@ public sealed class FlateDecodeFilter : IPdfStreamFilter
     private static void VerifyZlibAdler32(ReadOnlySpan<byte> zlibInput, ReadOnlySpan<byte> decoded)
     {
         // Minimum valid zlib stream is 2-byte header + 4-byte Adler-32 trailer (+ at least 2 bytes deflate).
-        ReadOnlySpan<byte> trimmed = zlibInput;
-        while (trimmed.Length > 0 && trimmed[^1] is (byte)'\r' or (byte)'\n' or (byte)' ')
-        {
-            trimmed = trimmed[..^1];
-        }
-
-        if (trimmed.Length < 6)
-        {
-            throw new PdfFilterException("FlateDecode: zlib stream is truncated (missing Adler-32 trailer)");
-        }
-
-        uint expected = ((uint)trimmed[^4] << 24)
-            | ((uint)trimmed[^3] << 16)
-            | ((uint)trimmed[^2] << 8)
-            | trimmed[^1];
-
         const uint ModAdler = 65521;
         uint s1 = 1;
         uint s2 = 0;
@@ -112,11 +96,36 @@ public sealed class FlateDecodeFilter : IPdfStreamFilter
         }
 
         uint actual = (s2 << 16) | s1;
-        if (actual != expected)
+
+        // The exact last four bytes first: a valid checksum may itself end in a byte that looks like whitespace.
+        if (TrailerMatches(zlibInput, actual))
         {
-            throw new PdfFilterException("FlateDecode: zlib Adler-32 checksum mismatch or truncated trailer");
+            return;
         }
+
+        // Some writers count end-of-line bytes after the data in /Length; retry without them, one byte at a time
+        // (the checksum itself may end in such a byte, so trimming greedily could cut into it).
+        ReadOnlySpan<byte> trimmed = zlibInput;
+        while (trimmed.Length > 0 && trimmed[^1] is (byte)'\r' or (byte)'\n' or (byte)' ')
+        {
+            trimmed = trimmed[..^1];
+            if (TrailerMatches(trimmed, actual))
+            {
+                return;
+            }
+        }
+
+        if (trimmed.Length < 6)
+        {
+            throw new PdfFilterException("FlateDecode: zlib stream is truncated (missing Adler-32 trailer)");
+        }
+
+        throw new PdfFilterException("FlateDecode: zlib Adler-32 checksum mismatch or truncated trailer");
     }
+
+    private static bool TrailerMatches(ReadOnlySpan<byte> zlibInput, uint adler32) =>
+        zlibInput.Length >= 6
+        && (((uint)zlibInput[^4] << 24) | ((uint)zlibInput[^3] << 16) | ((uint)zlibInput[^2] << 8) | zlibInput[^1]) == adler32;
 
     /// <summary>
     /// True if the data starts with a valid zlib header (RFC 1950): compression method 8 (deflate), a window of at

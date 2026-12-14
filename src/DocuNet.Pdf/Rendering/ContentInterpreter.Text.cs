@@ -106,7 +106,7 @@ internal sealed partial class ContentInterpreter
             _textClipPoints += polygon.Count;
             if (_textClipPoints > RenderBudget.MaxPathSegments)
             {
-                throw new ImageCodecException($"PDF: a text clip has more than {RenderBudget.MaxPathSegments} points");
+                throw ImageCodecException.LimitExceeded($"PDF: a text clip has more than {RenderBudget.MaxPathSegments} points");
             }
 
             _textClip.Add(polygon.Transform(glyphToPage));

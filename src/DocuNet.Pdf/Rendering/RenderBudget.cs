@@ -49,7 +49,7 @@ internal sealed class RenderBudget
     {
         if (++_operators > MaxOperators)
         {
-            throw new ImageCodecException($"PDF: the page executes more than {MaxOperators} content operators");
+            throw ImageCodecException.LimitExceeded($"PDF: the page executes more than {MaxOperators} content operators");
         }
     }
 
@@ -59,7 +59,7 @@ internal sealed class RenderBudget
     {
         if (++_imageDraws > MaxImageDraws)
         {
-            throw new ImageCodecException($"PDF: the page draws more than {MaxImageDraws} images");
+            throw ImageCodecException.LimitExceeded($"PDF: the page draws more than {MaxImageDraws} images");
         }
     }
 
@@ -70,7 +70,7 @@ internal sealed class RenderBudget
         _work += Math.Max(0, units);
         if (_work > MaxWork)
         {
-            throw new ImageCodecException($"PDF: cumulative page render work exceeds the {MaxWork} unit budget");
+            throw ImageCodecException.LimitExceeded($"PDF: cumulative page render work exceeds the {MaxWork} unit budget");
         }
     }
 
@@ -82,7 +82,7 @@ internal sealed class RenderBudget
         _allocated += bytes;
         if (_allocated > Limits.MaxTotalPixelBytes)
         {
-            throw new ImageCodecException($"PDF: the buffers of one page render exceed the {Limits.MaxTotalPixelBytes} byte total limit");
+            throw ImageCodecException.LimitExceeded($"PDF: the buffers of one page render exceed the {Limits.MaxTotalPixelBytes} byte total limit");
         }
     }
 
@@ -92,7 +92,7 @@ internal sealed class RenderBudget
     {
         if (bytes < 0 || bytes > limits.MaxPixelBufferBytes || bytes > Array.MaxLength)
         {
-            throw new ImageCodecException($"PDF: rendered page buffer of {bytes} bytes exceeds the {limits.MaxPixelBufferBytes} byte limit");
+            throw ImageCodecException.LimitExceeded($"PDF: rendered page buffer of {bytes} bytes exceeds the {limits.MaxPixelBufferBytes} byte limit");
         }
     }
 }

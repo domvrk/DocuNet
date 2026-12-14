@@ -18,7 +18,8 @@ public sealed class PdfImageExtractorLimitsTests
         // 4x4 gray needs 16 bytes; 1 MiB of decompressed data is rejected instead of being inflated and ignored.
         var header = ImageHeader(4, 4, N("DeviceGray"), 8);
         header.Add(("Filter", N("FlateDecode")));
-        PdfParseException ex = Assert.Throws<PdfParseException>(() => Extract(header, TestHelpers.ZlibCompress(new byte[1 << 20])));
+        ImageCodecException ex = Assert.Throws<ImageCodecException>(() => Extract(header, TestHelpers.ZlibCompress(new byte[1 << 20])));
+        Assert.True(ex.IsLimitExceeded);
         Assert.Contains("exceeds", ex.Message, StringComparison.Ordinal);
 
         // The exact data (and a little trailing slack) is fine.

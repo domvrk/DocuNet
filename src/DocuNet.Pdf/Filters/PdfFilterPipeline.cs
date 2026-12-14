@@ -41,6 +41,7 @@ public sealed class PdfFilterPipeline
 
     private readonly FrozenDictionary<string, IPdfStreamFilter> _filters;
     private readonly int _maxDecodedStreamBytes = DefaultMaxDecodedStreamBytes;
+    private readonly bool _hasExplicitBudget;
 
     /// <summary>Creates a pipeline from an explicit set of filters.</summary>
     public PdfFilterPipeline(IEnumerable<IPdfStreamFilter> filters)
@@ -63,6 +64,11 @@ public sealed class PdfFilterPipeline
     /// The largest number of bytes any single filter step may produce for one stream (default 64 MiB). Exceeding it
     /// throws <see cref="PdfFilterException"/>, which protects against decompression bombs.
     /// </summary>
+    /// <remarks>
+    /// When set explicitly, it is a hard cap for every stream of the document: image, palette, font and form streams
+    /// decoded with their own (size-derived) budget never exceed it. Left at the default, an image's own budget, which
+    /// is bounded by <see cref="DocuNet.Imaging.ImageDecodeLimits.MaxPixelBufferBytes"/>, may go beyond 64 MiB.
+    /// </remarks>
     public int MaxDecodedStreamBytes
     {
         get => _maxDecodedStreamBytes;
@@ -70,6 +76,7 @@ public sealed class PdfFilterPipeline
         {
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(value);
             _maxDecodedStreamBytes = value;
+            _hasExplicitBudget = true;
         }
     }
 
@@ -137,10 +144,22 @@ public sealed class PdfFilterPipeline
         return Decode(stream.RawData, GetFilters(stream.Dictionary, resolver), strict: false, maxDecodedBytes);
     }
 
+    /// <summary>
+    /// Like <see cref="Decode(PdfStream, IPdfObjectResolver?, int)"/>, but rejects damaged data instead of keeping a
+    /// partial result (lenient readers use it to detect, and report, damage they then recover from).
+    /// </summary>
+    internal PdfDecodedStream DecodeStrictly(PdfStream stream, IPdfObjectResolver? resolver, int maxDecodedBytes)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        return Decode(stream.RawData, GetFilters(stream.Dictionary, resolver), strict: true, maxDecodedBytes);
+    }
+
     private PdfDecodedStream Decode(ReadOnlyMemory<byte> data, IReadOnlyList<PdfFilterStep> filters, bool strict, int maxDecodedBytes)
     {
         ArgumentNullException.ThrowIfNull(filters);
-        var context = new PdfFilterContext(maxDecodedBytes, strict);
+
+        // A caller-chosen budget may only tighten an explicitly configured document-wide cap, never widen it.
+        var context = new PdfFilterContext(_hasExplicitBudget ? Math.Min(maxDecodedBytes, _maxDecodedStreamBytes) : maxDecodedBytes, strict);
         ReadOnlyMemory<byte> current = data;
         byte[]? decoded = null; // the latest filter output, reused to avoid a final copy
 

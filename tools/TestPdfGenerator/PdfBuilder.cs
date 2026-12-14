@@ -13,6 +13,7 @@ internal sealed class PdfBuilder
 {
     private readonly MemoryStream _buffer = new();
     private readonly List<long> _offsets = new(); // 0-indexed: index i corresponds to object (i + 1)
+    private readonly Dictionary<int, int> _generations = new(); // non-zero generation numbers by object id
 
     public PdfBuilder(string version = "1.4", bool includeBinaryComment = true)
     {
@@ -62,6 +63,25 @@ internal sealed class PdfBuilder
         WriteAscii("\nendstream\nendobj\n");
     }
 
+    /// <summary>Writes a stream object with an explicit generation number and a (possibly wrong) declared /Length.</summary>
+    public void WriteRawStreamObject(int id, string dictionaryEntries, byte[] streamBytes, int generation = 0, long? declaredLength = null)
+    {
+        _offsets[id - 1] = _buffer.Position;
+        if (generation != 0)
+        {
+            _generations[id] = generation;
+        }
+
+        long length = declaredLength ?? streamBytes.Length;
+        string entries = string.IsNullOrWhiteSpace(dictionaryEntries) ? $"/Length {length}" : $"{dictionaryEntries} /Length {length}";
+        WriteAscii($"{id} {generation} obj\n<< {entries} >>\nstream\n");
+        _buffer.Write(streamBytes);
+        WriteAscii("\nendstream\nendobj\n");
+    }
+
+    /// <summary>The bytes written so far, without any xref table or trailer (a file truncated after its objects).</summary>
+    public byte[] ToArrayWithoutXref() => _buffer.ToArray();
+
     /// <summary>
     /// Finalizes a classic PDF 1.4 file with an ASCII xref table and trailer dictionary.
     /// </summary>
@@ -73,15 +93,17 @@ internal sealed class PdfBuilder
         WriteAscii($"xref\n0 {totalObjects}\n");
         WriteAscii("0000000000 65535 f \n"); // Object 0 is always free
 
-        foreach (long offset in _offsets)
+        for (int index = 0; index < _offsets.Count; index++)
         {
+            long offset = _offsets[index];
             if (offset < 0)
             {
                 WriteAscii("0000000000 65535 f \n");
             }
             else
             {
-                WriteAscii(string.Create(CultureInfo.InvariantCulture, $"{offset:D10} 00000 n \n"));
+                int generation = _generations.GetValueOrDefault(index + 1);
+                WriteAscii(string.Create(CultureInfo.InvariantCulture, $"{offset:D10} {generation:D5} n \n"));
             }
         }
 

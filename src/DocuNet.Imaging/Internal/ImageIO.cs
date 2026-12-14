@@ -18,7 +18,7 @@ internal static class ImageIO
             long remaining = input.Length - input.Position;
             if (remaining > limits.MaxInputBytes)
             {
-                throw new ImageCodecException($"{format}: input of {remaining} bytes exceeds the {limits.MaxInputBytes} byte limit");
+                throw ImageCodecException.LimitExceeded($"{format}: input of {remaining} bytes exceeds the {limits.MaxInputBytes} byte limit");
             }
         }
 
@@ -29,7 +29,7 @@ internal static class ImageIO
         {
             if (buffer.Length + read > limits.MaxInputBytes)
             {
-                throw new ImageCodecException($"{format}: input exceeds the {limits.MaxInputBytes} byte limit");
+                throw ImageCodecException.LimitExceeded($"{format}: input exceeds the {limits.MaxInputBytes} byte limit");
             }
 
             buffer.Write(chunk, 0, read);
@@ -48,7 +48,7 @@ internal static class ImageIO
 
         if (width > limits.MaxWidth || height > limits.MaxHeight)
         {
-            throw new ImageCodecException(
+            throw ImageCodecException.LimitExceeded(
                 $"{format}: image size {width}x{height} exceeds the {limits.MaxWidth}x{limits.MaxHeight} limit");
         }
     }
@@ -58,7 +58,7 @@ internal static class ImageIO
     {
         if (bytes < 0 || bytes > limits.MaxPixelBufferBytes || bytes > Array.MaxLength)
         {
-            throw new ImageCodecException($"{format}: {what} of {bytes} bytes exceeds the {limits.MaxPixelBufferBytes} byte limit");
+            throw ImageCodecException.LimitExceeded($"{format}: {what} of {bytes} bytes exceeds the {limits.MaxPixelBufferBytes} byte limit");
         }
 
         return (int)bytes;

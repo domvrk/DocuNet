@@ -1,28 +1,49 @@
 using System.Text;
 using TestPdfGenerator;
 
-string outputDir = args.Length > 0
-    ? Path.GetFullPath(args[0])
-    : Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "test-data", "pdfs"));
+// Usage: TestPdfGenerator [<output-dir>] [--corrupt <corrupt-output-dir>]
+// With no arguments, writes the valid fixtures to test-data/pdfs and the damaged ones to test-data/pdfs-corrupt.
+string testData = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "test-data"));
+string outputDir = Path.Combine(testData, "pdfs");
+string corruptDir = Path.Combine(testData, "pdfs-corrupt");
+int corruptFlag = Array.IndexOf(args, "--corrupt");
+if (corruptFlag >= 0 && corruptFlag + 1 < args.Length)
+{
+    corruptDir = Path.GetFullPath(args[corruptFlag + 1]);
+}
+
+if (args.Length > 0 && corruptFlag != 0)
+{
+    outputDir = Path.GetFullPath(args[0]);
+}
 
 Directory.CreateDirectory(outputDir);
 
-WriteFixture("01-minimal-uncompressed.pdf", BuildMinimalUncompressed());
-WriteFixture("02-flate-compressed-stream.pdf", BuildFlateCompressed());
-WriteFixture("03-chained-stream-filters.pdf", BuildChainedStreamFilters());
-WriteFixture("04-multipage-text-and-state.pdf", BuildMultiPageTextAndState());
-WriteFixture("05-embedded-images.pdf", BuildEmbeddedImages());
-WriteFixture("06-incremental-update.pdf", BuildIncrementalUpdate());
-WriteFixture("07-xref-stream-pdf15.pdf", BuildXrefStreamPdf15());
-
+WriteFixture(outputDir, "01-minimal-uncompressed.pdf", BuildMinimalUncompressed());
+WriteFixture(outputDir, "02-flate-compressed-stream.pdf", BuildFlateCompressed());
+WriteFixture(outputDir, "03-chained-stream-filters.pdf", BuildChainedStreamFilters());
+WriteFixture(outputDir, "04-multipage-text-and-state.pdf", BuildMultiPageTextAndState());
+WriteFixture(outputDir, "05-embedded-images.pdf", BuildEmbeddedImages());
+WriteFixture(outputDir, "06-incremental-update.pdf", BuildIncrementalUpdate());
+WriteFixture(outputDir, "07-xref-stream-pdf15.pdf", BuildXrefStreamPdf15());
 Console.WriteLine($"Generated 7 test PDFs in: {outputDir}");
+
+Directory.CreateDirectory(corruptDir);
+int corruptCount = 0;
+foreach ((string fileName, byte[] bytes) in CorruptFixtures.All())
+{
+    WriteFixture(corruptDir, fileName, bytes);
+    corruptCount++;
+}
+
+Console.WriteLine($"Generated {corruptCount} corrupted test PDFs in: {corruptDir}");
 return;
 
-void WriteFixture(string fileName, byte[] bytes)
+static void WriteFixture(string directory, string fileName, byte[] bytes)
 {
-    string path = Path.Combine(outputDir, fileName);
+    string path = Path.Combine(directory, fileName);
     File.WriteAllBytes(path, bytes);
-    Console.WriteLine($"  {fileName,-36} {bytes.Length,6:N0} bytes");
+    Console.WriteLine($"  {fileName,-50} {bytes.Length,6:N0} bytes");
 }
 
 // -----------------------------------------------------------------------------

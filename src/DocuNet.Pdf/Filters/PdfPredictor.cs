@@ -27,7 +27,13 @@ public static class PdfPredictor
 
     /// <summary>Applies the predictor described by <paramref name="decodeParms"/>, or returns <paramref name="data"/> unchanged.</summary>
     /// <exception cref="PdfFilterException">The parameters are invalid or the data does not fit them.</exception>
-    public static byte[] Decode(byte[] data, PdfDictionary? decodeParms)
+    public static byte[] Decode(byte[] data, PdfDictionary? decodeParms) => Decode(data, decodeParms, lenient: false);
+
+    /// <summary>
+    /// Like <see cref="Decode(byte[], PdfDictionary?)"/>; with <paramref name="lenient"/> set, PNG-predicted data that
+    /// ends with an incomplete row (a truncated stream) yields its complete rows instead of failing.
+    /// </summary>
+    internal static byte[] Decode(byte[] data, PdfDictionary? decodeParms, bool lenient)
     {
         ArgumentNullException.ThrowIfNull(data);
         if (decodeParms is null || !decodeParms.TryGetInt("Predictor", out int predictor) || predictor <= 1)
@@ -42,7 +48,7 @@ public static class PdfPredictor
         return predictor switch
         {
             2 => DecodeTiff(data, colors, bitsPerComponent, columns),
-            >= 10 and <= 15 => DecodePng(data, colors, bitsPerComponent, columns),
+            >= 10 and <= 15 => DecodePng(data, colors, bitsPerComponent, columns, lenient),
             _ => throw new PdfFilterException($"Unsupported /Predictor {predictor}"),
         };
     }
@@ -51,7 +57,11 @@ public static class PdfPredictor
     /// <exception cref="PdfFilterException">
     /// The parameters are invalid, the input ends with an incomplete row, or a row has an unknown filter type.
     /// </exception>
-    public static byte[] DecodePng(ReadOnlySpan<byte> data, int colors, int bitsPerComponent, int columns)
+    public static byte[] DecodePng(ReadOnlySpan<byte> data, int colors, int bitsPerComponent, int columns) =>
+        DecodePng(data, colors, bitsPerComponent, columns, lenient: false);
+
+    /// <summary>Like <see cref="DecodePng(ReadOnlySpan{byte}, int, int, int)"/>; when lenient, an incomplete last row is dropped.</summary>
+    internal static byte[] DecodePng(ReadOnlySpan<byte> data, int colors, int bitsPerComponent, int columns, bool lenient)
     {
         int rowLength = GetRowLength(colors, bitsPerComponent, columns);
         if (data.IsEmpty)
@@ -63,7 +73,17 @@ public static class PdfPredictor
         int stride = rowLength + 1;
         if (rowLength >= data.Length || data.Length % stride != 0)
         {
-            throw new PdfFilterException($"PNG predictor: {data.Length} bytes is not a whole number of {stride}-byte rows");
+            if (!lenient)
+            {
+                throw new PdfFilterException($"PNG predictor: {data.Length} bytes is not a whole number of {stride}-byte rows");
+            }
+
+            // Lenient (truncated data): decode the complete rows; the caller pads what is missing.
+            data = data[..(data.Length / stride * stride)];
+            if (data.IsEmpty)
+            {
+                return [];
+            }
         }
 
         int bytesPerPixel = Math.Max(1, (colors * bitsPerComponent + 7) / 8);

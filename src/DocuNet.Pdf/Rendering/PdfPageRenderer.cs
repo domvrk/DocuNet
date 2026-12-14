@@ -43,7 +43,13 @@ internal static class PdfPageRenderer
     /// The output, an image, the content or the amount of drawing work exceeds <paramref name="limits"/> or the render
     /// budget, or embedded JPEG data is corrupt.
     /// </exception>
-    public static RasterImage Render(PdfPage page, double dpi, ImageDecodeLimits limits)
+    public static RasterImage Render(PdfPage page, double dpi, ImageDecodeLimits limits) => Render(page, dpi, limits, PdfWarnings.Strict);
+
+    /// <summary>
+    /// Renders <paramref name="page"/>; in lenient mode (<paramref name="warnings"/>) corrupt elements are skipped and
+    /// recorded instead of failing the page. Limit violations throw in every mode.
+    /// </summary>
+    public static RasterImage Render(PdfPage page, double dpi, ImageDecodeLimits limits, PdfWarnings warnings)
     {
         ArgumentNullException.ThrowIfNull(page);
         ArgumentNullException.ThrowIfNull(limits);
@@ -52,11 +58,24 @@ internal static class PdfPageRenderer
             throw new ArgumentOutOfRangeException(nameof(dpi), dpi, "DPI must be a positive, finite number.");
         }
 
+        try
+        {
+            return RenderCore(page, dpi, limits, warnings);
+        }
+        catch (PdfFilterException ex) when (ex.IsLimitExceeded)
+        {
+            // A font, color space, form or image stream over its decode budget: a limit violation in every mode.
+            throw ex.ToLimitException($"a stream on page {page.Index + 1} exceeds its decode budget");
+        }
+    }
+
+    private static RasterImage RenderCore(PdfPage page, double dpi, ImageDecodeLimits limits, PdfWarnings warnings)
+    {
         PdfRectangle box = VisibleBox(page);
-        byte[] content = DecodeContent(page);
+        IReadOnlyList<byte[]> content = DecodeContent(page, warnings);
 
         // Fonts and form XObject contents parsed by the probe pass are reused by the composite pass.
-        var cache = new RenderCache(page.Document);
+        var cache = new RenderCache(page.Document, warnings);
         RasterImage? native = TryRenderNative(page, content, box, limits, Math.Max(1L, limits.MaxPixelBufferBytes / 3), cache);
         RasterImage unrotated;
         if (native is not null)
@@ -76,12 +95,18 @@ internal static class PdfPageRenderer
     private static bool IsUsable(PdfRectangle box) =>
         double.IsFinite(box.Width) && double.IsFinite(box.Height) && box.Width > 0 && box.Height > 0;
 
-    /// <summary>The decoded page content; empty for unparsable content, an exception for content over its budget.</summary>
-    private static byte[] DecodeContent(PdfPage page)
+    /// <summary>
+    /// The decoded page content: one part per content stream in lenient mode (each lexed on its own, sharing the
+    /// graphics state), the streams joined into one part in strict mode. Empty for unparsable content, an exception
+    /// for content over its budget.
+    /// </summary>
+    private static IReadOnlyList<byte[]> DecodeContent(PdfPage page, PdfWarnings warnings)
     {
         try
         {
-            return page.GetDecodedContentBytes(page.Document.MaxDecodedStreamBytes);
+            return warnings.Lenient
+                ? page.GetDecodedContentSegments(page.Document.MaxDecodedStreamBytes, warnings)
+                : [page.GetDecodedContentBytes(page.Document.MaxDecodedStreamBytes, warnings)];
         }
         catch (PdfParseException)
         {
@@ -89,7 +114,10 @@ internal static class PdfPageRenderer
         }
         catch (PdfFilterException ex)
         {
-            throw new ImageCodecException($"PDF: the content of page {page.Index + 1} cannot be decoded: {ex.Message}", ex);
+            throw new ImageCodecException($"PDF: the content of page {page.Index + 1} cannot be decoded: {ex.Message}", ex)
+            {
+                IsLimitExceeded = ex.IsLimitExceeded,
+            };
         }
     }
 
@@ -100,7 +128,7 @@ internal static class PdfPageRenderer
         double heightPx = Math.Round(box.Height * scale);
         if (widthPx > limits.MaxWidth || heightPx > limits.MaxHeight)
         {
-            throw new ImageCodecException(
+            throw ImageCodecException.LimitExceeded(
                 $"PDF: a page of {box.Width}x{box.Height} points at {dpi} DPI exceeds the {limits.MaxWidth}x{limits.MaxHeight} pixel limit");
         }
 
@@ -113,7 +141,7 @@ internal static class PdfPageRenderer
     /// </summary>
     private static RasterImage? TryRenderNative(
         PdfPage page,
-        byte[] content,
+        IReadOnlyList<byte[]> content,
         PdfRectangle box,
         ImageDecodeLimits limits,
         long canvasPixels,
@@ -136,15 +164,43 @@ internal static class PdfPageRenderer
             return null;
         }
 
+        // Cap single-image decoding at MaxTotalPixelBytes so the native path never allocates past the total budget.
+        ImageDecodeLimits nativeLimits = limits.MaxTotalPixelBytes < limits.MaxPixelBufferBytes
+            ? limits with { MaxPixelBufferBytes = limits.MaxTotalPixelBytes }
+            : limits;
+
+        RasterImage decoded;
         try
         {
-            return Native(draw.Image.ToRasterImage(limits), box);
+            decoded = PdfImageExtractor.DecodeImage(draw.Image, nativeLimits, cache.Warnings);
         }
-        catch (Exception ex) when (ex is PdfParseException or PdfFilterException)
+        catch (Exception ex) when (IsSkippable(ex, cache.Warnings))
         {
-            return null; // the composite renderer skips the malformed image
+            return null; // the composite renderer skips (and reports) the malformed image
         }
+
+        // The native output is the page's whole pixel output: it must fit the total budget, not just one buffer.
+        long outputBytes = (long)decoded.Stride * decoded.Height;
+        if (outputBytes > limits.MaxTotalPixelBytes)
+        {
+            throw ImageCodecException.LimitExceeded(
+                $"PDF: the {decoded.Width}x{decoded.Height} page image of {outputBytes} bytes exceeds the {limits.MaxTotalPixelBytes} byte total pixel limit");
+        }
+
+        return Native(decoded, box);
     }
+
+    /// <summary>
+    /// True for an error that skips just the element that raised it: malformed syntax or stream data in any mode, and
+    /// corrupt image data in lenient mode. A limit violation is never skippable.
+    /// </summary>
+    public static bool IsSkippable(Exception ex, PdfWarnings warnings) => ex switch
+    {
+        PdfParseException => true,
+        PdfFilterException filter => !filter.IsLimitExceeded,
+        ImageCodecException codec => warnings.Lenient && !codec.IsLimitExceeded,
+        _ => false,
+    };
 
     /// <summary>True when the image's unit square maps exactly (upright, unflipped) onto <paramref name="box"/>.</summary>
     private static bool CoversBox(PdfMatrix m, PdfRectangle box) =>
@@ -158,7 +214,7 @@ internal static class PdfPageRenderer
 
     private static RasterImage Composite(
         PdfPage page,
-        byte[] content,
+        IReadOnlyList<byte[]> content,
         PdfRectangle box,
         double scale,
         int width,
@@ -177,7 +233,7 @@ internal static class PdfPageRenderer
 
         // Page space (points, y up) → canvas pixels (y down), with the visible box's top-left corner at the origin.
         var pageToDevice = new PdfMatrix(scale, 0, 0, -scale, -box.Left * scale, box.Top * scale);
-        var device = new RasterDevice(canvas, pageToDevice, budget);
+        var device = new RasterDevice(canvas, pageToDevice, budget, cache.Warnings);
         var context = new RenderContext(cache, device, budget);
         var state = new GraphicsState { Clip = device.FullClip };
         new ContentInterpreter(context, page.Resources, state, formDepth: 0).Run(content);
@@ -198,7 +254,7 @@ internal static class PdfPageRenderer
         int height = swap ? image.Width : image.Height;
         if (width > limits.MaxWidth || height > limits.MaxHeight)
         {
-            throw new ImageCodecException($"PDF: rotated page size {width}x{height} exceeds the {limits.MaxWidth}x{limits.MaxHeight} limit");
+            throw ImageCodecException.LimitExceeded($"PDF: rotated page size {width}x{height} exceeds the {limits.MaxWidth}x{limits.MaxHeight} limit");
         }
 
         // Packed formats can grow when rotated (an 8x1 Mono1 image is 1 byte, its 1x8 rotation 8 bytes), and both
@@ -207,7 +263,7 @@ internal static class PdfPageRenderer
         RenderBudget.CheckBuffer(rotatedBytes, limits);
         if ((long)image.ReadOnlyData.Length + rotatedBytes > limits.MaxTotalPixelBytes)
         {
-            throw new ImageCodecException(
+            throw ImageCodecException.LimitExceeded(
                 $"PDF: rotating a {image.Width}x{image.Height} image exceeds the {limits.MaxTotalPixelBytes} byte total pixel limit");
         }
 

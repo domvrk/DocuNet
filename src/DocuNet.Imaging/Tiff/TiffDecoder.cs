@@ -89,7 +89,7 @@ internal sealed class TiffDecoder
             totalBytes += pixelBytes;
             if (totalBytes > limits.MaxTotalPixelBytes)
             {
-                throw new ImageCodecException($"TIFF: decoded pages exceed the {limits.MaxTotalPixelBytes} byte document limit");
+                throw ImageCodecException.LimitExceeded($"TIFF: decoded pages exceed the {limits.MaxTotalPixelBytes} byte document limit");
             }
 
             pages.Add(DocumentPage.FromRaster(decoder.DecodePage(ifd, page, pixelBytes)));
@@ -106,7 +106,7 @@ internal sealed class TiffDecoder
         {
             if (offsets.Count >= _limits.MaxPages)
             {
-                throw new ImageCodecException($"TIFF: more than {_limits.MaxPages} pages");
+                throw ImageCodecException.LimitExceeded($"TIFF: more than {_limits.MaxPages} pages");
             }
 
             if (offset + 2 > _data.Length)

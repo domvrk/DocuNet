@@ -46,11 +46,25 @@ public static class PdfImageExtractor
     /// <summary>Decodes <paramref name="image"/> into a <see cref="RasterImage"/>.</summary>
     /// <exception cref="PdfParseException">The image is malformed or uses an unsupported color space or codec.</exception>
     /// <exception cref="ImageCodecException">The image exceeds <paramref name="limits"/> or its JPEG data is corrupt.</exception>
+    /// <remarks>In a lenient document (<see cref="PdfDocument.IsLenient"/>) damaged image data is repaired where possible.</remarks>
     public static RasterImage ToRasterImage(PdfImageXObject image, ImageDecodeLimits? limits = null)
     {
         ArgumentNullException.ThrowIfNull(image);
-        return Decode(image, limits ?? ImageDecodeLimits.Default, allowSoftMask: true);
+        return DecodeImage(image, limits ?? ImageDecodeLimits.Default, ForDocument(image.Document));
     }
+
+    /// <summary>
+    /// Decodes <paramref name="image"/>; in lenient mode (<paramref name="warnings"/>) damaged data is repaired where
+    /// possible and each repair is recorded: truncated JPEG or fax data keeps the part decoded before the damage,
+    /// short sample data is zero-padded, a missing fax <c>/Columns</c> defaults to <c>/Width</c>, and a broken
+    /// <c>/SMask</c> or <c>/Matte</c> is dropped. Limits are enforced in every mode.
+    /// </summary>
+    internal static RasterImage DecodeImage(PdfImageXObject image, ImageDecodeLimits limits, PdfWarnings warnings) =>
+        Decode(image, limits, allowSoftMask: true, warnings);
+
+    /// <summary>Silent lenient recovery for a lenient document, strict otherwise.</summary>
+    private static PdfWarnings ForDocument(PdfDocument document) =>
+        document.IsLenient ? new PdfWarnings(lenient: true, maxWarnings: 0) : PdfWarnings.Strict;
 
     /// <summary>Decodes every image XObject on <paramref name="page"/>, in resource-dictionary order.</summary>
     /// <exception cref="PdfParseException">An image is malformed or unsupported.</exception>
@@ -58,6 +72,12 @@ public static class PdfImageExtractor
     public static IReadOnlyList<RasterImage> ExtractImages(PdfPage page, ImageDecodeLimits? limits = null)
     {
         ArgumentNullException.ThrowIfNull(page);
+        return ExtractImages(page, limits, ForDocument(page.Document));
+    }
+
+    /// <summary>Like <see cref="ExtractImages(PdfPage, ImageDecodeLimits?)"/>, recovering damaged images in lenient mode.</summary>
+    internal static IReadOnlyList<RasterImage> ExtractImages(PdfPage page, ImageDecodeLimits? limits, PdfWarnings warnings)
+    {
         limits ??= ImageDecodeLimits.Default;
 
         var images = new List<RasterImage>();
@@ -68,15 +88,15 @@ public static class PdfImageExtractor
             long remaining = limits.MaxTotalPixelBytes - total;
             if (remaining <= 0)
             {
-                throw new ImageCodecException($"PDF: decoded page images exceed the {limits.MaxTotalPixelBytes} byte total limit");
+                throw ImageCodecException.LimitExceeded($"PDF: decoded page images exceed the {limits.MaxTotalPixelBytes} byte total limit");
             }
 
             ImageDecodeLimits budget = remaining < limits.MaxPixelBufferBytes ? limits with { MaxPixelBufferBytes = remaining } : limits;
-            RasterImage image = Decode(xobject, budget, allowSoftMask: true);
+            RasterImage image = Decode(xobject, budget, allowSoftMask: true, warnings);
             total += (long)image.Stride * image.Height;
             if (total > limits.MaxTotalPixelBytes)
             {
-                throw new ImageCodecException($"PDF: decoded page images exceed the {limits.MaxTotalPixelBytes} byte total limit");
+                throw ImageCodecException.LimitExceeded($"PDF: decoded page images exceed the {limits.MaxTotalPixelBytes} byte total limit");
             }
 
             images.Add(image);
@@ -85,7 +105,7 @@ public static class PdfImageExtractor
         return images;
     }
 
-    private static RasterImage Decode(PdfImageXObject image, ImageDecodeLimits limits, bool allowSoftMask)
+    private static RasterImage Decode(PdfImageXObject image, ImageDecodeLimits limits, bool allowSoftMask, PdfWarnings warnings)
     {
         int width = image.Width;
         int height = image.Height;
@@ -96,7 +116,7 @@ public static class PdfImageExtractor
 
         if (width > limits.MaxWidth || height > limits.MaxHeight)
         {
-            throw new ImageCodecException(
+            throw ImageCodecException.LimitExceeded(
                 $"PDF: image /{image.Name} size {width}x{height} exceeds the {limits.MaxWidth}x{limits.MaxHeight} limit");
         }
 
@@ -105,28 +125,71 @@ public static class PdfImageExtractor
         RasterImage? alpha = null;
         if (allowSoftMask && !image.IsImageMask && image.Stream.Dictionary.Get("SMask", document) is PdfStream maskStream)
         {
-            mask = new PdfImageXObject(document, image.Name + "/SMask", maskStream);
-            ValidateSoftMask(mask);
-            alpha = Decode(mask, limits, allowSoftMask: false);
+            try
+            {
+                // Constructing the mask reads its /Filter chain, which may itself be malformed.
+                mask = new PdfImageXObject(document, image.Name + "/SMask", maskStream);
+                ValidateSoftMask(mask);
+                alpha = Decode(mask, limits, allowSoftMask: false, warnings);
+            }
+            catch (Exception ex) when (warnings.Lenient && IsCorruptData(ex))
+            {
+                warnings.Add($"Image /{image.Name}: the broken /SMask was ignored ({ex.Message})");
+                mask = null;
+                alpha = null;
+            }
         }
 
         ColorSpaceInfo colorSpace;
         bool matteHandledInParentSpace = false;
-        RasterImage result = image.ImageCodecFilter switch
-        {
-            null or "CCITTFaxDecode" => DecodeSamples(image, limits, mask, alpha, out colorSpace, out matteHandledInParentSpace),
-            "DCTDecode" => DecodeJpeg(image, limits, out colorSpace),
-            string codec => throw new PdfParseException($"Image /{image.Name} uses the unsupported image codec /{codec}"),
-        };
+        RasterImage result = DecodeBase(image, limits, mask, alpha, warnings, out colorSpace, out matteHandledInParentSpace);
 
         if (mask is not null && alpha is not null)
         {
-            byte[]? matte = matteHandledInParentSpace ? null : ReadMatte(mask, colorSpace, result, alpha);
+            byte[]? matte;
+            try
+            {
+                matte = matteHandledInParentSpace ? null : ReadMatte(mask, colorSpace, result, alpha);
+            }
+            catch (PdfParseException ex) when (warnings.Lenient)
+            {
+                warnings.Add($"Image /{image.Name}: the soft mask with a broken /Matte was ignored ({ex.Message})");
+                return result;
+            }
+
             return ApplySoftMask(result, alpha, matte, limits, image.Name);
         }
 
         return result;
     }
+
+    /// <summary>Decodes the image's own samples (no soft mask applied yet).</summary>
+    private static RasterImage DecodeBase(
+        PdfImageXObject image,
+        ImageDecodeLimits limits,
+        PdfImageXObject? mask,
+        RasterImage? alpha,
+        PdfWarnings warnings,
+        out ColorSpaceInfo colorSpace,
+        out bool matteHandledInParentSpace)
+    {
+        matteHandledInParentSpace = false;
+        return image.ImageCodecFilter switch
+        {
+            null or "CCITTFaxDecode" => DecodeSamples(image, limits, mask, alpha, warnings, out colorSpace, out matteHandledInParentSpace),
+            "DCTDecode" => DecodeJpeg(image, limits, warnings, out colorSpace),
+            string codec => throw new PdfParseException($"Image /{image.Name} uses the unsupported image codec /{codec}"),
+        };
+    }
+
+    /// <summary>True for errors caused by corrupt or unsupported data, as opposed to a limit violation.</summary>
+    private static bool IsCorruptData(Exception ex) => ex switch
+    {
+        PdfParseException => true,
+        PdfFilterException filter => !filter.IsLimitExceeded,
+        ImageCodecException codec => !codec.IsLimitExceeded,
+        _ => false,
+    };
 
     /// <summary>A soft mask must be a plain <c>/DeviceGray</c> image (§11.6.5.3), not a stencil or a color image.</summary>
     private static void ValidateSoftMask(PdfImageXObject mask)
@@ -183,7 +246,7 @@ public static class PdfImageExtractor
         return matte;
     }
 
-    private static RasterImage DecodeJpeg(PdfImageXObject image, ImageDecodeLimits limits, out ColorSpaceInfo colorSpace)
+    private static RasterImage DecodeJpeg(PdfImageXObject image, ImageDecodeLimits limits, PdfWarnings warnings, out ColorSpaceInfo colorSpace)
     {
         colorSpace = ParseColorSpace(image.ColorSpace, image.Document, depth: 0, image.Name);
         int declared = colorSpace.Model == ColorModel.Indexed ? 0 : colorSpace.Components;
@@ -199,16 +262,25 @@ public static class PdfImageExtractor
             throw new PdfParseException($"Image /{image.Name}: /DCTDecode images must have /BitsPerComponent 8, found {image.BitsPerComponent}");
         }
 
+        if (image.Stream.RawData.Length > limits.MaxInputBytes)
+        {
+            throw ImageCodecException.LimitExceeded($"PDF: image /{image.Name} stream of {image.Stream.RawData.Length} bytes exceeds the {limits.MaxInputBytes} byte limit");
+        }
+
         // A JPEG file may legitimately be larger than its pixels (metadata, ICC profiles), but not without bound.
         long expected = (long)image.Width * image.Height * declared;
         long budget = Math.Min(Math.Min(limits.MaxInputBytes, limits.MaxPixelBufferBytes), (2 * expected) + (1 << 20));
         byte[] jpeg = DecodeStreamData(image, budget).Data;
         if (jpeg.Length > limits.MaxInputBytes)
         {
-            throw new ImageCodecException($"PDF: image /{image.Name} JPEG data of {jpeg.Length} bytes exceeds the {limits.MaxInputBytes} byte limit");
+            throw ImageCodecException.LimitExceeded($"PDF: image /{image.Name} JPEG data of {jpeg.Length} bytes exceeds the {limits.MaxInputBytes} byte limit");
         }
 
-        RasterImage decoded = JpegDecoder.Decode(jpeg, limits, ReadColorTransform(image));
+        RasterImage decoded = JpegDecoder.Decode(jpeg, limits, ReadColorTransform(image), warnings.Lenient, out string? recovery);
+        if (recovery is not null)
+        {
+            warnings.Add($"Image /{image.Name}: damaged JPEG data was partially recovered ({recovery})");
+        }
 
         if (decoded.Width != image.Width || decoded.Height != image.Height)
         {
@@ -259,6 +331,7 @@ public static class PdfImageExtractor
         ImageDecodeLimits limits,
         PdfImageXObject? mask,
         RasterImage? alpha,
+        PdfWarnings warnings,
         out ColorSpaceInfo colorSpace,
         out bool matteHandledInParentSpace)
     {
@@ -287,6 +360,12 @@ public static class PdfImageExtractor
         byte[] samples;
         if (image.ImageCodecFilter is null)
         {
+            if (image.Stream.RawData.Length > limits.MaxInputBytes)
+            {
+                throw ImageCodecException.LimitExceeded(
+                    $"PDF: image /{image.Name} stream of {image.Stream.RawData.Length} bytes exceeds the {limits.MaxInputBytes} byte limit");
+            }
+
             long decodeBudget = Math.Min(limits.MaxPixelBufferBytes, expected + height + Math.Max(4096, expected / 16));
             samples = DecodeStreamData(image, decodeBudget).Data;
         }
@@ -298,13 +377,22 @@ public static class PdfImageExtractor
                     $"Image /{image.Name}: /CCITTFaxDecode images must have one 1-bit component, found {components} x {bpc} bits");
             }
 
-            samples = DecodeCcitt(image, limits, (int)expected);
+            samples = DecodeCcitt(image, limits, (int)expected, warnings);
         }
 
-        if (samples.Length < rowBytes * height)
+        if (samples.Length < expected)
         {
-            throw new PdfParseException(
-                $"Image /{image.Name} is truncated: {samples.Length} bytes of sample data, {rowBytes * height} expected");
+            if (!warnings.Lenient)
+            {
+                throw new PdfParseException(
+                    $"Image /{image.Name} is truncated: {samples.Length} bytes of sample data, {expected} expected");
+            }
+
+            // Lenient: keep the rows that are there; the missing tail is zero-filled (the buffer was checked above).
+            warnings.Add($"Image /{image.Name} is truncated: {samples.Length} of {expected} bytes of sample data; the rest was zero-filled");
+            byte[] padded = new byte[expected];
+            samples.CopyTo(padded, 0);
+            samples = padded;
         }
 
         var layout = new SampleLayout(width, height, components, bpc, (int)rowBytes);
@@ -329,7 +417,15 @@ public static class PdfImageExtractor
         RasterImage? cmykAlpha = null;
         if (colorSpace.Model == ColorModel.Cmyk && mask is not null && alpha is not null)
         {
-            cmykMatte = ReadRawMatte(mask, colorSpace, layout.Width, layout.Height, alpha);
+            try
+            {
+                cmykMatte = ReadRawMatte(mask, colorSpace, layout.Width, layout.Height, alpha);
+            }
+            catch (PdfParseException) when (warnings.Lenient)
+            {
+                cmykMatte = null; // reported (and the soft mask dropped) when the caller reads /Matte again
+            }
+
             if (cmykMatte is not null)
             {
                 if (alpha.Format != PixelFormat.Gray8)
@@ -355,11 +451,11 @@ public static class PdfImageExtractor
     /// <c>/Rows</c> (when positive) cap the decoded rows. Corrupt fax data or malformed parameters raise
     /// <see cref="PdfParseException"/>, so a renderer skips just this image.
     /// </remarks>
-    private static byte[] DecodeCcitt(PdfImageXObject image, ImageDecodeLimits limits, int sampleBytes)
+    private static byte[] DecodeCcitt(PdfImageXObject image, ImageDecodeLimits limits, int sampleBytes, PdfWarnings warnings)
     {
         if (image.Stream.RawData.Length > limits.MaxInputBytes)
         {
-            throw new ImageCodecException(
+            throw ImageCodecException.LimitExceeded(
                 $"PDF: image /{image.Name} stream of {image.Stream.RawData.Length} bytes exceeds the {limits.MaxInputBytes} byte limit");
         }
 
@@ -377,7 +473,8 @@ public static class PdfImageExtractor
             throw new PdfParseException($"Image /{image.Name}: CCITT Group 3 (/K {k}) is not supported, only Group 4 (/K < 0)");
         }
 
-        int columns = ReadCcittInt(image, parms, "Columns", 1728, allowNegative: false);
+        // The default /Columns is 1728 (a standard fax line); lenient readers assume the image width instead.
+        int columns = ReadCcittInt(image, parms, "Columns", warnings.Lenient ? image.Width : 1728, allowNegative: false);
         if (columns != image.Width)
         {
             throw new PdfParseException($"Image /{image.Name}: /Columns {columns} does not match /Width {image.Width}");
@@ -395,6 +492,7 @@ public static class PdfImageExtractor
         {
             BlackIs1 = ReadCcittBoolean(image, parms, "BlackIs1", defaultValue: false),
             EncodedByteAlign = ReadCcittBoolean(image, parms, "EncodedByteAlign", defaultValue: false),
+            Lenient = warnings.Lenient,
         };
 
         int rows = !endOfBlock && declaredRows > 0 ? Math.Min(declaredRows, image.Height) : image.Height;
@@ -411,12 +509,22 @@ public static class PdfImageExtractor
         try
         {
             CcittGroup4DecodeResult result = CcittGroup4.DecodeRows(encoded.Data, samples.AsSpan(0, rows * stride), image.Width, rows, options);
-            if (endOfBlock && result.StopReason == CcittGroup4StopReason.EndOfData)
+            if (result.StopReason == CcittGroup4StopReason.CorruptData)
             {
-                throw new PdfParseException($"Image /{image.Name}: CCITT fax stream ended after {result.Rows} of {rows} rows without an EOFB marker");
+                warnings.Add($"Image /{image.Name}: corrupt or truncated CCITT fax data after {result.Rows} of {rows} rows; the rest was left white");
+            }
+            else if (endOfBlock && result.StopReason == CcittGroup4StopReason.EndOfData)
+            {
+                string message = $"Image /{image.Name}: CCITT fax stream ended after {result.Rows} of {rows} rows without an EOFB marker";
+                if (!warnings.Lenient)
+                {
+                    throw new PdfParseException(message);
+                }
+
+                warnings.Add(message + "; the rest was left white");
             }
         }
-        catch (ImageCodecException ex)
+        catch (ImageCodecException ex) when (!ex.IsLimitExceeded)
         {
             throw new PdfParseException($"Image /{image.Name}: corrupt CCITT fax data ({ex.Message})", ex);
         }
@@ -892,6 +1000,10 @@ public static class PdfImageExtractor
                 ? decoded.Data
                 : throw new PdfParseException($"Image /{name}: /Indexed lookup stream uses an image codec");
         }
+        catch (PdfFilterException ex) when (ex.IsLimitExceeded)
+        {
+            throw ex.ToLimitException($"the /Indexed lookup stream of image /{name} exceeds its decode budget");
+        }
         catch (PdfFilterException ex)
         {
             throw new PdfParseException($"Image /{name}: cannot decode the /Indexed lookup stream ({ex.Message})", ex);
@@ -903,6 +1015,10 @@ public static class PdfImageExtractor
         try
         {
             return image.Decode((int)Math.Clamp(maxDecodedBytes, 1, Array.MaxLength));
+        }
+        catch (PdfFilterException ex) when (ex.IsLimitExceeded)
+        {
+            throw ex.ToLimitException($"image /{image.Name} exceeds its decode budget");
         }
         catch (PdfFilterException ex)
         {
@@ -920,7 +1036,7 @@ public static class PdfImageExtractor
     {
         if (bytes < 0 || bytes > limits.MaxPixelBufferBytes || bytes > Array.MaxLength)
         {
-            throw new ImageCodecException($"PDF: image /{name} {what} of {bytes} bytes exceeds the {limits.MaxPixelBufferBytes} byte limit");
+            throw ImageCodecException.LimitExceeded($"PDF: image /{name} {what} of {bytes} bytes exceeds the {limits.MaxPixelBufferBytes} byte limit");
         }
 
         return (int)bytes;

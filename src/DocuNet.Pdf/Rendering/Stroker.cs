@@ -420,7 +420,7 @@ internal static class Stroker
             Points += polygon.Count;
             if (Points > RenderBudget.MaxPathSegments)
             {
-                throw new ImageCodecException($"PDF: a stroke outline has more than {RenderBudget.MaxPathSegments} points");
+                throw ImageCodecException.LimitExceeded($"PDF: a stroke outline has more than {RenderBudget.MaxPathSegments} points");
             }
         }
     }

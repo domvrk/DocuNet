@@ -96,39 +96,23 @@ public sealed class PdfPage
     public byte[] GetDecodedContentBytes() => GetDecodedContentBytes(_document.MaxDecodedStreamBytes);
 
     /// <summary>Like <see cref="GetDecodedContentBytes()"/>, with an explicit bound on the combined decoded size.</summary>
-    internal byte[] GetDecodedContentBytes(long maxTotalBytes)
+    internal byte[] GetDecodedContentBytes(long maxTotalBytes) => GetDecodedContentBytes(maxTotalBytes, PdfWarnings.Strict);
+
+    /// <summary>
+    /// Like <see cref="GetDecodedContentBytes(long)"/>. In lenient mode (<paramref name="warnings"/>) a content stream
+    /// that cannot be decoded (unsupported filter, corrupt data) is skipped, and one whose compressed data is damaged
+    /// contributes what was recovered before the damage; both are recorded as warnings. Exceeding the decode budget
+    /// still throws.
+    /// </summary>
+    internal byte[] GetDecodedContentBytes(long maxTotalBytes, PdfWarnings warnings)
     {
-        IReadOnlyList<PdfStream> streams = GetContentStreams();
-        long limit = Math.Min(maxTotalBytes, Array.MaxLength);
-        int maxStep = (int)Math.Clamp(limit, 1, int.MaxValue);
-
-        // A stream referenced several times is decoded once (its bytes still count every time it is used).
-        var decoded = new Dictionary<PdfStream, byte[]>(ReferenceEqualityComparer.Instance);
-        long total = 0;
-        var parts = new List<byte[]>(streams.Count);
-        foreach (PdfStream stream in streams)
-        {
-            if (!decoded.TryGetValue(stream, out byte[]? bytes))
-            {
-                bytes = _document.DecodeStreamDetailed(stream, maxStep).Data;
-                decoded[stream] = bytes;
-            }
-
-            total += bytes.Length + (parts.Count > 0 ? 1 : 0);
-            if (total > limit)
-            {
-                throw new Filters.PdfFilterException(
-                    $"Page {Index + 1}: the combined content streams exceed the limit of {limit} decoded bytes");
-            }
-
-            parts.Add(bytes);
-        }
-
+        List<byte[]> parts = GetDecodedContentSegments(maxTotalBytes, warnings);
         if (parts.Count == 1)
         {
             return parts[0];
         }
 
+        long total = parts.Sum(p => (long)p.Length) + Math.Max(0, parts.Count - 1);
         byte[] output = new byte[total];
         int offset = 0;
         for (int i = 0; i < parts.Count; i++)
@@ -143,6 +127,71 @@ public sealed class PdfPage
         }
 
         return output;
+    }
+
+    /// <summary>
+    /// Decodes each content stream separately (see <see cref="GetDecodedContentBytes(long, PdfWarnings)"/> for the
+    /// budget and lenient recovery). A lenient renderer lexes each part on its own, so a stream that ends mid-token
+    /// (an unterminated string or array) cannot swallow the operators of the next one.
+    /// </summary>
+    internal List<byte[]> GetDecodedContentSegments(long maxTotalBytes, PdfWarnings warnings)
+    {
+        IReadOnlyList<PdfStream> streams = GetContentStreams();
+        long limit = Math.Min(maxTotalBytes, Array.MaxLength);
+        int maxStep = (int)Math.Clamp(limit, 1, int.MaxValue);
+
+        // A stream referenced several times is decoded once (its bytes still count every time it is used).
+        var decoded = new Dictionary<PdfStream, byte[]>(ReferenceEqualityComparer.Instance);
+        long total = 0;
+        var parts = new List<byte[]>(streams.Count);
+        foreach (PdfStream stream in streams)
+        {
+            if (!decoded.TryGetValue(stream, out byte[]? bytes))
+            {
+                bytes = warnings.Lenient ? DecodeContentLeniently(stream, parts.Count, maxStep, warnings) : _document.DecodeStreamDetailed(stream, maxStep).Data;
+                decoded[stream] = bytes;
+            }
+
+            total += bytes.Length + (parts.Count > 0 ? 1 : 0);
+            if (total > limit)
+            {
+                throw new Filters.PdfFilterException(
+                    $"Page {Index + 1}: the combined content streams exceed the limit of {limit} decoded bytes")
+                {
+                    IsLimitExceeded = true,
+                };
+            }
+
+            parts.Add(bytes);
+        }
+
+        return parts;
+    }
+
+    /// <summary>
+    /// Decodes one content stream in lenient mode. The stream is first decoded strictly; only when that fails is it
+    /// decoded again keeping a partial result, so intact streams cost one decode and damage is always reported.
+    /// </summary>
+    private byte[] DecodeContentLeniently(PdfStream stream, int index, int maxStep, PdfWarnings warnings)
+    {
+        try
+        {
+            return _document.DecodeStreamStrictly(stream, maxStep);
+        }
+        catch (Filters.PdfFilterException ex) when (!ex.IsLimitExceeded)
+        {
+            try
+            {
+                byte[] partial = _document.DecodeStreamDetailed(stream, maxStep).Data;
+                warnings.Add($"Page {Index + 1}: content stream {index + 1} is damaged ({ex.Message}); {partial.Length} decoded bytes were recovered");
+                return partial;
+            }
+            catch (Filters.PdfFilterException inner) when (!inner.IsLimitExceeded)
+            {
+                warnings.Add($"Page {Index + 1}: content stream {index + 1} was skipped ({inner.Message})");
+                return [];
+            }
+        }
     }
 
     /// <summary>
@@ -173,7 +222,9 @@ public sealed class PdfPage
     /// </summary>
     /// <exception cref="PdfParseException">An image is malformed or unsupported.</exception>
     /// <exception cref="ImageCodecException">An image exceeds <paramref name="limits"/> or its JPEG data is corrupt.</exception>
-    public IReadOnlyList<RasterImage> ExtractImages(ImageDecodeLimits? limits = null) => PdfImageExtractor.ExtractImages(this, limits);
+    /// <remarks>In a lenient document (<see cref="PdfDocument.IsLenient"/>) damaged image data is repaired where possible.</remarks>
+    public IReadOnlyList<RasterImage> ExtractImages(ImageDecodeLimits? limits = null) =>
+        PdfImageExtractor.ExtractImages(this, limits, _document.IsLenient ? new PdfWarnings(lenient: true, maxWarnings: 0) : PdfWarnings.Strict);
 
     /// <summary>
     /// Renders the page to an image at <paramref name="dpi"/>: vector paths (fills, strokes with caps, joins and dashes,
@@ -190,8 +241,34 @@ public sealed class PdfPage
     /// <param name="limits">Size and work limits (default <see cref="ImageDecodeLimits.Default"/>).</param>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="dpi"/> is not a positive finite number.</exception>
     /// <exception cref="ImageCodecException">The page exceeds a limit or contains corrupt JPEG data.</exception>
+    /// <remarks>In a lenient document (<see cref="PdfDocument.IsLenient"/>) broken elements are skipped, see <see cref="RenderWithDiagnostics"/>.</remarks>
     public RasterImage Render(double dpi = 150.0, ImageDecodeLimits? limits = null) =>
-        PdfPageRenderer.Render(this, dpi, limits ?? ImageDecodeLimits.Default);
+        Render(new PdfRenderOptions { Dpi = dpi, Limits = limits });
+
+    /// <summary>Renders the page with explicit <paramref name="options"/> (see <see cref="Render(double, ImageDecodeLimits?)"/>).</summary>
+    /// <exception cref="ArgumentOutOfRangeException">The DPI is not a positive finite number, or <see cref="PdfRenderOptions.MaxWarnings"/> is negative.</exception>
+    /// <exception cref="ImageCodecException">The page exceeds a limit (in any mode), or, in strict mode, contains corrupt JPEG data.</exception>
+    public RasterImage Render(PdfRenderOptions options) => RenderWithDiagnostics(options).Image;
+
+    /// <summary>
+    /// Renders the page and reports what was recovered from. In lenient mode (<see cref="PdfRenderOptions.Lenient"/>,
+    /// by default the document's <see cref="PdfDocument.IsLenient"/>) an image, inline image, form XObject or content
+    /// stream that is corrupt is skipped or partially recovered, and the rest of the page is still drawn; each such
+    /// element adds a warning. Resource limits are never relaxed: exceeding one throws in every mode.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">The DPI is not a positive finite number, or <see cref="PdfRenderOptions.MaxWarnings"/> is negative.</exception>
+    /// <exception cref="ImageCodecException">The page exceeds a limit (in any mode), or, in strict mode, contains corrupt JPEG data.</exception>
+    public PdfRenderResult RenderWithDiagnostics(PdfRenderOptions? options = null)
+    {
+        options ??= PdfRenderOptions.Default;
+        if (options.MaxWarnings < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), options.MaxWarnings, "MaxWarnings must not be negative.");
+        }
+        var warnings = new PdfWarnings(options.Lenient ?? _document.IsLenient, options.MaxWarnings);
+        RasterImage image = PdfPageRenderer.Render(this, options.Dpi, options.Limits ?? ImageDecodeLimits.Default, warnings);
+        return new PdfRenderResult(image, warnings.Messages);
+    }
 
     /// <summary>The owning document.</summary>
     internal PdfDocument Document => _document;

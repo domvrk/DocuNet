@@ -781,10 +781,10 @@ public sealed class PdfRendererTests
     }
 
     [Fact]
-    public void Deep_Form_Nesting_Is_Cut_Off()
+    public void Deep_Form_Nesting_Is_A_Limit_Violation()
     {
-        // Twenty forms, each drawing the next: rendering stops at the nesting limit without failing.
-        RasterImage raster = RenderContent("/F0 Do", writer =>
+        // Twenty forms, each drawing the next: nesting past the limit is a budget violation, not silently skipped.
+        ImageCodecException ex = Assert.Throws<ImageCodecException>(() => RenderContent("/F0 Do", writer =>
         {
             const int Depth = 20;
             var refs = Enumerable.Range(0, Depth).Select(_ => writer.Allocate()).ToArray();
@@ -798,10 +798,10 @@ public sealed class PdfRendererTests
             }
 
             return [("XObject", D(("F0", refs[0])))];
-        });
+        }));
 
-        AssertBlack(At(raster, 0.5, 0.5));
-        AssertWhite(At(raster, 50, 50)); // the innermost form is never reached
+        Assert.True(ex.IsLimitExceeded);
+        Assert.Contains("nested", ex.Message, StringComparison.Ordinal);
     }
 
     /// <summary>A 2x2 gray image, a stencil, fonts and graphics states for the full-page fast path tests.</summary>

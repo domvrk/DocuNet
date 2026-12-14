@@ -7,7 +7,7 @@ namespace DocuNet.Pdf.Rendering;
 /// Parsed resources of one page render: fonts and decoded form XObject contents. They depend only on the document, so
 /// the probe pass and the composite pass of a page share one cache and parse each resource once.
 /// </summary>
-internal sealed class RenderCache(PdfDocument document)
+internal sealed class RenderCache(PdfDocument document, PdfWarnings warnings)
 {
     private const int MaxFontsPerPage = 256;
 
@@ -17,6 +17,9 @@ internal sealed class RenderCache(PdfDocument document)
 
     public PdfDocument Document { get; } = document;
 
+    /// <summary>The recovery mode and warnings of this render.</summary>
+    public PdfWarnings Warnings { get; } = warnings;
+
     /// <summary>The font for a font dictionary, read once per render.</summary>
     public PdfFont GetFont(PdfDictionary dictionary)
     {
@@ -24,7 +27,7 @@ internal sealed class RenderCache(PdfDocument document)
         {
             if (_fonts.Count >= MaxFontsPerPage)
             {
-                throw new DocuNet.Imaging.ImageCodecException($"PDF: page exceeds the {MaxFontsPerPage} distinct font limit");
+                throw DocuNet.Imaging.ImageCodecException.LimitExceeded($"PDF: page exceeds the {MaxFontsPerPage} distinct font limit");
             }
 
             font = PdfFont.FromDictionary(dictionary, Document);
@@ -34,10 +37,10 @@ internal sealed class RenderCache(PdfDocument document)
         return font;
     }
 
-    /// <summary>
-    /// The decoded content of a form XObject, decoded once per render. Null when it cannot be decoded, or when the
-    /// distinct forms of the page together exceed the document's per-stream decode budget.
-    /// </summary>
+    /// <summary>The decoded content of a form XObject, decoded once per render; null when it cannot be decoded.</summary>
+    /// <exception cref="DocuNet.Imaging.ImageCodecException">
+    /// The distinct forms of the page together exceed the document's per-stream decode budget (a limit violation).
+    /// </exception>
     public byte[]? GetFormContent(PdfStream form)
     {
         if (_formContents.TryGetValue(form, out byte[]? content))
@@ -46,17 +49,25 @@ internal sealed class RenderCache(PdfDocument document)
         }
 
         long remaining = Document.MaxDecodedStreamBytes - _formBytes;
-        if (remaining > 0)
+        if (remaining <= 0)
         {
-            try
-            {
-                content = Document.DecodeStreamDetailed(form, (int)Math.Min(remaining, int.MaxValue)).Data;
-                _formBytes += content.Length;
-            }
-            catch (PdfFilterException)
-            {
-                content = null;
-            }
+            throw DocuNet.Imaging.ImageCodecException.LimitExceeded(
+                $"PDF: the form XObjects of the page exceed the {Document.MaxDecodedStreamBytes} byte decode budget");
+        }
+
+        try
+        {
+            content = Document.DecodeStreamDetailed(form, (int)Math.Min(remaining, int.MaxValue)).Data;
+            _formBytes += content.Length;
+        }
+        catch (PdfFilterException ex) when (ex.IsLimitExceeded)
+        {
+            throw ex.ToLimitException($"the form XObjects of the page exceed the {Document.MaxDecodedStreamBytes} byte decode budget");
+        }
+        catch (PdfFilterException ex)
+        {
+            Warnings.Add($"A form XObject was skipped ({ex.Message})");
+            content = null;
         }
 
         _formContents[form] = content;
@@ -81,4 +92,7 @@ internal sealed class RenderContext(RenderCache cache, IRenderDevice device, Ren
 
     /// <summary>The decoded content of a form XObject (see <see cref="RenderCache.GetFormContent"/>).</summary>
     public byte[]? GetFormContent(PdfStream form) => cache.GetFormContent(form);
+
+    /// <summary>The recovery mode and warnings of this render.</summary>
+    public PdfWarnings Warnings => cache.Warnings;
 }

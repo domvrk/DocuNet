@@ -7,7 +7,9 @@ namespace TestPdfGenerator;
 /// </summary>
 internal static class MinimalJpeg
 {
-    public static byte[] Create16x16ColorQuadrants()
+    /// <param name="mcuCount">How many of the 4 MCUs to write (fewer simulates a truncated scan).</param>
+    /// <param name="writeEoi">False omits the EOI marker (a truncated file).</param>
+    public static byte[] Create16x16ColorQuadrants(int mcuCount = 4, bool writeEoi = true)
     {
         using var ms = new MemoryStream();
 
@@ -79,7 +81,7 @@ internal static class MinimalJpeg
         var writer = new JpegBitWriter(ms);
         int prevY = 0, prevCb = 0, prevCr = 0;
 
-        foreach (var (r, g, b) in quadrants)
+        foreach (var (r, g, b) in quadrants.Take(mcuCount))
         {
             // Standard JFIF RGB -> YCbCr conversion, level-shifted by -128, scaled by 8 for 8x8 DCT DC coefficient
             int y = (int)Math.Round(((0.299 * r) + (0.587 * g) + (0.114 * b) - 128.0) * 8.0);
@@ -99,7 +101,11 @@ internal static class MinimalJpeg
         writer.Flush();
 
         // EOI (End of Image)
-        ms.Write([0xFF, 0xD9]);
+        if (writeEoi)
+        {
+            ms.Write([0xFF, 0xD9]);
+        }
+
         return ms.ToArray();
     }
 

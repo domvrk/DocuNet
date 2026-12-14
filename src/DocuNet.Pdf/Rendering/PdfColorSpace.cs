@@ -236,7 +236,7 @@ internal sealed class PdfColorSpace
         {
             return document.DecodeStreamDetailed(stream, MaxLookupBytes).Data;
         }
-        catch (PdfFilterException)
+        catch (PdfFilterException ex) when (!ex.IsLimitExceeded)
         {
             return null;
         }

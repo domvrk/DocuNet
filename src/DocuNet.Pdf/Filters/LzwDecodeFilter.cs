@@ -35,7 +35,7 @@ public sealed class LzwDecodeFilter : IPdfStreamFilter
             throw new PdfFilterException("LZWDecode: /EarlyChange must be 0 or 1");
         }
 
-        return PdfPredictor.Decode(Decompress(input.Span, earlyChange, context), decodeParms);
+        return PdfPredictor.Decode(Decompress(input.Span, earlyChange, context), decodeParms, lenient: !context.Strict);
     }
 
     private static byte[] Decompress(ReadOnlySpan<byte> input, int earlyChange, PdfFilterContext context)

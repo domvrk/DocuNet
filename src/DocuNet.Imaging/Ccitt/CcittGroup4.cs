@@ -107,7 +107,22 @@ public static class CcittGroup4
                 return new CcittGroup4DecodeResult(decoded, stop);
             }
 
-            DecodeLine(ref reader, scratch, width);
+            if (options.Lenient)
+            {
+                try
+                {
+                    DecodeLine(ref reader, scratch, width);
+                }
+                catch (ImageCodecException ex) when (!ex.IsLimitExceeded)
+                {
+                    return new CcittGroup4DecodeResult(decoded, CcittGroup4StopReason.CorruptData);
+                }
+            }
+            else
+            {
+                DecodeLine(ref reader, scratch, width);
+            }
+
             RenderRow(scratch.Current, scratch.CurrentCount, output.Slice(decoded * rowBytes, rowBytes), width, whiteIsOne);
             scratch.Swap();
             decoded++;
@@ -132,7 +147,7 @@ public static class CcittGroup4
         limits ??= ImageDecodeLimits.Default;
         if (input.Length > limits.MaxInputBytes)
         {
-            throw new ImageCodecException($"{Fmt}: the {input.Length} byte stream exceeds the {limits.MaxInputBytes} byte input limit");
+            throw ImageCodecException.LimitExceeded($"{Fmt}: the {input.Length} byte stream exceeds the {limits.MaxInputBytes} byte input limit");
         }
 
         ImageIO.CheckDimensions(width, height, limits, Fmt);
@@ -638,7 +653,7 @@ public static class CcittGroup4
             long length = (long)width + Sentinels;
             if (length > Array.MaxLength)
             {
-                throw new ImageCodecException($"{Fmt}: a {width}-pixel row is too wide to decode");
+                throw ImageCodecException.LimitExceeded($"{Fmt}: a {width}-pixel row is too wide to decode");
             }
 
             if (Reference.Length < length)

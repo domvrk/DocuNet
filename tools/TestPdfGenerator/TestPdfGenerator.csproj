@@ -6,4 +6,9 @@
     <InvariantGlobalization>true</InvariantGlobalization>
   </PropertyGroup>
 
+  <ItemGroup>
+    <!-- The CCITT Group 4 encoder writes the fax fixture. -->
+    <ProjectReference Include="..\..\src\DocuNet.Imaging\DocuNet.Imaging.csproj" />
+  </ItemGroup>
+
 </Project>

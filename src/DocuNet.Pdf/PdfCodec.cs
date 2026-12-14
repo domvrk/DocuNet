@@ -15,7 +15,7 @@ namespace DocuNet.Pdf;
 /// <remarks>
 /// <para>
 /// Decoding: every page becomes <see cref="DocumentPage.FromVector"/> with the page's visible size in points
-/// (width and height swapped for <c>/Rotate 90</c> and <c>270</c>), rendered on demand by <see cref="PdfPage.Render"/>:
+/// (width and height swapped for <c>/Rotate 90</c> and <c>270</c>), rendered on demand by <see cref="PdfPage.Render(double, ImageDecodeLimits?)"/>:
 /// vector paths, text (with a built-in font) and images are rasterized onto a white canvas at the requested DPI,
 /// and a page that is one full-page image renders losslessly at the image's native resolution.
 /// </para>
@@ -30,15 +30,40 @@ public sealed class PdfCodec : IFormatCodec
 
     private readonly ImageDecodeLimits _limits;
     private readonly PdfImageEncodingOptions _imageOptions;
+    private readonly PdfOpenOptions _openOptions;
 
     /// <summary>Creates a PDF codec.</summary>
     /// <param name="limits">Budgets for the input size and every decoded or rendered image (default <see cref="ImageDecodeLimits.Default"/>).</param>
     /// <param name="imageOptions">How images are compressed when encoding (default lossless Flate).</param>
     public PdfCodec(ImageDecodeLimits? limits = null, PdfImageEncodingOptions? imageOptions = null)
+        : this(limits, imageOptions, PdfOpenOptions.Strict)
+    {
+    }
+
+    /// <summary>Creates a PDF codec that reads files with explicit <paramref name="openOptions"/>.</summary>
+    /// <param name="limits">Budgets for the input size and every decoded or rendered image (default <see cref="ImageDecodeLimits.Default"/>).</param>
+    /// <param name="imageOptions">How images are compressed when encoding (default lossless Flate).</param>
+    /// <param name="openOptions">
+    /// How PDF files are read. With <see cref="PdfOpenOptions.Lenient"/> damaged files are recovered and their pages
+    /// render with broken elements skipped; <paramref name="limits"/> are enforced either way.
+    /// </param>
+    public PdfCodec(ImageDecodeLimits? limits, PdfImageEncodingOptions? imageOptions, PdfOpenOptions openOptions)
     {
         _limits = limits ?? ImageDecodeLimits.Default;
         _imageOptions = imageOptions ?? PdfImageEncodingOptions.Default;
+        _openOptions = openOptions;
     }
+
+    /// <summary>Creates a PDF codec that reads strictly or, when <paramref name="lenient"/>, recovers damaged files.</summary>
+    /// <param name="lenient">True to read with <see cref="PdfOpenOptions.LenientMode"/>.</param>
+    /// <param name="limits">Budgets for the input size and every decoded or rendered image, enforced in both modes.</param>
+    public PdfCodec(bool lenient, ImageDecodeLimits? limits = null)
+        : this(limits, imageOptions: null, lenient ? PdfOpenOptions.LenientMode : PdfOpenOptions.Strict)
+    {
+    }
+
+    /// <summary>True when this codec reads PDF files in lenient (error-recovering) mode.</summary>
+    public bool IsLenient => _openOptions.Lenient;
 
     /// <inheritdoc />
     public DocumentFormat Format => DocumentFormat.Pdf;
@@ -69,12 +94,12 @@ public sealed class PdfCodec : IFormatCodec
         }
 
         byte[] data = ReadBounded(input, _limits.MaxInputBytes);
-        PdfDocument pdf = PdfDocument.Open(data);
+        PdfDocument pdf = PdfDocument.Open(data, _openOptions);
 
         // The whole document must fit MaxPages, whatever range is requested; the page tree walk stops at the limit.
         if (!pdf.TryGetPages(_limits.MaxPages, out IReadOnlyList<PdfPage> allPages))
         {
-            throw new ImageCodecException($"PDF: the document has more than {_limits.MaxPages} pages (the page limit)");
+            throw ImageCodecException.LimitExceeded($"PDF: the document has more than {_limits.MaxPages} pages (the page limit)");
         }
 
         int pageTotal = allPages.Count;
@@ -127,7 +152,7 @@ public sealed class PdfCodec : IFormatCodec
         double width = swap ? box.Height : box.Width;
         double height = swap ? box.Width : box.Height;
         ImageDecodeLimits limits = _limits;
-        return DocumentPage.FromVector(width, height, dpi => PdfPageRenderer.Render(page, dpi, limits));
+        return DocumentPage.FromVector(width, height, dpi => page.Render(new PdfRenderOptions { Dpi = dpi, Limits = limits }));
     }
 
     /// <summary>
@@ -143,7 +168,7 @@ public sealed class PdfCodec : IFormatCodec
             long remaining = input.Length - input.Position;
             if (remaining > maxBytes)
             {
-                throw new ImageCodecException($"PDF: input of {remaining} bytes exceeds the {maxBytes} byte limit");
+                throw ImageCodecException.LimitExceeded($"PDF: input of {remaining} bytes exceeds the {maxBytes} byte limit");
             }
         }
 
@@ -154,7 +179,7 @@ public sealed class PdfCodec : IFormatCodec
         {
             if (buffer.Length + read > maxBytes)
             {
-                throw new ImageCodecException($"PDF: input exceeds the {maxBytes} byte limit");
+                throw ImageCodecException.LimitExceeded($"PDF: input exceeds the {maxBytes} byte limit");
             }
 
             buffer.Write(chunk, 0, read);

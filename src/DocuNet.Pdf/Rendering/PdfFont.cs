@@ -292,7 +292,7 @@ internal sealed class PdfFont
         {
             data = document.DecodeStreamDetailed(stream, MaxCMapBytes).Data;
         }
-        catch (PdfFilterException)
+        catch (PdfFilterException ex) when (!ex.IsLimitExceeded)
         {
             return null;
         }

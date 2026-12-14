@@ -21,17 +21,20 @@ internal sealed class RasterDevice : IRenderDevice
     private readonly RasterImage _canvas;
     private readonly PdfMatrix _pageToDevice;
     private readonly RenderBudget _budget;
+    private readonly PdfWarnings _warnings;
     private readonly ScanlineRasterizer _rasterizer = new();
     private readonly Dictionary<PdfStream, RasterImage?> _images = new(ReferenceEqualityComparer.Instance);
 
     /// <param name="canvas">The RGB24 canvas (already filled with the page background).</param>
     /// <param name="pageToDevice">Maps page space (points) to canvas pixels.</param>
     /// <param name="budget">The render budget.</param>
-    public RasterDevice(RasterImage canvas, PdfMatrix pageToDevice, RenderBudget budget)
+    /// <param name="warnings">The recovery mode; skipped images are recorded here.</param>
+    public RasterDevice(RasterImage canvas, PdfMatrix pageToDevice, RenderBudget budget, PdfWarnings warnings)
     {
         _canvas = canvas;
         _pageToDevice = pageToDevice;
         _budget = budget;
+        _warnings = warnings;
         FullClip = ClipRegion.FromRectangle(new PixelRect(0, 0, canvas.Width, canvas.Height));
     }
 
@@ -314,7 +317,7 @@ internal sealed class RasterDevice : IRenderDevice
 
     /// <summary>
     /// Decodes an image and converts it to RGBA, checking the RGBA buffer size before converting. A malformed image
-    /// is skipped (null); exceeding a limit throws.
+    /// is skipped (null), as is corrupt image data in lenient mode; exceeding a limit throws in every mode.
     /// </summary>
     private RasterImage? Decode(PdfImageXObject image)
     {
@@ -327,10 +330,11 @@ internal sealed class RasterDevice : IRenderDevice
         RasterImage decoded;
         try
         {
-            decoded = image.ToRasterImage(limits);
+            decoded = PdfImageExtractor.DecodeImage(image, limits, _warnings);
         }
-        catch (Exception ex) when (ex is PdfParseException or PdfFilterException)
+        catch (Exception ex) when (PdfPageRenderer.IsSkippable(ex, _warnings))
         {
+            _warnings.Add($"Image /{image.Name} was skipped ({ex.Message})");
             return null;
         }
 

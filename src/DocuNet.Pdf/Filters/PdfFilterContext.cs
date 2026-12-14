@@ -40,7 +40,7 @@ public readonly struct PdfFilterContext
     {
         if (size > MaxDecodedBytes)
         {
-            throw new PdfFilterException($"{filterName}: decoded data exceeds the limit of {MaxDecodedBytes} bytes");
+            throw new PdfFilterException($"{filterName}: decoded data exceeds the limit of {MaxDecodedBytes} bytes") { IsLimitExceeded = true };
         }
     }
 }

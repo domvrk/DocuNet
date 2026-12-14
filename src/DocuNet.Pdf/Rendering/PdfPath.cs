@@ -260,7 +260,7 @@ internal sealed class PdfPath
 
             if (points > RenderBudget.MaxPathSegments)
             {
-                throw new ImageCodecException($"PDF: a path flattens to more than {RenderBudget.MaxPathSegments} points");
+                throw ImageCodecException.LimitExceeded($"PDF: a path flattens to more than {RenderBudget.MaxPathSegments} points");
             }
         }
 
