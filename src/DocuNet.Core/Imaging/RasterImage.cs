@@ -8,6 +8,9 @@ public sealed class RasterImage
 {
     private readonly byte[] _pixels;
 
+    /// <summary>The embedded ICC profile, never mutated once assigned (so instances may share it), or null.</summary>
+    private byte[]? IccProfileData { get; init; }
+
     public int Width { get; }
     public int Height { get; }
     public PixelFormat Format { get; }
@@ -30,6 +33,21 @@ public sealed class RasterImage
 
     /// <summary>Read-only view of the raw pixel buffer.</summary>
     public ReadOnlySpan<byte> ReadOnlyData => _pixels;
+
+    /// <summary>
+    /// True when the image carries an embedded ICC color profile describing how its pixel values map to colors.
+    /// Without one, pixels are assumed to be sRGB (or sRGB-gamma gray).
+    /// </summary>
+    public bool HasIccProfile => IccProfileData is not null;
+
+    /// <summary>
+    /// The raw bytes of the embedded ICC profile (ICC.1), or an empty span when there is none. The profile is opaque
+    /// at this level: codecs preserve it, and <c>DocuNet.Imaging.Color</c> parses and applies it.
+    /// </summary>
+    public ReadOnlySpan<byte> IccProfile => IccProfileData;
+
+    /// <summary>Returns a copy of the embedded ICC profile bytes, or null when the image has none.</summary>
+    public byte[]? GetIccProfileBytes() => IccProfileData is { } profile ? (byte[])profile.Clone() : null;
 
     public RasterImage(int width, int height, PixelFormat format, double dpiX = 72.0, double dpiY = 72.0)
         : this(width, height, format, new byte[format.CalculateBufferSize(width, height)], dpiX, dpiY)
@@ -65,7 +83,52 @@ public sealed class RasterImage
     /// Returns an image with this image's pixels and a different resolution, without copying: the result shares this
     /// image's buffer. For callers that own a freshly decoded image and discard it afterwards.
     /// </summary>
-    internal RasterImage WithResolutionSharingBuffer(double dpiX, double dpiY) => new(Width, Height, Format, _pixels, dpiX, dpiY);
+    internal RasterImage WithResolutionSharingBuffer(double dpiX, double dpiY) =>
+        new(Width, Height, Format, _pixels, dpiX, dpiY) { IccProfileData = IccProfileData };
+
+    /// <summary>
+    /// Returns a copy of this image (pixels included) that carries <paramref name="iccProfile"/> as its ICC profile.
+    /// The bytes are copied, so later changes to the caller's buffer do not affect the image. An empty span returns a
+    /// copy without a profile. The profile is stored as given: callers should only attach a profile whose color space
+    /// matches the pixel format (RGB for <c>Rgb24</c>/<c>Rgba32</c>, gray for <c>Gray8</c>/<c>Mono1</c>).
+    /// </summary>
+    public RasterImage WithIccProfile(ReadOnlySpan<byte> iccProfile) =>
+        new(Width, Height, Format, CopyPixels(), DpiX, DpiY) { IccProfileData = iccProfile.IsEmpty ? null : iccProfile.ToArray() };
+
+    /// <summary>Returns a copy of this image (pixels included) without an ICC profile.</summary>
+    public RasterImage WithoutIccProfile() => new(Width, Height, Format, CopyPixels(), DpiX, DpiY);
+
+    /// <summary>
+    /// Returns an image sharing this image's pixel buffer that carries <paramref name="iccProfile"/>, taking ownership
+    /// of that array (the caller must not change it afterwards); null or empty removes the profile. For codecs that
+    /// own a freshly decoded image.
+    /// </summary>
+    internal RasterImage WithIccProfileSharingBuffer(byte[]? iccProfile) =>
+        new(Width, Height, Format, _pixels, DpiX, DpiY) { IccProfileData = iccProfile is { Length: > 0 } ? iccProfile : null };
+
+    /// <summary>
+    /// Returns <paramref name="target"/> carrying this image's ICC profile when the profile is valid there (same color
+    /// family), or <paramref name="target"/> itself otherwise. The target's pixel buffer is shared, not copied.
+    /// </summary>
+    internal RasterImage CarryIccProfileTo(RasterImage target) =>
+        IccProfileData is not null && IsSameColorFamily(Format, target.Format)
+            ? target.WithIccProfileSharingBuffer(IccProfileData)
+            : target;
+
+    /// <summary>
+    /// True when both formats belong to the same color family, RGB (<c>Rgb24</c>, <c>Rgba32</c>) or gray
+    /// (<c>Gray8</c>, <c>Mono1</c>), so that a color profile valid for one is valid for the other.
+    /// </summary>
+    public static bool IsSameColorFamily(PixelFormat a, PixelFormat b) => IsGrayFamily(a) == IsGrayFamily(b);
+
+    private static bool IsGrayFamily(PixelFormat format) => format is PixelFormat.Gray8 or PixelFormat.Mono1;
+
+    private byte[] CopyPixels()
+    {
+        byte[] copy = new byte[Format.CalculateBufferSize(Width, Height)];
+        _pixels.AsSpan(0, copy.Length).CopyTo(copy);
+        return copy;
+    }
 
     /// <summary>Returns a writable span for a single horizontal scanline.</summary>
     public Span<byte> GetRowSpan(int y)
@@ -150,16 +213,22 @@ public sealed class RasterImage
     /// Converts this image to the requested <paramref name="targetFormat"/>.
     /// Returns a fresh copy if the format already matches so callers own the returned buffer.
     /// </summary>
+    /// <remarks>
+    /// The ICC profile is kept when the target stays in the same color family (<c>Rgba32</c> ↔ <c>Rgb24</c>,
+    /// <c>Gray8</c> ↔ <c>Mono1</c>) and dropped when the conversion crosses families (RGB ↔ gray), because an RGB
+    /// profile cannot describe gray pixels and vice versa. The conversion itself is not color managed.
+    /// </remarks>
     public RasterImage ConvertTo(PixelFormat targetFormat, byte monoThreshold = 128)
     {
         if (Format == targetFormat)
         {
-            byte[] copy = new byte[Format.CalculateBufferSize(Width, Height)];
-            _pixels.AsSpan(0, copy.Length).CopyTo(copy);
-            return new RasterImage(Width, Height, Format, copy, DpiX, DpiY);
+            return new RasterImage(Width, Height, Format, CopyPixels(), DpiX, DpiY) { IccProfileData = IccProfileData };
         }
 
-        var result = new RasterImage(Width, Height, targetFormat, DpiX, DpiY);
+        var result = new RasterImage(Width, Height, targetFormat, DpiX, DpiY)
+        {
+            IccProfileData = IsSameColorFamily(Format, targetFormat) ? IccProfileData : null,
+        };
 
         for (int y = 0; y < Height; y++)
         {

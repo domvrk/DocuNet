@@ -149,6 +149,80 @@ internal static class ImageIO
         return (b << 16) | a;
     }
 
+    /// <summary>
+    /// Inflates a zlib stream of unknown decompressed size, refusing (returning null) once the output would exceed
+    /// <paramref name="maxBytes"/>, and returning null for corrupt, truncated or overlong data. At most
+    /// <paramref name="maxBytes"/> + 1 bytes are ever produced, so a decompression bomb costs no more than the budget.
+    /// </summary>
+    /// <remarks>
+    /// The stream must be complete: it is read through to its end, and the Adler-32 trailer (the last four bytes of
+    /// <paramref name="compressed"/>, so nothing may follow it) must match the inflated data. A truncated stream, which
+    /// an inflater reports as a plain end of data, or one followed by stray bytes, is therefore rejected.
+    /// </remarks>
+    public static byte[]? TryInflateBounded(ReadOnlyMemory<byte> compressed, int maxBytes)
+    {
+        if (compressed.Length < 6 || maxBytes <= 0)
+        {
+            return null;
+        }
+
+        long limit = maxBytes + 1L; // 64-bit: maxBytes may be int.MaxValue
+        try
+        {
+            using var source = new ReadOnlyMemoryStream(compressed);
+            using var inflater = new ZLibStream(source, CompressionMode.Decompress);
+            using var output = new MemoryStream();
+            byte[] chunk = new byte[(int)Math.Min(81920L, limit)];
+            int read;
+            while ((read = inflater.Read(chunk, 0, (int)Math.Min(chunk.Length, limit - output.Length))) > 0)
+            {
+                output.Write(chunk, 0, read);
+                if (output.Length > maxBytes)
+                {
+                    return null;
+                }
+            }
+
+            if (output.Length == 0)
+            {
+                return null;
+            }
+
+            byte[] data = output.ToArray();
+            uint stored = BinaryPrimitives.ReadUInt32BigEndian(compressed.Span[^4..]);
+            return stored == Adler32(data) ? data : null;
+        }
+        catch (InvalidDataException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Attaches a decoded ICC profile to a freshly decoded (so owned) image whose source samples have the color family
+    /// of its pixel format (see <see cref="AttachIccProfile(RasterImage, byte[], bool)"/>).
+    /// </summary>
+    public static RasterImage AttachIccProfile(RasterImage image, byte[]? profile) =>
+        AttachIccProfile(image, profile, sourceGray: image.Format is PixelFormat.Gray8 or PixelFormat.Mono1);
+
+    /// <summary>
+    /// Attaches a decoded ICC profile to a freshly decoded (so owned) image, validating it structurally and against the
+    /// color space of the <em>source</em> samples (<paramref name="sourceGray"/>: one gray channel, else RGB) before any
+    /// alpha or transparency expansion. A gray profile on gray samples expanded to RGB is applied (to sRGB) instead of
+    /// attached. See <see cref="Color.IccColorConverter.AttachSourceProfile"/>.
+    /// </summary>
+    public static RasterImage AttachIccProfile(RasterImage image, byte[]? profile, bool sourceGray) =>
+        Color.IccColorConverter.AttachSourceProfile(image, profile, sourceGray ? Color.IccColorSpace.Gray : Color.IccColorSpace.Rgb);
+
+    /// <summary>
+    /// True when <paramref name="image"/> has a structurally valid ICC profile that may be written for an encoded image
+    /// whose channels are gray (<paramref name="grayChannels"/>) or RGB.
+    /// </summary>
+    public static bool ShouldWriteIccProfile(RasterImage image, bool grayChannels) =>
+        image.HasIccProfile
+        && Color.IccProfile.IsStructurallyValid(image.IccProfile, out Color.IccColorSpace colorSpace)
+        && colorSpace == (grayChannels ? Color.IccColorSpace.Gray : Color.IccColorSpace.Rgb);
+
     /// <summary>Compresses <paramref name="data"/> as a zlib stream.</summary>
     public static byte[] ZlibCompress(ReadOnlySpan<byte> data)
     {

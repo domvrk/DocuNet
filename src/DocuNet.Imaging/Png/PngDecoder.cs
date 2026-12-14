@@ -12,6 +12,7 @@ namespace DocuNet.Imaging.Png;
 /// PLTE  palette, 3 bytes per entry                          (indexed images)
 /// tRNS  transparency: one gray/RGB key, or alpha per palette entry
 /// pHYs  pixels per metre                                    (DPI)
+/// iCCP  profile name, compression method 0, zlib ICC profile (color management; before PLTE and IDAT)
 /// IDAT  zlib stream of filtered scanlines (may be split over several chunks)
 /// IEND  end of file
 /// </code>
@@ -29,6 +30,7 @@ internal static class PngDecoder
     private const uint ChunkPlte = 0x504C5445; // "PLTE"
     private const uint ChunkTrns = 0x74524E53; // "tRNS"
     private const uint ChunkPhys = 0x70485973; // "pHYs"
+    private const uint ChunkIccp = 0x69434350; // "iCCP"
     private const uint ChunkIdat = 0x49444154; // "IDAT"
     private const uint ChunkIend = 0x49454E44; // "IEND"
 
@@ -52,7 +54,10 @@ internal static class PngDecoder
 
         var state = new PngState();
         ReadChunks(data, state, limits);
-        return DecodePixels(state, limits);
+        // The profile describes the source samples: gray for color types 0 and 4 even when alpha or a tRNS key expands
+        // them to RGBA, RGB for color types 2, 3 and 6.
+        bool sourceGray = state.Header is { ColorType: 0 or 4 };
+        return ImageIO.AttachIccProfile(DecodePixels(state, limits), state.IccProfile, sourceGray);
     }
 
     private static void ReadChunks(byte[] data, PngState state, ImageDecodeLimits limits)
@@ -111,6 +116,9 @@ internal static class PngDecoder
                     break;
                 case ChunkPhys:
                     ReadPhysicalSize(body, state);
+                    break;
+                case ChunkIccp:
+                    ReadIccProfile(data.AsMemory(pos - 4 - (int)length, (int)length), state, limits);
                     break;
                 case ChunkIdat:
                     state.CompressedData.Write(body);
@@ -254,6 +262,59 @@ internal static class PngDecoder
             state.DpiX = ImageIO.SanitizeDpi(ppmX * 0.0254);
             state.DpiY = ImageIO.SanitizeDpi(ppmY * 0.0254);
         }
+    }
+
+    /// <summary>
+    /// Reads an <c>iCCP</c> chunk (PNG §11.3.3.3): a 1–79 byte Latin-1 profile name, a NUL, compression method 0 and
+    /// the zlib-compressed profile. The chunk is optional metadata, so only the first one is considered, and it is
+    /// ignored rather than failing the image when it is misplaced (it must precede <c>PLTE</c> and <c>IDAT</c>), has an
+    /// invalid name, an unknown compression method, an incomplete or corrupt zlib stream, or a profile over
+    /// <see cref="ImageDecodeLimits.MaxIccProfileBytes"/>. Inflation stops at the budget, so a decompression bomb costs
+    /// nothing more.
+    /// </summary>
+    private static void ReadIccProfile(ReadOnlyMemory<byte> body, PngState state, ImageDecodeLimits limits)
+    {
+        if (state.IccChunkSeen)
+        {
+            return;
+        }
+
+        state.IccChunkSeen = true;
+        if (state.Palette is not null || state.InIdat || state.IdatEnded || state.CompressedData.Length > 0)
+        {
+            return; // after PLTE or the image data: not a valid iCCP position
+        }
+
+        int nul = body.Span[..Math.Min(body.Length, 81)].IndexOf((byte)0);
+        if (nul < 1 || !IsValidKeyword(body.Span[..nul]) || nul + 1 >= body.Length || body.Span[nul + 1] != 0)
+        {
+            return; // missing or invalid name, or an unknown compression method
+        }
+
+        state.IccProfile = ImageIO.TryInflateBounded(body[(nul + 2)..], limits.MaxIccProfileBytes);
+    }
+
+    /// <summary>
+    /// True for a valid PNG keyword (PNG §11.3.4.2, used by <c>iCCP</c> profile names): 1–79 printable Latin-1
+    /// characters (0x20–0x7E, 0xA1–0xFF) without leading, trailing or consecutive spaces.
+    /// </summary>
+    internal static bool IsValidKeyword(ReadOnlySpan<byte> keyword)
+    {
+        if (keyword.Length is < 1 or > 79 || keyword[0] == ' ' || keyword[^1] == ' ')
+        {
+            return false;
+        }
+
+        for (int i = 0; i < keyword.Length; i++)
+        {
+            byte c = keyword[i];
+            if (c is < 0x20 or (> 0x7E and < 0xA1) || (c == ' ' && keyword[i - 1] == ' '))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static RasterImage DecodePixels(PngState state, ImageDecodeLimits limits)
@@ -442,6 +503,12 @@ internal static class PngDecoder
         public double DpiX { get; set; } = 72.0;
         public double DpiY { get; set; } = 72.0;
         public MemoryStream CompressedData { get; } = new();
+
+        /// <summary>The inflated <c>iCCP</c> profile, or null when absent, malformed or over budget.</summary>
+        public byte[]? IccProfile { get; set; }
+
+        /// <summary>True once an <c>iCCP</c> chunk was seen (later ones are ignored).</summary>
+        public bool IccChunkSeen { get; set; }
 
         /// <summary>The once-only ancillary/palette chunk types seen so far.</summary>
         public HashSet<uint> SeenChunks { get; } = [];

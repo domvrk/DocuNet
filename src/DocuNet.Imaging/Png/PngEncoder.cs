@@ -32,6 +32,12 @@ internal static class PngEncoder
         ihdr[12] = 0; // no interlace
         WriteChunk(output, "IHDR"u8, ihdr);
 
+        // iCCP must precede PLTE and IDAT; an image with an iCCP chunk must not also carry sRGB (never written here).
+        if (ImageIO.ShouldWriteIccProfile(image, grayChannels: colorType == 0))
+        {
+            WriteChunk(output, "iCCP"u8, BuildIccpChunk(image.IccProfile));
+        }
+
         Span<byte> phys = stackalloc byte[9];
         BinaryPrimitives.WriteUInt32BigEndian(phys, DpiToPixelsPerMetre(image.DpiX));
         BinaryPrimitives.WriteUInt32BigEndian(phys[4..], DpiToPixelsPerMetre(image.DpiY));
@@ -45,6 +51,17 @@ internal static class PngEncoder
         }
 
         WriteChunk(output, "IEND"u8, []);
+    }
+
+    /// <summary>The <c>iCCP</c> chunk body: profile name, NUL, compression method 0 (zlib), compressed profile.</summary>
+    private static byte[] BuildIccpChunk(ReadOnlySpan<byte> profile)
+    {
+        ReadOnlySpan<byte> name = "ICC Profile"u8;
+        byte[] compressed = ImageIO.ZlibCompress(profile);
+        byte[] body = new byte[name.Length + 2 + compressed.Length];
+        name.CopyTo(body);
+        compressed.CopyTo(body.AsSpan(name.Length + 2)); // the NUL separator and method byte 0 are already zero
+        return body;
     }
 
     private static uint DpiToPixelsPerMetre(double dpi) => (uint)Math.Clamp(Math.Round(dpi / 0.0254), 1, uint.MaxValue);

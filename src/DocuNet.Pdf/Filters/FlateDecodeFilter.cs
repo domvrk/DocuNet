@@ -44,6 +44,10 @@ public sealed class FlateDecodeFilter : IPdfStreamFilter
         }
 
         bool rawDeflate = !HasZlibHeader(input.Span);
+        if (context.Strict && rawDeflate)
+        {
+            throw new PdfFilterException("FlateDecode: data is missing a valid zlib header");
+        }
         using var source = AsStream(input);
         var output = new PdfOutputBuffer(context, FilterName, input.Length * 3L);
         try

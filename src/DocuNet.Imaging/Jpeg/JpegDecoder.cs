@@ -10,6 +10,7 @@ namespace DocuNet.Imaging.Jpeg;
 /// <code>
 /// SOI  FFD8                 start of image
 /// APP0 FFE0 "JFIF"          density (DPI); APP14 "Adobe" tells RGB from YCbCr
+/// APP2 FFE2 "ICC_PROFILE"   embedded ICC profile, split over numbered chunks
 /// DQT  FFDB                 quantization tables (zigzag order, 8 or 16 bit)
 /// SOF0 FFC0 / SOF1 FFC1     frame: size, components with sampling factors and table ids
 /// DHT  FFC4                 Huffman tables
@@ -29,6 +30,9 @@ internal sealed class JpegDecoder
 {
     private const string Fmt = "JPEG";
 
+    /// <summary>The identifier that starts an APP2 segment carrying an ICC profile chunk.</summary>
+    internal static ReadOnlySpan<byte> IccChunkHeader => "ICC_PROFILE\0"u8;
+
     private readonly byte[] _data;
     private readonly ImageDecodeLimits _limits;
     private readonly ushort[]?[] _quantTables = new ushort[]?[4]; // zigzag order
@@ -43,10 +47,12 @@ internal sealed class JpegDecoder
     private bool _decodedScan;
     private readonly int? _colorTransform;
     private readonly bool _lenient;
+    private readonly JpegIccChunks _icc;
     private string? _recovery;
 
     private JpegDecoder(byte[] data, ImageDecodeLimits limits, int? colorTransform, bool lenient)
     {
+        _icc = new JpegIccChunks(limits.MaxIccProfileBytes);
         _data = data;
         _limits = limits;
         _colorTransform = colorTransform;
@@ -144,7 +150,7 @@ internal sealed class JpegDecoder
             }
         }
 
-        return BuildImage(_frame);
+        return ImageIO.AttachIccProfile(BuildImage(_frame), _icc.Assemble());
     }
 
     /// <summary>Strict mode: throws <paramref name="message"/>. Lenient mode: records it (the first one) and carries on.</summary>
@@ -200,6 +206,9 @@ internal sealed class JpegDecoder
                 break;
             case 0xDA:
                 return ReadScan(segment, pos);
+            case 0xE2:
+                _icc.Add(segment);
+                break;
             case 0xE0:
                 ReadJfif(segment);
                 break;
@@ -218,6 +227,62 @@ internal sealed class JpegDecoder
         }
 
         return pos;
+    }
+
+    /// <summary>
+    /// Reads just the embedded ICC profile of a JPEG file (its <c>APP2 "ICC_PROFILE"</c> chunks before the first scan),
+    /// without decoding any image data and without changing <paramref name="jpeg"/>; null when there is none, or when it
+    /// is incomplete, inconsistent or over <paramref name="maxBytes"/>.
+    /// </summary>
+    internal static byte[]? ReadIccProfile(ReadOnlySpan<byte> jpeg, int maxBytes)
+    {
+        if (jpeg.Length < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8)
+        {
+            return null;
+        }
+
+        var chunks = new JpegIccChunks(maxBytes);
+        int pos = 2;
+        while (pos + 1 < jpeg.Length)
+        {
+            if (jpeg[pos] != 0xFF)
+            {
+                return null; // not a marker: malformed header
+            }
+
+            byte marker = jpeg[pos + 1];
+            pos += 2;
+            if (marker == 0xFF)
+            {
+                pos--; // fill byte
+                continue;
+            }
+
+            if (marker is 0x01 or (>= 0xD0 and <= 0xD7))
+            {
+                continue; // standalone markers carry no length
+            }
+
+            if (marker is 0xDA or 0xD9 || pos + 2 > jpeg.Length)
+            {
+                break; // the first scan (or the end) ends the header segments
+            }
+
+            int length = (jpeg[pos] << 8) | jpeg[pos + 1];
+            if (length < 2 || pos + length > jpeg.Length)
+            {
+                return null;
+            }
+
+            if (marker == 0xE2)
+            {
+                chunks.Add(jpeg.Slice(pos + 2, length - 2));
+            }
+
+            pos += length;
+        }
+
+        return chunks.Assemble();
     }
 
     private void ReadJfif(ReadOnlySpan<byte> segment)
@@ -778,5 +843,65 @@ internal sealed class JpegDecoder
         /// <summary>Multiplies in 64-bit and clamps to well past any valid 8-bit coefficient, so nothing overflows.</summary>
         private static int Dequantize(long coefficient, ushort quant) =>
             (int)Math.Clamp(coefficient * quant, -65536L, 65536L);
+    }
+}
+
+/// <summary>
+/// Reassembles an ICC profile from <c>APP2</c> chunks: <c>"ICC_PROFILE\0"</c>, a 1-based sequence number, the chunk
+/// count, then profile bytes (ICC.1 Annex B.4).
+/// </summary>
+/// <remarks>
+/// The profile is optional metadata, so an inconsistent set (a zero or out-of-range sequence number, a duplicate, a
+/// changing chunk count), an incomplete one, or one over the byte budget yields no profile instead of an error. Bytes
+/// are copied only while within the budget.
+/// </remarks>
+internal sealed class JpegIccChunks(int maxBytes)
+{
+    private byte[]?[]? _chunks;
+    private long _bytes;
+    private bool _invalid;
+
+    /// <summary>Collects one <c>APP2</c> segment payload; segments that are not ICC chunks are ignored.</summary>
+    public void Add(ReadOnlySpan<byte> segment)
+    {
+        ReadOnlySpan<byte> header = JpegDecoder.IccChunkHeader;
+        if (_invalid || segment.Length < header.Length + 2 || !segment.StartsWith(header))
+        {
+            return;
+        }
+
+        int sequence = segment[header.Length];
+        int total = segment[header.Length + 1];
+        ReadOnlySpan<byte> payload = segment[(header.Length + 2)..];
+        _bytes += payload.Length;
+        if (sequence < 1 || sequence > total || (_chunks is not null && _chunks.Length != total)
+            || (_chunks?[sequence - 1] is not null) || _bytes > maxBytes)
+        {
+            _invalid = true;
+            _chunks = null;
+            return;
+        }
+
+        _chunks ??= new byte[total][];
+        _chunks[sequence - 1] = payload.ToArray();
+    }
+
+    /// <summary>The reassembled ICC profile, or null when absent, incomplete (a missing chunk) or invalid.</summary>
+    public byte[]? Assemble()
+    {
+        if (_invalid || _chunks is null || _bytes == 0 || Array.Exists(_chunks, chunk => chunk is null))
+        {
+            return null;
+        }
+
+        byte[] profile = new byte[_bytes];
+        int offset = 0;
+        foreach (byte[]? chunk in _chunks)
+        {
+            chunk!.CopyTo(profile, offset);
+            offset += chunk.Length;
+        }
+
+        return profile;
     }
 }

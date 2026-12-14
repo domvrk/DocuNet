@@ -70,4 +70,48 @@ public sealed class RasterImageTests
         Assert.Equal(144.0, img.WidthPoints, precision: 6);
         Assert.Equal(72.0, img.HeightPoints, precision: 6);
     }
+
+    [Fact]
+    public void IccProfile_Is_Optional_And_Copied_Defensively()
+    {
+        var image = new RasterImage(2, 2, PixelFormat.Rgb24);
+        Assert.False(image.HasIccProfile);
+        Assert.True(image.IccProfile.IsEmpty);
+        Assert.Null(image.GetIccProfileBytes());
+
+        byte[] profile = [1, 2, 3, 4];
+        image.Data[0] = 77;
+        RasterImage tagged = image.WithIccProfile(profile);
+        profile[0] = 99;
+        image.Data[0] = 11;
+
+        Assert.True(tagged.HasIccProfile);
+        Assert.Equal([1, 2, 3, 4], tagged.IccProfile.ToArray());
+        Assert.Equal(77, tagged.Data[0]); // pixels are copied too
+        tagged.GetIccProfileBytes()![0] = 42;
+        Assert.Equal(1, tagged.IccProfile[0]);
+        Assert.False(tagged.WithoutIccProfile().HasIccProfile);
+    }
+
+    [Theory]
+    [InlineData(PixelFormat.Rgba32, PixelFormat.Rgb24, true)]
+    [InlineData(PixelFormat.Rgb24, PixelFormat.Rgba32, true)]
+    [InlineData(PixelFormat.Rgb24, PixelFormat.Rgb24, true)]
+    [InlineData(PixelFormat.Gray8, PixelFormat.Mono1, true)]
+    [InlineData(PixelFormat.Mono1, PixelFormat.Gray8, true)]
+    [InlineData(PixelFormat.Rgba32, PixelFormat.Gray8, false)]
+    [InlineData(PixelFormat.Rgb24, PixelFormat.Mono1, false)]
+    [InlineData(PixelFormat.Gray8, PixelFormat.Rgb24, false)]
+    [InlineData(PixelFormat.Mono1, PixelFormat.Rgba32, false)]
+    public void ConvertTo_Keeps_IccProfile_Only_Within_A_Color_Family(PixelFormat from, PixelFormat to, bool kept)
+    {
+        RasterImage image = new RasterImage(3, 3, from).WithIccProfile([9, 8, 7]);
+        RasterImage converted = image.ConvertTo(to);
+        Assert.Equal(kept, converted.HasIccProfile);
+        Assert.Equal(kept, RasterImage.IsSameColorFamily(from, to));
+        if (kept)
+        {
+            Assert.Equal([9, 8, 7], converted.IccProfile.ToArray());
+        }
+    }
 }

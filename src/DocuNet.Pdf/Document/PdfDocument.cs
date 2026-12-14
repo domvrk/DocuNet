@@ -263,6 +263,10 @@ public sealed class PdfDocument : IPdfObjectResolver
     /// <summary>Decodes a stream rejecting damaged data (no partial result), with an explicit per-step output budget.</summary>
     internal byte[] DecodeStreamStrictly(PdfStream stream, int maxDecodedBytes) => _filters.DecodeStrictly(stream, this, maxDecodedBytes).Data;
 
+    /// <summary>Like <see cref="DecodeStreamStrictly"/>, also reporting which image codec filters were left unapplied.</summary>
+    internal PdfDecodedStream DecodeStreamStrictlyDetailed(PdfStream stream, int maxDecodedBytes) =>
+        _filters.DecodeStrictly(stream, this, maxDecodedBytes);
+
     /// <summary>The per-stream output budget of this document's filter pipeline.</summary>
     internal int MaxDecodedStreamBytes => _filters.MaxDecodedStreamBytes;
 

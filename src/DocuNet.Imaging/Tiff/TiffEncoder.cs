@@ -126,8 +126,21 @@ internal sealed class TiffEncoder
             entries.Add(IfdEntry.Shorts(TiffTags.ExtraSamples, 2)); // unassociated (straight) alpha
         }
 
+        AddIccProfile(entries, image, grayChannels: samples == 1);
         entries.Sort((a, b) => a.Tag.CompareTo(b.Tag));
         return WriteIfd(entries);
+    }
+
+    /// <summary>
+    /// Adds the <c>InterColorProfile</c> tag (34675) when the image's profile is valid and matches the stored channels
+    /// (gray for one sample, including bilevel Group 4 pages; RGB otherwise). Callers sort the entries by tag afterwards.
+    /// </summary>
+    private static void AddIccProfile(List<IfdEntry> entries, RasterImage image, bool grayChannels)
+    {
+        if (ImageIO.ShouldWriteIccProfile(image, grayChannels))
+        {
+            entries.Add(IfdEntry.Undefined(TiffTags.InterColorProfile, image.IccProfile.ToArray()));
+        }
     }
 
     /// <summary>
@@ -144,6 +157,7 @@ internal sealed class TiffEncoder
 
         List<IfdEntry> entries = CommonEntries(mono, 1, 1, 0, mono.Height, [offset], [(uint)strip.Length], pageIndex, pageCount);
         entries.Add(IfdEntry.Long(TiffTags.T6Options, 0));
+        AddIccProfile(entries, mono, grayChannels: true);
         entries.Sort((a, b) => a.Tag.CompareTo(b.Tag));
         return WriteIfd(entries);
     }
@@ -300,6 +314,9 @@ internal sealed class TiffEncoder
         }
 
         public static IfdEntry Long(ushort tag, uint value) => Longs(tag, [value]);
+
+        /// <summary>An UNDEFINED (opaque byte) field such as an embedded ICC profile.</summary>
+        public static IfdEntry Undefined(ushort tag, byte[] bytes) => new(tag, TiffTags.TypeUndefined, (uint)bytes.Length, bytes);
 
         public static IfdEntry Longs(ushort tag, uint[] values)
         {

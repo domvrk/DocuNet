@@ -33,4 +33,39 @@ public sealed record ImageDecodeLimits
 
     /// <summary>Largest number of pages (TIFF IFDs) followed in one file.</summary>
     public int MaxPages { get; init; } = 10_000;
+
+    /// <summary>
+    /// Largest embedded ICC color profile accepted, in bytes (after decompression); defaults to 4 MiB. A larger
+    /// profile is ignored (the image decodes without it), and nothing beyond this budget is ever allocated for it.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">The value is zero or negative.</exception>
+    public int MaxIccProfileBytes
+    {
+        get => _maxIccProfileBytes;
+        init
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(value);
+            _maxIccProfileBytes = value;
+        }
+    }
+
+    /// <summary>
+    /// Largest total of the distinct embedded ICC profiles decoded for one document, in bytes; defaults to 16 MiB. It
+    /// bounds a multi-page TIFF, a PDF image extraction run and a PDF page render, so many distinct profiles cannot add
+    /// up beyond it: a profile that would exceed the budget is ignored (the image decodes without it). A profile shared
+    /// by several pages or images is decoded and charged once.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">The value is zero or negative.</exception>
+    public long MaxTotalIccProfileBytes
+    {
+        get => _maxTotalIccProfileBytes;
+        init
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(value);
+            _maxTotalIccProfileBytes = value;
+        }
+    }
+
+    private readonly int _maxIccProfileBytes = 4 * 1024 * 1024;
+    private readonly long _maxTotalIccProfileBytes = 16L * 1024 * 1024;
 }

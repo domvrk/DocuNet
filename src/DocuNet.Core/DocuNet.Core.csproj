@@ -7,6 +7,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="DocuNet.Imaging" />
     <InternalsVisibleTo Include="DocuNet.Pdf" />
   </ItemGroup>
 

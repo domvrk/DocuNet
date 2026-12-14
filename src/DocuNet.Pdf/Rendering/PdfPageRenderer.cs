@@ -18,6 +18,12 @@ namespace DocuNet.Pdf.Rendering;
 /// before any canvas is allocated.
 /// </para>
 /// <para>
+/// Color management: on a composited page, <c>/ICCBased</c> images and colors with a Matrix/TRC RGB or gray TRC profile
+/// are converted to sRGB (other profiles fall back to their device or <c>/Alternate</c> space). A native full-page image
+/// keeps its device values and instead carries its ICC profile (<see cref="RasterImage.HasIccProfile"/>), so the round
+/// trip stays lossless; <see cref="DocuNet.Imaging.Color.IccColorConverter"/> converts it to sRGB on demand.
+/// </para>
+/// <para>
 /// <c>/Rotate</c> is applied to the finished raster. All work is bounded by <see cref="RenderBudget"/> and the
 /// caller's <see cref="ImageDecodeLimits"/>.
 /// </para>
@@ -75,7 +81,7 @@ internal static class PdfPageRenderer
         IReadOnlyList<byte[]> content = DecodeContent(page, warnings);
 
         // Fonts and form XObject contents parsed by the probe pass are reused by the composite pass.
-        var cache = new RenderCache(page.Document, warnings);
+        var cache = new RenderCache(page.Document, warnings, limits);
         RasterImage? native = TryRenderNative(page, content, box, limits, Math.Max(1L, limits.MaxPixelBufferBytes / 3), cache);
         RasterImage unrotated;
         if (native is not null)
@@ -172,7 +178,7 @@ internal static class PdfPageRenderer
         RasterImage decoded;
         try
         {
-            decoded = PdfImageExtractor.DecodeImage(draw.Image, nativeLimits, cache.Warnings);
+            decoded = PdfImageExtractor.DecodeImage(draw.Image, nativeLimits, cache.Warnings, cache.IccProfiles);
         }
         catch (Exception ex) when (IsSkippable(ex, cache.Warnings))
         {
@@ -233,7 +239,7 @@ internal static class PdfPageRenderer
 
         // Page space (points, y up) → canvas pixels (y down), with the visible box's top-left corner at the origin.
         var pageToDevice = new PdfMatrix(scale, 0, 0, -scale, -box.Left * scale, box.Top * scale);
-        var device = new RasterDevice(canvas, pageToDevice, budget, cache.Warnings);
+        var device = new RasterDevice(canvas, pageToDevice, budget, cache.Warnings, cache.IccProfiles);
         var context = new RenderContext(cache, device, budget);
         var state = new GraphicsState { Clip = device.FullClip };
         new ContentInterpreter(context, page.Resources, state, formDepth: 0).Run(content);
@@ -292,6 +298,6 @@ internal static class PdfPageRenderer
             }
         }
 
-        return result;
+        return image.CarryIccProfileTo(result);
     }
 }

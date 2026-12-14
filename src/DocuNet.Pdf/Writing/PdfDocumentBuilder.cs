@@ -1,9 +1,11 @@
 using System.Globalization;
 using System.IO.Compression;
+using System.Security.Cryptography;
 using System.Text;
 using DocuNet.Core.Codecs;
 using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
+using DocuNet.Imaging.Color;
 using DocuNet.Imaging.Jpeg;
 using DocuNet.Pdf.Objects;
 
@@ -25,12 +27,20 @@ namespace DocuNet.Pdf.Writing;
 ///   <item><c>Mono1</c> → <c>/DeviceGray</c>, 1 bit per component (1 = white, as in <see cref="PixelFormat.Mono1"/>).</item>
 /// </list>
 /// <para>
+/// An image carrying an ICC profile that matches its color family (RGB or gray) is written with an
+/// <c>[/ICCBased stream]</c> color space instead (<c>/N</c> 3 or 1, device <c>/Alternate</c>). Identical profiles are
+/// embedded once per document and shared by every page that uses them.
+/// </para>
+/// <para>
 /// Images are encoded when added, so later changes to a <see cref="RasterImage"/> do not affect the document.
 /// <see cref="AddJpegPage"/> embeds existing JPEG files verbatim (no recompression).
 /// </para>
 /// </remarks>
 public sealed class PdfDocumentBuilder
 {
+    /// <summary>The largest JPEG <c>APP2</c> ICC profile carried into an <c>/ICCBased</c> space (255 full chunks).</summary>
+    private const int MaxJpegIccProfileBytes = 255 * JpegEncoder.MaxIccChunkBytes;
+
     private readonly List<PageEntry> _pages = [];
 
     /// <summary>The document title (<c>/Title</c> in the <c>/Info</c> dictionary).</summary>
@@ -74,6 +84,11 @@ public sealed class PdfDocumentBuilder
             _ => throw new ArgumentException($"Unsupported pixel format {image.Format}.", nameof(image)),
         };
 
+        if (image.HasIccProfile && IccProfile.IsCompatible(image.IccProfile, image.Format))
+        {
+            entry = entry with { IccProfile = image.GetIccProfileBytes() };
+        }
+
         _pages.Add(new PageEntry(PageSize(image.WidthPoints), PageSize(image.HeightPoints), entry));
         return this;
     }
@@ -81,6 +96,12 @@ public sealed class PdfDocumentBuilder
     /// <summary>
     /// Adds a page showing an existing JPEG file, embedded byte-for-byte with <c>/Filter /DCTDecode</c>.
     /// </summary>
+    /// <remarks>
+    /// When the JPEG carries a valid ICC profile in its <c>APP2 "ICC_PROFILE"</c> markers whose color space matches its
+    /// components (gray for one, RGB for three), the image's color space is <c>[/ICCBased stream]</c> with that profile
+    /// (embedded once per distinct profile) instead of <c>/DeviceGray</c> or <c>/DeviceRGB</c>. The JPEG data itself is
+    /// never changed.
+    /// </remarks>
     /// <param name="jpegBytes">
     /// A complete baseline or extended sequential JPEG file (8-bit, 1 or 3 components; the formats
     /// <see cref="JpegCodec"/> decodes, so the page can be read back by this library).
@@ -99,7 +120,11 @@ public sealed class PdfDocumentBuilder
         var entries = ImageHeader(info.Width, info.Height, info.Components == 1 ? "DeviceGray" : "DeviceRGB", bitsPerComponent: 8);
         entries.Add(new("Filter", new PdfName("DCTDecode")));
 
-        var entry = new ImageEntry(entries, jpegBytes.ToArray(), SoftMask: null);
+        // The JPEG's own APP2 ICC profile (read without touching the bytes, which are embedded verbatim) becomes the
+        // image's /ICCBased color space when it fits the component count.
+        byte[]? profile = JpegDecoder.ReadIccProfile(jpegBytes.Span, MaxJpegIccProfileBytes);
+        PixelFormat format = info.Components == 1 ? PixelFormat.Gray8 : PixelFormat.Rgb24;
+        var entry = new ImageEntry(entries, jpegBytes.ToArray(), SoftMask: null, profile is not null && IccProfile.IsCompatible(profile, format) ? profile : null);
         _pages.Add(new PageEntry(PageSize(info.Width * 72.0 / resolvedX), PageSize(info.Height * 72.0 / resolvedY), entry));
         return this;
     }
@@ -119,9 +144,10 @@ public sealed class PdfDocumentBuilder
         PdfIndirectReference pagesRoot = writer.Allocate();
 
         var kids = new List<PdfObject>(_pages.Count);
+        var iccStreams = new Dictionary<string, PdfIndirectReference>(StringComparer.Ordinal);
         foreach (PageEntry page in _pages)
         {
-            kids.Add(WritePage(writer, page, pagesRoot));
+            kids.Add(WritePage(writer, page, pagesRoot, iccStreams));
         }
 
         writer.WriteObject(pagesRoot, Dict(
@@ -143,9 +169,10 @@ public sealed class PdfDocumentBuilder
         return buffer.ToArray();
     }
 
-    private static PdfIndirectReference WritePage(PdfWriter writer, PageEntry page, PdfIndirectReference parent)
+    private static PdfIndirectReference WritePage(
+        PdfWriter writer, PageEntry page, PdfIndirectReference parent, Dictionary<string, PdfIndirectReference> iccStreams)
     {
-        PdfIndirectReference image = WriteImage(writer, page.Image);
+        PdfIndirectReference image = WriteImage(writer, page.Image, iccStreams);
 
         string width = PdfWriter.FormatReal(page.Width);
         string height = PdfWriter.FormatReal(page.Height);
@@ -164,15 +191,44 @@ public sealed class PdfDocumentBuilder
             ("Contents", contents)));
     }
 
-    private static PdfIndirectReference WriteImage(PdfWriter writer, ImageEntry image)
+    private static PdfIndirectReference WriteImage(PdfWriter writer, ImageEntry image, Dictionary<string, PdfIndirectReference> iccStreams)
     {
         var entries = new List<KeyValuePair<string, PdfObject>>(image.Entries);
         if (image.SoftMask is { } mask)
         {
-            entries.Add(new("SMask", WriteImage(writer, mask)));
+            entries.Add(new("SMask", WriteImage(writer, mask, iccStreams)));
+        }
+
+        if (image.IccProfile is { } profile)
+        {
+            int index = entries.FindIndex(e => e.Key == "ColorSpace");
+            entries[index] = new("ColorSpace", new PdfArray(new PdfName("ICCBased"), WriteIccProfile(writer, profile, iccStreams)));
         }
 
         return writer.WriteObject(new PdfStream(new PdfDictionary(entries), image.Data));
+    }
+
+    /// <summary>
+    /// Writes an ICC profile as a Flate-compressed <c>/ICCBased</c> stream (§8.6.5.5) with <c>/N</c> and a device
+    /// <c>/Alternate</c>, once per distinct profile (keyed by SHA-256): pages sharing a profile reference one stream.
+    /// </summary>
+    private static PdfIndirectReference WriteIccProfile(PdfWriter writer, byte[] profile, Dictionary<string, PdfIndirectReference> iccStreams)
+    {
+        string key = Convert.ToHexString(SHA256.HashData(profile));
+        if (iccStreams.TryGetValue(key, out PdfIndirectReference? existing))
+        {
+            return existing;
+        }
+
+        bool gray = IccProfile.ReadColorSpace(profile) == IccColorSpace.Gray;
+        PdfDictionary dictionary = Dict(
+            ("N", new PdfInteger(gray ? 1 : 3)),
+            ("Alternate", new PdfName(gray ? "DeviceGray" : "DeviceRGB")),
+            ("Filter", new PdfName("FlateDecode")));
+
+        PdfIndirectReference reference = writer.WriteObject(new PdfStream(dictionary, ZlibCompress(profile, CompressionLevel.Optimal)));
+        iccStreams[key] = reference;
+        return reference;
     }
 
     private PdfDictionary? BuildInfo()
@@ -239,8 +295,9 @@ public sealed class PdfDocumentBuilder
         if (options.Compression == PdfImageCompression.Jpeg)
         {
             using var jpeg = new MemoryStream();
+            // The profile goes into an /ICCBased color space, so it is not duplicated in APP2 markers of the JPEG data.
             new JpegCodec().Encode(
-                Document.FromRaster(colorImage),
+                Document.FromRaster(colorImage.WithIccProfileSharingBuffer(null)),
                 jpeg,
                 new EncodeOptions { Quality = options.JpegQuality });
 
@@ -406,7 +463,12 @@ public sealed class PdfDocumentBuilder
         return new PdfDictionary(list);
     }
 
-    private sealed record ImageEntry(IReadOnlyList<KeyValuePair<string, PdfObject>> Entries, byte[] Data, ImageEntry? SoftMask);
+    /// <param name="Entries">The image dictionary entries (with a device <c>/ColorSpace</c>).</param>
+    /// <param name="Data">The encoded samples.</param>
+    /// <param name="SoftMask">The alpha channel as a soft-mask image, or null.</param>
+    /// <param name="IccProfile">An ICC profile replacing the device color space with <c>/ICCBased</c>, or null.</param>
+    private sealed record ImageEntry(
+        IReadOnlyList<KeyValuePair<string, PdfObject>> Entries, byte[] Data, ImageEntry? SoftMask, byte[]? IccProfile = null);
 
     private sealed record PageEntry(double Width, double Height, ImageEntry Image);
 }

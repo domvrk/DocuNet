@@ -1,6 +1,7 @@
 using DocuNet.Core.Imaging;
 using DocuNet.Imaging;
 using DocuNet.Imaging.Ccitt;
+using DocuNet.Imaging.Color;
 using DocuNet.Imaging.Jpeg;
 using DocuNet.Pdf.Filters;
 using DocuNet.Pdf.Objects;
@@ -26,6 +27,15 @@ namespace DocuNet.Pdf;
 ///   </item>
 ///   <item>The <c>/Decode</c> array (e.g. <c>[1 0]</c> inverts a grayscale image) and <c>/ImageMask</c> stencils.</item>
 ///   <item>An <c>/SMask</c> soft mask, which turns the result into <see cref="PixelFormat.Rgba32"/>.</item>
+///   <item>
+///     The ICC profile of an <c>/ICCBased</c> image (or <c>/Indexed</c> image over an <c>/ICCBased</c> base), or else the
+///     <c>APP2</c> profile of a <c>/DCTDecode</c> image, is attached to the result (<see cref="RasterImage.HasIccProfile"/>)
+///     when it is structurally valid and matches the <em>source</em> color space and <c>/N</c>. A gray image expanded to
+///     <c>Rgba32</c> by its <c>/SMask</c> instead has a gray TRC profile applied (after <c>/Matte</c> is undone); CMYK
+///     images, converted to RGB, never carry a profile. An unusable profile (corrupt, truncated, oversized, mismatched)
+///     falls back to the <c>/Alternate</c> space when it has <c>/N</c> components, else to the device space. Profiles are
+///     shared per profile stream and bounded in total by <see cref="ImageDecodeLimits.MaxTotalIccProfileBytes"/>.
+///   </item>
 /// </list>
 /// <para>Output formats: 1-bit gray images and stencil masks give <c>Mono1</c> (1 = white / unpainted),
 /// other gray images <c>Gray8</c>, color images <c>Rgb24</c> (16-bit samples keep their high byte), and images
@@ -60,7 +70,14 @@ public static class PdfImageExtractor
     /// <c>/SMask</c> or <c>/Matte</c> is dropped. Limits are enforced in every mode.
     /// </summary>
     internal static RasterImage DecodeImage(PdfImageXObject image, ImageDecodeLimits limits, PdfWarnings warnings) =>
-        Decode(image, limits, allowSoftMask: true, warnings);
+        DecodeImage(image, limits, warnings, new PdfIccProfileCache(image.Document, limits));
+
+    /// <summary>
+    /// Like <see cref="DecodeImage(PdfImageXObject, ImageDecodeLimits, PdfWarnings)"/>, reading ICC profiles through
+    /// <paramref name="iccProfiles"/>, which shares them (and their cumulative budget) across a render or extraction run.
+    /// </summary>
+    internal static RasterImage DecodeImage(PdfImageXObject image, ImageDecodeLimits limits, PdfWarnings warnings, PdfIccProfileCache iccProfiles) =>
+        Decode(image, limits, allowSoftMask: true, warnings, iccProfiles);
 
     /// <summary>Silent lenient recovery for a lenient document, strict otherwise.</summary>
     private static PdfWarnings ForDocument(PdfDocument document) =>
@@ -81,6 +98,7 @@ public static class PdfImageExtractor
         limits ??= ImageDecodeLimits.Default;
 
         var images = new List<RasterImage>();
+        var iccProfiles = new PdfIccProfileCache(page.Document, limits);
         long total = 0;
         foreach (PdfImageXObject xobject in page.GetImageXObjects())
         {
@@ -92,7 +110,7 @@ public static class PdfImageExtractor
             }
 
             ImageDecodeLimits budget = remaining < limits.MaxPixelBufferBytes ? limits with { MaxPixelBufferBytes = remaining } : limits;
-            RasterImage image = Decode(xobject, budget, allowSoftMask: true, warnings);
+            RasterImage image = Decode(xobject, budget, allowSoftMask: true, warnings, iccProfiles);
             total += (long)image.Stride * image.Height;
             if (total > limits.MaxTotalPixelBytes)
             {
@@ -105,7 +123,8 @@ public static class PdfImageExtractor
         return images;
     }
 
-    private static RasterImage Decode(PdfImageXObject image, ImageDecodeLimits limits, bool allowSoftMask, PdfWarnings warnings)
+    private static RasterImage Decode(
+        PdfImageXObject image, ImageDecodeLimits limits, bool allowSoftMask, PdfWarnings warnings, PdfIccProfileCache iccProfiles)
     {
         int width = image.Width;
         int height = image.Height;
@@ -130,7 +149,7 @@ public static class PdfImageExtractor
                 // Constructing the mask reads its /Filter chain, which may itself be malformed.
                 mask = new PdfImageXObject(document, image.Name + "/SMask", maskStream);
                 ValidateSoftMask(mask);
-                alpha = Decode(mask, limits, allowSoftMask: false, warnings);
+                alpha = Decode(mask, limits, allowSoftMask: false, warnings, iccProfiles);
             }
             catch (Exception ex) when (warnings.Lenient && IsCorruptData(ex))
             {
@@ -140,13 +159,15 @@ public static class PdfImageExtractor
             }
         }
 
-        ColorSpaceInfo colorSpace;
-        bool matteHandledInParentSpace = false;
-        RasterImage result = DecodeBase(image, limits, mask, alpha, warnings, out colorSpace, out matteHandledInParentSpace);
+        RasterImage result = DecodeBase(image, limits, mask, alpha, warnings, iccProfiles, out ColorSpaceInfo colorSpace, out bool matteHandledInParentSpace);
+
+        // The profile describes the source samples, so it is chosen (and validated) before the soft mask expands them.
+        (byte[]? profile, IccColorSpace profileSpace) = SourceProfile(image, colorSpace, result, iccProfiles);
 
         if (mask is not null && alpha is not null)
         {
-            byte[]? matte;
+            byte[]? matte = null;
+            bool applyMask = true;
             try
             {
                 matte = matteHandledInParentSpace ? null : ReadMatte(mask, colorSpace, result, alpha);
@@ -154,13 +175,46 @@ public static class PdfImageExtractor
             catch (PdfParseException ex) when (warnings.Lenient)
             {
                 warnings.Add($"Image /{image.Name}: the soft mask with a broken /Matte was ignored ({ex.Message})");
-                return result;
+                applyMask = false;
             }
 
-            return ApplySoftMask(result, alpha, matte, limits, image.Name);
+            if (applyMask)
+            {
+                // /Matte is undone in the source color space; a gray profile is then applied to the expanded channels.
+                result = ApplySoftMask(result, alpha, matte, limits, image.Name);
+            }
         }
 
-        return result;
+        return IccColorConverter.AttachSourceProfile(result, profile, profileSpace);
+    }
+
+    /// <summary>
+    /// The ICC profile describing an image's source samples, with the color space it must have: the validated profile
+    /// of an <c>/ICCBased</c> space (or of the <c>/ICCBased</c> base of an <c>/Indexed</c> space), else the profile
+    /// embedded in a <c>/DCTDecode</c> image's JPEG data. CMYK sources (converted to RGB here) and stencil masks get
+    /// none.
+    /// </summary>
+    private static (byte[]? Profile, IccColorSpace ColorSpace) SourceProfile(
+        PdfImageXObject image, ColorSpaceInfo colorSpace, RasterImage decoded, PdfIccProfileCache iccProfiles)
+    {
+        if (image.IsImageMask)
+        {
+            return (null, IccColorSpace.Unknown);
+        }
+
+        ColorSpaceInfo source = colorSpace.Model == ColorModel.Indexed ? colorSpace.Base! : colorSpace;
+        if (source.IccStream is { } stream)
+        {
+            return (iccProfiles.Get(stream), PdfIccProfiles.ColorSpaceFor(source.Components));
+        }
+
+        // A JPEG's own APP2 profile, kept by DecodeJpeg when the PDF declares a device or CIE space.
+        if (decoded.HasIccProfile && source.Model is ColorModel.Gray or ColorModel.Rgb && iccProfiles.TryCharge(decoded.IccProfile.Length))
+        {
+            return (decoded.GetIccProfileBytes(), source.Model == ColorModel.Gray ? IccColorSpace.Gray : IccColorSpace.Rgb);
+        }
+
+        return (null, IccColorSpace.Unknown);
     }
 
     /// <summary>Decodes the image's own samples (no soft mask applied yet).</summary>
@@ -170,14 +224,15 @@ public static class PdfImageExtractor
         PdfImageXObject? mask,
         RasterImage? alpha,
         PdfWarnings warnings,
+        PdfIccProfileCache iccProfiles,
         out ColorSpaceInfo colorSpace,
         out bool matteHandledInParentSpace)
     {
         matteHandledInParentSpace = false;
         return image.ImageCodecFilter switch
         {
-            null or "CCITTFaxDecode" => DecodeSamples(image, limits, mask, alpha, warnings, out colorSpace, out matteHandledInParentSpace),
-            "DCTDecode" => DecodeJpeg(image, limits, warnings, out colorSpace),
+            null or "CCITTFaxDecode" => DecodeSamples(image, limits, mask, alpha, warnings, iccProfiles, out colorSpace, out matteHandledInParentSpace),
+            "DCTDecode" => DecodeJpeg(image, limits, warnings, iccProfiles, out colorSpace),
             string codec => throw new PdfParseException($"Image /{image.Name} uses the unsupported image codec /{codec}"),
         };
     }
@@ -246,9 +301,10 @@ public static class PdfImageExtractor
         return matte;
     }
 
-    private static RasterImage DecodeJpeg(PdfImageXObject image, ImageDecodeLimits limits, PdfWarnings warnings, out ColorSpaceInfo colorSpace)
+    private static RasterImage DecodeJpeg(
+        PdfImageXObject image, ImageDecodeLimits limits, PdfWarnings warnings, PdfIccProfileCache iccProfiles, out ColorSpaceInfo colorSpace)
     {
-        colorSpace = ParseColorSpace(image.ColorSpace, image.Document, depth: 0, image.Name);
+        colorSpace = ParseColorSpace(image.ColorSpace, image.Document, depth: 0, image.Name, iccProfiles);
         int declared = colorSpace.Model == ColorModel.Indexed ? 0 : colorSpace.Components;
         if (declared is not (1 or 3))
         {
@@ -269,14 +325,21 @@ public static class PdfImageExtractor
 
         // A JPEG file may legitimately be larger than its pixels (metadata, ICC profiles), but not without bound.
         long expected = (long)image.Width * image.Height * declared;
-        long budget = Math.Min(Math.Min(limits.MaxInputBytes, limits.MaxPixelBufferBytes), (2 * expected) + (1 << 20));
+        long dctCap = (2 * expected) + (1L << 20) + limits.MaxIccProfileBytes;
+        long budget = Math.Min(limits.MaxInputBytes, Math.Min(limits.MaxPixelBufferBytes + limits.MaxIccProfileBytes, dctCap));
         byte[] jpeg = DecodeStreamData(image, budget).Data;
         if (jpeg.Length > limits.MaxInputBytes)
         {
             throw ImageCodecException.LimitExceeded($"PDF: image /{image.Name} JPEG data of {jpeg.Length} bytes exceeds the {limits.MaxInputBytes} byte limit");
         }
 
-        RasterImage decoded = JpegDecoder.Decode(jpeg, limits, ReadColorTransform(image), warnings.Lenient, out string? recovery);
+        long remainingIcc = iccProfiles.RemainingBytes;
+        int jpegIccLimit = remainingIcc <= 0 ? 1 : (int)Math.Min(limits.MaxIccProfileBytes, remainingIcc);
+        ImageDecodeLimits jpegLimits = jpegIccLimit == limits.MaxIccProfileBytes
+            ? limits
+            : limits with { MaxIccProfileBytes = jpegIccLimit };
+
+        RasterImage decoded = JpegDecoder.Decode(jpeg, jpegLimits, ReadColorTransform(image), warnings.Lenient, out string? recovery);
         if (recovery is not null)
         {
             warnings.Add($"Image /{image.Name}: damaged JPEG data was partially recovered ({recovery})");
@@ -295,10 +358,12 @@ public static class PdfImageExtractor
                 $"Image /{image.Name}: the JPEG has {components} component(s) but /ColorSpace {image.ColorSpace} needs {declared}");
         }
 
+        // The JPEG's own ICC profile (if any) is kept for the caller, which uses it only when the PDF color space has
+        // no /ICCBased profile of its own.
         byte[][]? luts = BuildComponentLuts(image, components, bitsPerComponent: 8);
         if (luts is null)
         {
-            return new RasterImage(decoded.Width, decoded.Height, decoded.Format, decoded.ReadOnlyData.ToArray());
+            return decoded.CarryIccProfileTo(new RasterImage(decoded.Width, decoded.Height, decoded.Format, decoded.ReadOnlyData.ToArray()));
         }
 
         // Apply a non-default /Decode mapping (e.g. [1 0 1 0 1 0] for an inverted JPEG) to the decoded samples.
@@ -308,7 +373,7 @@ public static class PdfImageExtractor
             pixels[i] = luts[i % components][pixels[i]];
         }
 
-        return new RasterImage(decoded.Width, decoded.Height, decoded.Format, pixels);
+        return decoded.CarryIccProfileTo(new RasterImage(decoded.Width, decoded.Height, decoded.Format, pixels));
     }
 
     /// <summary>Reads <c>/ColorTransform</c> from the <c>/DCTDecode</c> step's <c>/DecodeParms</c>; null when absent.</summary>
@@ -332,6 +397,7 @@ public static class PdfImageExtractor
         PdfImageXObject? mask,
         RasterImage? alpha,
         PdfWarnings warnings,
+        PdfIccProfileCache iccProfiles,
         out ColorSpaceInfo colorSpace,
         out bool matteHandledInParentSpace)
     {
@@ -344,7 +410,7 @@ public static class PdfImageExtractor
 
         colorSpace = image.IsImageMask
             ? ColorSpaceInfo.Gray
-            : ParseColorSpace(image.ColorSpace, document, depth: 0, image.Name);
+            : ParseColorSpace(image.ColorSpace, document, depth: 0, image.Name, iccProfiles);
 
         if (bpc is not (1 or 2 or 4 or 8 or 16) || (colorSpace.Model == ColorModel.Indexed && bpc == 16))
         {
@@ -891,7 +957,7 @@ public static class PdfImageExtractor
         return false;
     }
 
-    private static ColorSpaceInfo ParseColorSpace(PdfObject? value, PdfDocument document, int depth, string name)
+    private static ColorSpaceInfo ParseColorSpace(PdfObject? value, PdfDocument document, int depth, string name, PdfIccProfileCache iccProfiles)
     {
         if (depth > MaxColorSpaceDepth)
         {
@@ -905,7 +971,7 @@ public static class PdfImageExtractor
                 return FromFamily(family.Value, name);
 
             case PdfArray { Count: > 0 } array when array.TryGetName(0, out PdfName family, document):
-                return FromArray(array, family.Value, document, depth, name);
+                return FromArray(array, family.Value, document, depth, name, iccProfiles);
 
             case PdfNull:
                 throw new PdfParseException($"Image /{name} has no /ColorSpace");
@@ -923,7 +989,7 @@ public static class PdfImageExtractor
         _ => throw new PdfParseException($"Image /{name} uses the unsupported color space /{family}"),
     };
 
-    private static ColorSpaceInfo FromArray(PdfArray array, string family, PdfDocument document, int depth, string name)
+    private static ColorSpaceInfo FromArray(PdfArray array, string family, PdfDocument document, int depth, string name, PdfIccProfileCache iccProfiles)
     {
         switch (family)
         {
@@ -936,35 +1002,70 @@ public static class PdfImageExtractor
                     throw new PdfParseException($"Image /{name}: /ICCBased color space without a profile stream");
                 }
 
-                if (profile.Dictionary.TryGetInt("N", out int n, document))
-                {
-                    return n switch
-                    {
-                        1 => ColorSpaceInfo.Gray,
-                        3 => ColorSpaceInfo.Rgb,
-                        4 => ColorSpaceInfo.Cmyk,
-                        _ => throw new PdfParseException($"Image /{name}: /ICCBased profile has an unsupported /N {n}"),
-                    };
-                }
-
-                return ParseColorSpace(profile.Dictionary.Get("Alternate"), document, depth + 1, name);
+                return FromIccBased(profile, document, depth, name, iccProfiles);
 
             case "Indexed" or "I":
-                return ParseIndexed(array, document, depth, name);
+                return ParseIndexed(array, document, depth, name, iccProfiles);
 
             default:
                 throw new PdfParseException($"Image /{name} uses the unsupported color space /{family}");
         }
     }
 
-    private static ColorSpaceInfo ParseIndexed(PdfArray array, PdfDocument document, int depth, string name)
+    /// <summary>
+    /// An <c>/ICCBased</c> space (ISO 32000-1 §8.6.5.5, Table 66): the <c>/N</c> device model carrying the profile stream
+    /// when the profile is usable (see <see cref="PdfIccProfileCache"/>). When it is not (corrupt, truncated, oversized,
+    /// not matching <c>/N</c>), the explicit <c>/Alternate</c> space is used if it is supported and has <c>/N</c>
+    /// components, else the default device space for <c>/N</c>.
+    /// </summary>
+    private static ColorSpaceInfo FromIccBased(PdfStream profile, PdfDocument document, int depth, string name, PdfIccProfileCache iccProfiles)
+    {
+        if (!profile.Dictionary.TryGetInt("N", out int n, document))
+        {
+            return ParseColorSpace(profile.Dictionary.Get("Alternate"), document, depth + 1, name, iccProfiles);
+        }
+
+        ColorSpaceInfo device = n switch
+        {
+            1 => ColorSpaceInfo.Gray,
+            3 => ColorSpaceInfo.Rgb,
+            4 => ColorSpaceInfo.Cmyk,
+            _ => throw new PdfParseException($"Image /{name}: /ICCBased profile has an unsupported /N {n}"),
+        };
+
+        if (iccProfiles.Get(profile) is not null)
+        {
+            return device with { IccStream = profile };
+        }
+
+        PdfObject? alternate = profile.Dictionary.Get("Alternate", document);
+        if (alternate is not (null or PdfNull))
+        {
+            try
+            {
+                ColorSpaceInfo resolved = ParseColorSpace(alternate, document, depth + 1, name, iccProfiles);
+                if (resolved.Model != ColorModel.Indexed && resolved.Components == n)
+                {
+                    return resolved;
+                }
+            }
+            catch (PdfParseException)
+            {
+                // An unsupported or malformed /Alternate: use the default device space instead.
+            }
+        }
+
+        return device;
+    }
+
+    private static ColorSpaceInfo ParseIndexed(PdfArray array, PdfDocument document, int depth, string name, PdfIccProfileCache iccProfiles)
     {
         if (array.Count < 4)
         {
             throw new PdfParseException($"Image /{name}: /Indexed color space needs [/Indexed base hival lookup]");
         }
 
-        ColorSpaceInfo baseSpace = ParseColorSpace(array[1], document, depth + 1, name);
+        ColorSpaceInfo baseSpace = ParseColorSpace(array[1], document, depth + 1, name, iccProfiles);
         if (baseSpace.Model == ColorModel.Indexed)
         {
             throw new PdfParseException($"Image /{name}: the base of an /Indexed color space cannot be /Indexed");
@@ -1057,6 +1158,9 @@ internal enum ColorModel
 /// <summary>A parsed image color space.</summary>
 internal sealed record ColorSpaceInfo(ColorModel Model, int Components, ColorSpaceInfo? Base = null, byte[]? Palette = null, int HiVal = 0)
 {
+    /// <summary>The usable ICC profile stream of an <c>/ICCBased</c> space, or null.</summary>
+    public PdfStream? IccStream { get; init; }
+
     public static readonly ColorSpaceInfo Gray = new(ColorModel.Gray, 1);
     public static readonly ColorSpaceInfo Rgb = new(ColorModel.Rgb, 3);
     public static readonly ColorSpaceInfo Cmyk = new(ColorModel.Cmyk, 4);

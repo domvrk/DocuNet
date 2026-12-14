@@ -377,7 +377,7 @@ internal sealed partial class ContentInterpreter
     private void SetColorSpace(bool stroke)
     {
         if (_operandCount == 0 || _operands[_operandCount - 1].Value is not string name
-            || PdfColorSpace.Resolve(new PdfName(name), _resources, Document) is not { } space)
+            || PdfColorSpace.Resolve(new PdfName(name), _resources, Document, _context.GetIccTransform) is not { } space)
         {
             return;
         }

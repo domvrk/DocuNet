@@ -1,3 +1,4 @@
+using DocuNet.Imaging.Color;
 using DocuNet.Pdf.Filters;
 using DocuNet.Pdf.Objects;
 
@@ -7,15 +8,22 @@ namespace DocuNet.Pdf.Rendering;
 /// Parsed resources of one page render: fonts and decoded form XObject contents. They depend only on the document, so
 /// the probe pass and the composite pass of a page share one cache and parse each resource once.
 /// </summary>
-internal sealed class RenderCache(PdfDocument document, PdfWarnings warnings)
+internal sealed class RenderCache(PdfDocument document, PdfWarnings warnings, DocuNet.Imaging.ImageDecodeLimits limits)
 {
     private const int MaxFontsPerPage = 256;
 
     private readonly Dictionary<PdfDictionary, PdfFont> _fonts = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<PdfStream, byte[]?> _formContents = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<PdfStream, IccTransform?> _iccTransforms = new(ReferenceEqualityComparer.Instance);
     private long _formBytes;
 
     public PdfDocument Document { get; } = document;
+
+    /// <summary>
+    /// The ICC profiles decoded by this render (for <c>/ICCBased</c> images and colors alike), shared by PDF object and
+    /// bounded in total by <see cref="DocuNet.Imaging.ImageDecodeLimits.MaxTotalIccProfileBytes"/>.
+    /// </summary>
+    public PdfIccProfileCache IccProfiles { get; } = new(document, limits);
 
     /// <summary>The recovery mode and warnings of this render.</summary>
     public PdfWarnings Warnings { get; } = warnings;
@@ -73,6 +81,33 @@ internal sealed class RenderCache(PdfDocument document, PdfWarnings warnings)
         _formContents[form] = content;
         return content;
     }
+
+    /// <summary>
+    /// The sRGB transform of an <c>ICCBased</c> profile stream, parsed once per render; null when the profile is
+    /// unusable (see <see cref="PdfIccProfileCache"/>) or not a Matrix/TRC RGB or gray TRC profile.
+    /// </summary>
+    /// <remarks>
+    /// The profile bytes come from <see cref="IccProfiles"/> (so they count against its total budget), and a transform
+    /// retains only compact fixed-size tables (<see cref="IccTransform.RetainedBytes"/>), never the profile's own
+    /// curves; at most <see cref="PdfIccProfileCache.MaxEntries"/> transforms are cached.
+    /// </remarks>
+    public IccTransform? GetIccTransform(PdfStream profileStream)
+    {
+        if (_iccTransforms.TryGetValue(profileStream, out IccTransform? transform))
+        {
+            return transform;
+        }
+
+        transform = IccProfiles.Get(profileStream) is { } bytes && IccProfile.TryParse(bytes, out IccProfile? profile)
+            ? IccTransform.TryCreate(profile)
+            : null;
+        if (_iccTransforms.Count < PdfIccProfileCache.MaxEntries)
+        {
+            _iccTransforms[profileStream] = transform;
+        }
+
+        return transform;
+    }
 }
 
 /// <summary>State shared by the interpreters of a page and of the form XObjects it draws.</summary>
@@ -92,6 +127,9 @@ internal sealed class RenderContext(RenderCache cache, IRenderDevice device, Ren
 
     /// <summary>The decoded content of a form XObject (see <see cref="RenderCache.GetFormContent"/>).</summary>
     public byte[]? GetFormContent(PdfStream form) => cache.GetFormContent(form);
+
+    /// <summary>The sRGB transform of an <c>ICCBased</c> profile stream (see <see cref="RenderCache.GetIccTransform"/>).</summary>
+    public IccTransform? GetIccTransform(PdfStream profileStream) => cache.GetIccTransform(profileStream);
 
     /// <summary>The recovery mode and warnings of this render.</summary>
     public PdfWarnings Warnings => cache.Warnings;

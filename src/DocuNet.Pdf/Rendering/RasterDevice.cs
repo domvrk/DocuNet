@@ -1,5 +1,6 @@
 using DocuNet.Core.Imaging;
 using DocuNet.Imaging;
+using DocuNet.Imaging.Color;
 using DocuNet.Pdf.Filters;
 using DocuNet.Pdf.Objects;
 using DocuNet.Pdf.Parsing;
@@ -24,13 +25,16 @@ internal sealed class RasterDevice : IRenderDevice
     private readonly PdfWarnings _warnings;
     private readonly ScanlineRasterizer _rasterizer = new();
     private readonly Dictionary<PdfStream, RasterImage?> _images = new(ReferenceEqualityComparer.Instance);
+    private readonly PdfIccProfileCache _iccProfiles;
 
     /// <param name="canvas">The RGB24 canvas (already filled with the page background).</param>
     /// <param name="pageToDevice">Maps page space (points) to canvas pixels.</param>
     /// <param name="budget">The render budget.</param>
     /// <param name="warnings">The recovery mode; skipped images are recorded here.</param>
-    public RasterDevice(RasterImage canvas, PdfMatrix pageToDevice, RenderBudget budget, PdfWarnings warnings)
+    /// <param name="iccProfiles">The render's shared ICC profiles (and their cumulative budget).</param>
+    public RasterDevice(RasterImage canvas, PdfMatrix pageToDevice, RenderBudget budget, PdfWarnings warnings, PdfIccProfileCache iccProfiles)
     {
+        _iccProfiles = iccProfiles;
         _canvas = canvas;
         _pageToDevice = pageToDevice;
         _budget = budget;
@@ -330,12 +334,19 @@ internal sealed class RasterDevice : IRenderDevice
         RasterImage decoded;
         try
         {
-            decoded = PdfImageExtractor.DecodeImage(image, limits, _warnings);
+            decoded = PdfImageExtractor.DecodeImage(image, limits, _warnings, _iccProfiles);
         }
         catch (Exception ex) when (PdfPageRenderer.IsSkippable(ex, _warnings))
         {
             _warnings.Add($"Image /{image.Name} was skipped ({ex.Message})");
             return null;
+        }
+
+        if (decoded.HasIccProfile && !image.IsImageMask)
+        {
+            // An /ICCBased Matrix/TRC (or gray TRC) image is color managed to sRGB; other profiles keep the device values.
+            _budget.Allocate((long)decoded.Stride * decoded.Height);
+            IccColorConverter.TryConvertToSrgb(decoded, out decoded);
         }
 
         long bytes = (long)decoded.Width * decoded.Height * 4;

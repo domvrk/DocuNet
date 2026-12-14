@@ -1,11 +1,15 @@
 using System.Buffers.Binary;
 using DocuNet.Core.Imaging;
+using DocuNet.Imaging.Internal;
 
 namespace DocuNet.Imaging.Jpeg;
 
 /// <summary>Writes baseline (SOF0) JFIF JPEG files with the standard Annex K Huffman tables.</summary>
 internal sealed class JpegEncoder
 {
+    /// <summary>The largest ICC profile chunk per APP2 segment: 65533 bytes of payload minus the 14-byte chunk header.</summary>
+    internal const int MaxIccChunkBytes = 65533 - 14;
+
     private readonly Stream _output;
     private uint _bitBuffer;
     private int _bitCount;
@@ -55,6 +59,7 @@ internal sealed class JpegEncoder
         BinaryPrimitives.WriteUInt16BigEndian(jfif[8..], ToDensity(image.DpiX));
         BinaryPrimitives.WriteUInt16BigEndian(jfif[10..], ToDensity(image.DpiY));
         WriteSegment(0xE0, jfif);
+        WriteIccProfile(image, gray);
 
         WriteQuantTable(0, lumaQuant);
         if (!gray)
@@ -106,6 +111,39 @@ internal sealed class JpegEncoder
         sos[2 + (components * 2)] = 63;
         sos[3 + (components * 2)] = 0;
         WriteSegment(0xDA, sos);
+    }
+
+    /// <summary>
+    /// Writes the image's ICC profile as <c>APP2 "ICC_PROFILE\0"</c> chunks (ICC.1 Annex B.4) of at most
+    /// <see cref="MaxIccChunkBytes"/> bytes each, numbered from 1, when the profile's color space matches the encoded
+    /// channels (gray for one component, RGB for three). A profile needing more than 255 chunks cannot be represented
+    /// and is left out.
+    /// </summary>
+    private void WriteIccProfile(RasterImage image, bool gray)
+    {
+        if (!ImageIO.ShouldWriteIccProfile(image, gray))
+        {
+            return;
+        }
+
+        ReadOnlySpan<byte> profile = image.IccProfile;
+        int chunks = (profile.Length + MaxIccChunkBytes - 1) / MaxIccChunkBytes;
+        if (chunks > byte.MaxValue)
+        {
+            return;
+        }
+
+        int header = JpegDecoder.IccChunkHeader.Length + 2;
+        byte[] segment = new byte[header + Math.Min(profile.Length, MaxIccChunkBytes)];
+        JpegDecoder.IccChunkHeader.CopyTo(segment);
+        for (int i = 0; i < chunks; i++)
+        {
+            ReadOnlySpan<byte> part = profile.Slice(i * MaxIccChunkBytes, Math.Min(MaxIccChunkBytes, profile.Length - (i * MaxIccChunkBytes)));
+            segment[header - 2] = (byte)(i + 1);
+            segment[header - 1] = (byte)chunks;
+            part.CopyTo(segment.AsSpan(header));
+            WriteSegment(0xE2, segment.AsSpan(0, header + part.Length));
+        }
     }
 
     private static ushort ToDensity(double dpi) => (ushort)Math.Clamp(Math.Round(dpi), 1, ushort.MaxValue);

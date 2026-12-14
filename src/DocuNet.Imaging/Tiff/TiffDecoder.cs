@@ -31,6 +31,13 @@ internal sealed class TiffDecoder
     private TiffLzw.Scratch? _lzwScratch;
     private CcittGroup4.LineBuffers? _ccittScratch;
 
+    /// <summary>
+    /// The ICC profiles read so far, by the <c>(offset, count)</c> of their tag 34675 payload: pages referencing the same
+    /// payload share one immutable array (null when it was rejected).
+    /// </summary>
+    private readonly Dictionary<(long Offset, uint Count), byte[]?> _iccProfiles = [];
+    private long _iccBytes;
+
     private TiffDecoder(byte[] data, bool bigEndian, ImageDecodeLimits limits)
     {
         _data = data;
@@ -165,7 +172,7 @@ internal sealed class TiffDecoder
         (double dpiX, double dpiY) = ReadResolution(ifd);
         var image = new RasterImage(page.Width, page.Height, page.OutputFormat, new byte[pixelBytes], dpiX, dpiY);
         new PixelConverter(page, planes, colorMap, image).Convert();
-        return image;
+        return ImageIO.AttachIccProfile(image, ReadIccProfile(ifd), sourceGray: page.Photometric is 0 or 1);
     }
 
     private byte[][] DecodePlanes(Dictionary<ushort, Entry> ifd, PageLayout page)
@@ -337,6 +344,43 @@ internal sealed class TiffDecoder
 
         double scale = unit == 3 ? 2.54 : 1.0; // 3 = centimetres
         return (ImageIO.SanitizeDpi(rx * scale), ImageIO.SanitizeDpi(ry * scale));
+    }
+
+    /// <summary>
+    /// Reads the <c>InterColorProfile</c> tag (34675, UNDEFINED or BYTE). The profile is optional metadata: a tag of
+    /// another type, one lying outside the file, one over <see cref="ImageDecodeLimits.MaxIccProfileBytes"/>, or one
+    /// that would take the distinct profiles of the document over <see cref="ImageDecodeLimits.MaxTotalIccProfileBytes"/>
+    /// is ignored (nothing is allocated for it). Pages pointing at the same payload share one copy, charged once.
+    /// </summary>
+    private byte[]? ReadIccProfile(Dictionary<ushort, Entry> ifd)
+    {
+        if (!ifd.TryGetValue(TiffTags.InterColorProfile, out Entry entry)
+            || entry.Type is not (TiffTags.TypeUndefined or TiffTags.TypeByte)
+            || entry.Count == 0 || entry.Count > _limits.MaxIccProfileBytes
+            || entry.Offset < 0 || entry.Offset + entry.ByteLength > _data.Length)
+        {
+            return null;
+        }
+
+        (long, uint) key = (entry.Offset, entry.Count);
+        if (_iccProfiles.TryGetValue(key, out byte[]? cached))
+        {
+            return cached;
+        }
+
+        byte[]? profile = null;
+        if (_iccBytes + entry.ByteLength <= _limits.MaxTotalIccProfileBytes)
+        {
+            ReadOnlySpan<byte> bytes = _data.AsSpan((int)entry.Offset, (int)entry.ByteLength);
+            if (Color.IccProfile.IsStructurallyValid(bytes, out _))
+            {
+                profile = bytes.ToArray();
+                _iccBytes += profile.Length;
+            }
+        }
+
+        _iccProfiles[key] = profile;
+        return profile;
     }
 
     private ushort[] ReadColorMap(Dictionary<ushort, Entry> ifd, int bitsPerSample)

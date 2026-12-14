@@ -24,12 +24,16 @@ internal static class TiffTags
     public const ushort TileWidth = 322;
     public const ushort ExtraSamples = 338;
 
+    /// <summary>InterColorProfile: an embedded ICC profile (TIFF/EP, ICC.1 Annex B.5), UNDEFINED or BYTE values.</summary>
+    public const ushort InterColorProfile = 34675;
+
     // Field types.
     public const ushort TypeByte = 1;
     public const ushort TypeAscii = 2;
     public const ushort TypeShort = 3;
     public const ushort TypeLong = 4;
     public const ushort TypeRational = 5;
+    public const ushort TypeUndefined = 7;
 
     /// <summary>Size in bytes of one value of a TIFF field type (0 for unknown types).</summary>
     public static int TypeSize(ushort type) => type switch

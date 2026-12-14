@@ -1,3 +1,4 @@
+using DocuNet.Imaging.Color;
 using DocuNet.Pdf.Filters;
 using DocuNet.Pdf.Objects;
 
@@ -19,8 +20,10 @@ internal readonly record struct RgbColor(byte R, byte G, byte B)
 /// <c>rg</c>, <c>k</c>, ... into sRGB.
 /// </summary>
 /// <remarks>
-/// Device, CIE-based (<c>CalGray</c>, <c>CalRGB</c>, <c>Lab</c>, <c>ICCBased</c> by component count) and
-/// <c>Indexed</c> spaces are converted directly. <c>Separation</c> and <c>DeviceN</c> evaluate an exponential
+/// Device, CIE-based (<c>CalGray</c>, <c>CalRGB</c>, <c>Lab</c>) and <c>Indexed</c> spaces are converted directly.
+/// <c>ICCBased</c> spaces whose profile is a Matrix/TRC RGB or gray TRC profile are color managed to sRGB (when the
+/// caller supplies an ICC resolver); any other <c>ICCBased</c> space falls back to its <c>/N</c> device space or its
+/// <c>/Alternate</c>. <c>Separation</c> and <c>DeviceN</c> evaluate an exponential
 /// (type 2) tint transform into their alternate space and otherwise fall back to treating the tint as ink coverage
 /// (gray). <c>Pattern</c> spaces are recognised, but patterns and shadings are not painted.
 /// </remarks>
@@ -39,6 +42,7 @@ internal sealed class PdfColorSpace
     private readonly double _exponent;
     private readonly double[]? _whitePoint;
     private readonly double[]? _range;
+    private readonly IccTransform? _icc;
 
     private PdfColorSpace(Kind kind, int components, PdfColorSpace? baseSpace = null)
     {
@@ -69,6 +73,13 @@ internal sealed class PdfColorSpace
         _range = range;
     }
 
+    /// <summary>An <c>ICCBased</c> space converted through its profile; <paramref name="fallback"/> is its device space.</summary>
+    private PdfColorSpace(IccTransform icc, PdfColorSpace fallback)
+        : this(Kind.Icc, icc.Components, fallback)
+    {
+        _icc = icc;
+    }
+
     private enum Kind
     {
         Gray,
@@ -78,6 +89,7 @@ internal sealed class PdfColorSpace
         Indexed,
         Tint,
         Pattern,
+        Icc,
     }
 
     public static PdfColorSpace DeviceGray { get; } = new(Kind.Gray, 1);
@@ -94,6 +106,9 @@ internal sealed class PdfColorSpace
     /// <summary>True for <c>/Pattern</c> spaces (whose paint this renderer skips).</summary>
     public bool IsPattern => _kind == Kind.Pattern;
 
+    /// <summary>True for an <c>ICCBased</c> space color managed through its ICC profile.</summary>
+    public bool IsIccManaged => _kind == Kind.Icc;
+
     /// <summary>The initial color after <c>cs</c> / <c>CS</c> selects this space (§8.6.8).</summary>
     public RgbColor InitialColor => _kind switch
     {
@@ -101,6 +116,7 @@ internal sealed class PdfColorSpace
         Kind.Indexed => ToRgb([0]),
         Kind.Lab => RgbColor.Black,
         Kind.Tint => ToRgb(Enumerable.Repeat(1.0, Components).ToArray()),
+        Kind.Icc => ToRgb([0, 0, 0]),
         _ => RgbColor.Black,
     };
 
@@ -122,6 +138,9 @@ internal sealed class PdfColorSpace
                 return IndexedToRgb(At(c, 0));
             case Kind.Tint:
                 return TintToRgb(c);
+            case Kind.Icc:
+                (double r, double g, double b) = _icc!.ToSrgb(c);
+                return RgbColor.FromUnit(r, g, b);
             default:
                 return RgbColor.Black;
         }
@@ -133,10 +152,18 @@ internal sealed class PdfColorSpace
     /// Resolves a color space operand or resource value: a family name (<c>/DeviceRGB</c>, <c>/G</c>, ...), the name
     /// of an entry in the resources' <c>/ColorSpace</c> dictionary, or a color space array. Unknown spaces give null.
     /// </summary>
-    public static PdfColorSpace? Resolve(PdfObject? value, PdfDictionary resources, PdfDocument document) =>
-        Resolve(value, resources, document, 0);
+    /// <param name="value">The color space operand or resource value.</param>
+    /// <param name="resources">The resources that named color spaces are looked up in.</param>
+    /// <param name="document">The document that resolves indirect references.</param>
+    /// <param name="icc">
+    /// Returns the sRGB transform of an <c>ICCBased</c> profile stream (or null when the profile is unsupported); when
+    /// omitted, <c>ICCBased</c> spaces use their device fallback.
+    /// </param>
+    public static PdfColorSpace? Resolve(
+        PdfObject? value, PdfDictionary resources, PdfDocument document, Func<PdfStream, IccTransform?>? icc = null) =>
+        Resolve(value, resources, document, icc, 0);
 
-    private static PdfColorSpace? Resolve(PdfObject? value, PdfDictionary resources, PdfDocument document, int depth)
+    private static PdfColorSpace? Resolve(PdfObject? value, PdfDictionary resources, PdfDocument document, Func<PdfStream, IccTransform?>? icc, int depth)
     {
         if (depth > MaxDepth)
         {
@@ -148,10 +175,10 @@ internal sealed class PdfColorSpace
             case PdfName name:
                 return FromName(name.Value)
                     ?? (resources.TryGetDictionary("ColorSpace", out PdfDictionary named, document) && named.Get(name.Value) is { } entry
-                        ? Resolve(entry, resources, document, depth + 1)
+                        ? Resolve(entry, resources, document, icc, depth + 1)
                         : null);
             case PdfArray { Count: > 0 } array when array.TryGetName(0, out PdfName family, document):
-                return FromArray(array, family.Value, resources, document, depth);
+                return FromArray(array, family.Value, resources, document, icc, depth);
             default:
                 return null;
         }
@@ -166,7 +193,7 @@ internal sealed class PdfColorSpace
         _ => null,
     };
 
-    private static PdfColorSpace? FromArray(PdfArray array, string family, PdfDictionary resources, PdfDocument document, int depth)
+    private static PdfColorSpace? FromArray(PdfArray array, string family, PdfDictionary resources, PdfDocument document, Func<PdfStream, IccTransform?>? icc, int depth)
     {
         switch (family)
         {
@@ -176,19 +203,14 @@ internal sealed class PdfColorSpace
                     return null;
                 }
 
-                if (profile.Dictionary.TryGetInt("N", out int n, document))
-                {
-                    return n switch { 1 => DeviceGray, 3 => DeviceRgb, 4 => DeviceCmyk, _ => null };
-                }
-
-                return Resolve(profile.Dictionary.Get("Alternate"), resources, document, depth + 1);
+                return FromIccBased(profile, resources, document, icc, depth);
             case "Indexed" or "I":
-                return ParseIndexed(array, resources, document, depth);
+                return ParseIndexed(array, resources, document, icc, depth);
             case "Separation":
-                return ParseTint(array, components: 1, alternateIndex: 2, resources, document, depth);
+                return ParseTint(array, components: 1, alternateIndex: 2, resources, document, icc, depth);
             case "DeviceN":
                 int count = array.TryGetArray(1, out PdfArray names, document) ? names.Count : 0;
-                return count is > 0 and <= MaxComponents ? ParseTint(array, count, alternateIndex: 2, resources, document, depth) : null;
+                return count is > 0 and <= MaxComponents ? ParseTint(array, count, alternateIndex: 2, resources, document, icc, depth) : null;
             case "Lab":
                 PdfDictionary lab = array.TryGetDictionary(1, out PdfDictionary labDictionary, document) ? labDictionary : PdfDictionary.Empty;
                 double[] white = lab.TryGetArray("WhitePoint", out PdfArray wp, document) && wp.TryGetNumbers(out double[] values, document)
@@ -207,14 +229,46 @@ internal sealed class PdfColorSpace
         }
     }
 
-    private static PdfColorSpace? ParseIndexed(PdfArray array, PdfDictionary resources, PdfDocument document, int depth)
+    /// <summary>
+    /// An <c>/ICCBased</c> space (ISO 32000-1 §8.6.5.5, Table 66). A supported profile with <c>/N</c> components is
+    /// color managed. When the profile cannot be used (unsupported, e.g. lookup-table-only; corrupt or truncated;
+    /// oversized; not matching <c>/N</c>), the explicit <c>/Alternate</c> space is used if it has <c>/N</c> components,
+    /// else the default device space for <c>/N</c> (<c>/DeviceGray</c>, <c>/DeviceRGB</c>, <c>/DeviceCMYK</c>).
+    /// </summary>
+    private static PdfColorSpace? FromIccBased(
+        PdfStream profile, PdfDictionary resources, PdfDocument document, Func<PdfStream, IccTransform?>? icc, int depth)
+    {
+        bool hasN = profile.Dictionary.TryGetInt("N", out int n, document);
+        PdfColorSpace? device = !hasN ? null : n switch { 1 => DeviceGray, 3 => DeviceRgb, 4 => DeviceCmyk, _ => null };
+        if (device is not null && icc?.Invoke(profile) is { } transform && transform.Components == n)
+        {
+            return new PdfColorSpace(transform, device);
+        }
+
+        PdfColorSpace? alternate = profile.Dictionary.Get("Alternate", document) is { } value and not PdfNull
+            ? Resolve(value, resources, document, icc, depth + 1)
+            : null;
+        if (alternate is not null && alternate._kind is Kind.Pattern or Kind.Indexed)
+        {
+            alternate = null; // not a valid alternate for an ICC space
+        }
+
+        if (!hasN)
+        {
+            return alternate;
+        }
+
+        return alternate is not null && alternate.Components == n ? alternate : device;
+    }
+
+    private static PdfColorSpace? ParseIndexed(PdfArray array, PdfDictionary resources, PdfDocument document, Func<PdfStream, IccTransform?>? icc, int depth)
     {
         if (array.Count < 4 || !array.TryGetInt(2, out int hival, document) || hival is < 0 or > 255)
         {
             return null;
         }
 
-        PdfColorSpace? baseSpace = Resolve(array[1], resources, document, depth + 1);
+        PdfColorSpace? baseSpace = Resolve(array[1], resources, document, icc, depth + 1);
         if (baseSpace is null || baseSpace._kind is Kind.Indexed or Kind.Pattern)
         {
             return null;
@@ -242,14 +296,14 @@ internal sealed class PdfColorSpace
         }
     }
 
-    private static PdfColorSpace? ParseTint(PdfArray array, int components, int alternateIndex, PdfDictionary resources, PdfDocument document, int depth)
+    private static PdfColorSpace? ParseTint(PdfArray array, int components, int alternateIndex, PdfDictionary resources, PdfDocument document, Func<PdfStream, IccTransform?>? icc, int depth)
     {
         if (array.Count <= alternateIndex)
         {
             return null;
         }
 
-        PdfColorSpace alternate = Resolve(array[alternateIndex], resources, document, depth + 1) ?? DeviceGray;
+        PdfColorSpace alternate = Resolve(array[alternateIndex], resources, document, icc, depth + 1) ?? DeviceGray;
         if (alternate._kind is Kind.Pattern or Kind.Indexed or Kind.Tint)
         {
             alternate = DeviceGray;

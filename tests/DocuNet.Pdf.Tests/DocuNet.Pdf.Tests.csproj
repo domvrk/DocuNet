@@ -15,4 +15,9 @@
     <ProjectReference Include="..\..\src\DocuNet.Pdf\DocuNet.Pdf.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- Synthetic ICC profile builder shared with the imaging tests. -->
+    <Compile Include="..\DocuNet.Imaging.Tests\IccTestProfiles.cs" Link="IccTestProfiles.cs" />
+  </ItemGroup>
+
 </Project>
