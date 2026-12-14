@@ -62,16 +62,27 @@ internal static class HtmlRenderer
 
         var budget = new HtmlConversionBudget(options, cancellationToken);
         budget.ThrowIfCancellationRequested();
-        HtmlDocument document = HtmlParser.Parse(html, options.MaxDomDepth, options.MaxDomNodes, cancellationToken);
-        var resolver = new StyleResolver(document, options, budget);
-        PageSetup page = ResolvePage(resolver.PageDeclarations, options);
-        BlockBox root = new BoxBuilder(resolver, new HtmlImageLoader(options, budget)).Build(document);
+        try
+        {
+            HtmlDocument document = HtmlParser.Parse(html, options.MaxDomDepth, options.MaxDomNodes, cancellationToken);
+            var resolver = new StyleResolver(document, options, budget);
+            PageSetup page = ResolvePage(resolver.PageDeclarations, options);
+            BlockBox root = new BoxBuilder(resolver, new HtmlImageLoader(options, budget)).Build(document);
 
-        var context = new LayoutContext(page.ContentHeight, options.MaxPages, cancellationToken);
-        double bottom = new LayoutEngine(context).LayoutRoot(root, page.ContentWidth);
-        List<PdfDocumentBuilder.DrawnPage> pages = Paint(context, bottom, page, options, onItemPainted);
-        string? title = options.Title ?? CollapseWhitespace(document.Title);
-        return new HtmlRenderResult(pages, string.IsNullOrEmpty(title) ? null : title);
+            var context = new LayoutContext(page.ContentHeight, options.MaxPages, cancellationToken);
+            double bottom = new LayoutEngine(context).LayoutRoot(root, page.ContentWidth);
+            List<PdfDocumentBuilder.DrawnPage> pages = Paint(context, bottom, page, options, onItemPainted);
+            string? title = options.Title ?? CollapseWhitespace(document.Title);
+            return new HtmlRenderResult(pages, string.IsNullOrEmpty(title) ? null : title);
+        }
+        catch (InsufficientExecutionStackException ex)
+        {
+            // Box building and layout recurse once per nesting level, checking the stack as they go: nesting that the
+            // calling thread's stack cannot hold is a resource limit like MaxDomDepth, not a crash.
+            throw new HtmlToPdfException(
+                "The HTML nests elements too deeply for the stack of the calling thread; lower HtmlToPdfOptions.MaxDomDepth or convert on a thread with a larger stack.",
+                ex);
+        }
     }
 
     internal static HtmlToPdfException TooLarge(int maxBytes) => new(string.Create(

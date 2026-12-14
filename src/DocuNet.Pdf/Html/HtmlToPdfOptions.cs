@@ -20,7 +20,10 @@ namespace DocuNet.Pdf.Html;
 /// </remarks>
 public sealed class HtmlToPdfOptions
 {
-    /// <summary>The largest <see cref="MaxDomDepth"/> accepted, which keeps the recursive layout within the stack.</summary>
+    /// <summary>
+    /// The largest <see cref="MaxDomDepth"/> accepted. Nesting this deep can need more stack than a typical 1 MiB thread
+    /// stack holds; see <see cref="MaxDomDepth"/>.
+    /// </summary>
     public const int MaxSupportedDomDepth = 1024;
 
     /// <summary>The page size (default US Letter, 612 × 792 pt). A CSS <c>@page { size: ... }</c> rule overrides it.</summary>
@@ -89,6 +92,12 @@ public sealed class HtmlToPdfOptions
     /// The deepest element nesting accepted (default 256, at most <see cref="MaxSupportedDomDepth"/>). Deeper input is
     /// rejected with an <see cref="HtmlToPdfException"/>.
     /// </summary>
+    /// <remarks>
+    /// Layout recurses for each nesting level, so input nested more deeply than the stack of the calling thread can lay
+    /// out is also rejected with an <see cref="HtmlToPdfException"/> (never a stack overflow). The default suits a
+    /// typical 1 MiB thread stack; to convert nesting close to <see cref="MaxSupportedDomDepth"/>, convert on a thread
+    /// created with a larger maximum stack size.
+    /// </remarks>
     public int MaxDomDepth { get; set; } = 256;
 
     /// <summary>

@@ -112,8 +112,13 @@ internal sealed class LayoutEngine
     }
 
     /// <summary>Lays out a block container; returns its border-box height (see <see cref="LayoutBlockLevel"/>).</summary>
+    /// <remarks>
+    /// Every recursive layout cycle passes through here (block children, table cells, and inline-blocks, which recurse
+    /// through <see cref="InlineLayout"/> without <see cref="LayoutBlockLevel"/>), so the stack is checked here.
+    /// </remarks>
     public double LayoutBlockBox(BlockBox box, double x, double y, double width, double? fixedWidth = null)
     {
+        RuntimeHelpers.EnsureSufficientExecutionStack();
         ComputedStyle style = box.Style;
         BoxMetrics m = ResolveHorizontal(style, width, fixedWidth);
         double boxX = x + m.MarginLeft;

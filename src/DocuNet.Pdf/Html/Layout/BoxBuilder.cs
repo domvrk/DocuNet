@@ -40,6 +40,7 @@ internal sealed class BoxBuilder(StyleResolver resolver, HtmlImageLoader images)
 
     private void AddChildNodes(FlowState state, HtmlElement parent, ComputedStyle parentStyle, RgbaColor? background)
     {
+        RuntimeHelpers.EnsureSufficientExecutionStack(); // inline elements recurse here without BuildBlock
         int ordinal = ListStart(parent);
         foreach (HtmlNode node in parent.Children)
         {

@@ -5,6 +5,8 @@ namespace DocuNet.Pdf.Html;
 /// <summary>
 /// Decodes HTML bytes to text: an explicit encoding, else a byte order mark, else a <c>&lt;meta&gt;</c> charset
 /// declaration (outside comments) in the first 1024 bytes (UTF-8 or Latin-1/Windows-1252 family), else UTF-8.
+/// Like a browser, it never rejects input: an explicit encoding created to throw on invalid bytes decodes them to
+/// U+FFFD instead.
 /// </summary>
 internal static class HtmlTextDecoder
 {
@@ -20,7 +22,20 @@ internal static class HtmlTextDecoder
         if (encoding is not null)
         {
             ReadOnlySpan<byte> preamble = encoding.Preamble;
-            return encoding.GetString(preamble.Length > 0 && bytes.StartsWith(preamble) ? bytes[preamble.Length..] : bytes);
+            ReadOnlySpan<byte> payload = preamble.Length > 0 && bytes.StartsWith(preamble) ? bytes[preamble.Length..] : bytes;
+            if (encoding.DecoderFallback is DecoderExceptionFallback)
+            {
+                return WithReplacementFallback(encoding).GetString(payload);
+            }
+
+            try
+            {
+                return encoding.GetString(payload);
+            }
+            catch (DecoderFallbackException)
+            {
+                return WithReplacementFallback(encoding).GetString(payload);
+            }
         }
 
         if (bytes.StartsWith((ReadOnlySpan<byte>)[0xEF, 0xBB, 0xBF]))
@@ -41,6 +56,16 @@ internal static class HtmlTextDecoder
         return IsWindows1252(SniffCharset(bytes[..Math.Min(bytes.Length, SniffLength)]))
             ? DecodeWindows1252(bytes)
             : Encoding.UTF8.GetString(bytes);
+    }
+
+    /// <summary>
+    /// A copy of <paramref name="encoding"/> that decodes invalid bytes to U+FFFD without mutating the caller's instance.
+    /// </summary>
+    private static Encoding WithReplacementFallback(Encoding encoding)
+    {
+        var lenient = (Encoding)encoding.Clone();
+        lenient.DecoderFallback = new DecoderReplacementFallback("\uFFFD");
+        return lenient;
     }
 
     private static bool IsWindows1252(string? label) => label is not null && Array.IndexOf(Windows1252Labels, label) >= 0;

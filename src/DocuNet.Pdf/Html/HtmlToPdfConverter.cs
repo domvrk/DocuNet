@@ -86,7 +86,8 @@ public static class HtmlToPdfConverter
     /// <param name="options">Conversion options (default <see cref="HtmlToPdfOptions"/>).</param>
     /// <param name="encoding">
     /// The text encoding of the input; when null it is detected from a byte order mark or a <c>&lt;meta charset&gt;</c>
-    /// declaration (UTF-8, UTF-16, ISO-8859-1/Windows-1252), defaulting to UTF-8.
+    /// declaration (UTF-8, UTF-16, ISO-8859-1/Windows-1252), defaulting to UTF-8. Like a browser, decoding never fails:
+    /// an encoding created to throw on invalid bytes decodes them to U+FFFD instead.
     /// </param>
     /// <exception cref="ArgumentOutOfRangeException">An option is out of range.</exception>
     /// <exception cref="HtmlToPdfException">The HTML exceeds a resource limit of <paramref name="options"/>.</exception>

@@ -174,9 +174,9 @@ internal static class PresentationalHints
             bool relative = trimmed[0] is '+' or '-';
             if (int.TryParse(trimmed, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int size))
             {
-                size = Math.Clamp(relative ? 3 + size : size, 1, 7);
+                int level = (int)Math.Clamp(relative ? 3L + size : size, 1, 7); // long: size="+2147483647" must not wrap
                 string[] keywords = ["x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large"];
-                Add(hints, "font-size", keywords[size - 1]);
+                Add(hints, "font-size", keywords[level - 1]);
             }
         }
     }

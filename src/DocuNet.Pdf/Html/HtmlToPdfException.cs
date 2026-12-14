@@ -4,8 +4,9 @@ namespace DocuNet.Pdf.Html;
 /// Thrown when HTML cannot be converted because it exceeds a resource limit of <see cref="HtmlToPdfOptions"/>
 /// (<see cref="HtmlToPdfOptions.MaxHtmlBytes"/>, <see cref="HtmlToPdfOptions.MaxDomDepth"/>,
 /// <see cref="HtmlToPdfOptions.MaxDomNodes"/>, <see cref="HtmlToPdfOptions.MaxPages"/>, <see cref="HtmlToPdfOptions.MaxCssWork"/>
-/// or the total decoded image budget of <see cref="HtmlToPdfOptions.ImageDecodeLimits"/>), or because its layout
-/// produces coordinates outside the range a PDF page can hold.
+/// or the total decoded image budget of <see cref="HtmlToPdfOptions.ImageDecodeLimits"/>), because it nests elements
+/// too deeply for the stack of the calling thread to lay out, or because its layout produces coordinates outside the
+/// range a PDF page can hold.
 /// </summary>
 public sealed class HtmlToPdfException : Exception
 {
