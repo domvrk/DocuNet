@@ -1,0 +1,45 @@
+%PDF-1.4
+1 0 obj
+<< /Length 206 >>
+stream
+% Filled blue rectangle
+0.15 0.45 0.85 rg
+72 580 200 120 re f
+
+% Stroked red triangle
+0.85 0.20 0.20 RG
+4 w
+320 580 m
+420 700 l
+520 580 l
+s
+
+% Thick green baseline
+0.15 0.65 0.30 RG
+6 w
+72 520 m
+520 520 l
+S
+endstream
+endobj
+3 0 obj
+<< /Type /Pages /Kids [2 0 R] /Count 1 >>
+endobj
+2 0 obj
+<< /Type /Page /Parent 3 0 R /MediaBox [0 0 612 792] /Contents 1 0 R >>
+endobj
+4 0 obj
+<< /Type /Catalog /Pages 3 0 R >>
+endobj
+xref
+0 5
+0000000000 65535 f 
+0000000009 00000 n 
+0000000323 00000 n 
+0000000266 00000 n 
+0000000410 00000 n 
+trailer
+<< /Size 5 /Root 4 0 R >>
+startxref
+459
+%%EOF

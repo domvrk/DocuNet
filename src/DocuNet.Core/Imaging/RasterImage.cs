@@ -1,0 +1,275 @@
+namespace DocuNet.Core.Imaging;
+
+/// <summary>
+/// Canonical in-memory raster image buffer shared across all DocuNet codecs and renderers.
+/// Origin (0, 0) is the top-left pixel. Rows are stored contiguously in <see cref="Data"/>.
+/// </summary>
+public sealed class RasterImage
+{
+    private readonly byte[] _pixels;
+
+    public int Width { get; }
+    public int Height { get; }
+    public PixelFormat Format { get; }
+    public int Stride { get; }
+
+    /// <summary>Horizontal resolution in dots per inch (defaults to 72 DPI, matching PDF points).</summary>
+    public double DpiX { get; init; } = 72.0;
+
+    /// <summary>Vertical resolution in dots per inch (defaults to 72 DPI, matching PDF points).</summary>
+    public double DpiY { get; init; } = 72.0;
+
+    /// <summary>Physical width in PDF points (1/72 inch).</summary>
+    public double WidthPoints => Width * 72.0 / DpiX;
+
+    /// <summary>Physical height in PDF points (1/72 inch).</summary>
+    public double HeightPoints => Height * 72.0 / DpiY;
+
+    /// <summary>Raw pixel buffer (row-major, tightly packed per <see cref="Stride"/>).</summary>
+    public Span<byte> Data => _pixels;
+
+    /// <summary>Read-only view of the raw pixel buffer.</summary>
+    public ReadOnlySpan<byte> ReadOnlyData => _pixels;
+
+    public RasterImage(int width, int height, PixelFormat format, double dpiX = 72.0, double dpiY = 72.0)
+        : this(width, height, format, new byte[format.CalculateBufferSize(width, height)], dpiX, dpiY)
+    {
+    }
+
+    public RasterImage(int width, int height, PixelFormat format, byte[] pixelBuffer, double dpiX = 72.0, double dpiY = 72.0)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(height);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(dpiX);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(dpiY);
+        ArgumentNullException.ThrowIfNull(pixelBuffer);
+
+        int expectedSize = format.CalculateBufferSize(width, height);
+        if (pixelBuffer.Length < expectedSize)
+        {
+            throw new ArgumentException(
+                $"Pixel buffer is too small for {width}x{height} {format}. Expected at least {expectedSize} bytes, got {pixelBuffer.Length}.",
+                nameof(pixelBuffer));
+        }
+
+        Width = width;
+        Height = height;
+        Format = format;
+        Stride = format.CalculateStride(width);
+        DpiX = dpiX;
+        DpiY = dpiY;
+        _pixels = pixelBuffer;
+    }
+
+    /// <summary>Returns a writable span for a single horizontal scanline.</summary>
+    public Span<byte> GetRowSpan(int y)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(y);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(y, Height);
+        return _pixels.AsSpan(y * Stride, Stride);
+    }
+
+    /// <summary>Returns a read-only span for a single horizontal scanline.</summary>
+    public ReadOnlySpan<byte> GetReadOnlyRowSpan(int y)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(y);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(y, Height);
+        return _pixels.AsSpan(y * Stride, Stride);
+    }
+
+    /// <summary>Reads a single pixel at (x, y) as an <see cref="RgbaColor"/> regardless of underlying format.</summary>
+    public RgbaColor GetPixel(int x, int y)
+    {
+        ValidateCoordinates(x, y);
+        ReadOnlySpan<byte> row = GetReadOnlyRowSpan(y);
+
+        return Format switch
+        {
+            PixelFormat.Rgba32 => new RgbaColor(row[x * 4], row[(x * 4) + 1], row[(x * 4) + 2], row[(x * 4) + 3]),
+            PixelFormat.Rgb24 => new RgbaColor(row[x * 3], row[(x * 3) + 1], row[(x * 3) + 2], 255),
+            PixelFormat.Gray8 => new RgbaColor(row[x], row[x], row[x], 255),
+            PixelFormat.Mono1 => ((row[x >> 3] >> (7 - (x & 7))) & 1) != 0 ? RgbaColor.White : RgbaColor.Black,
+            _ => throw new InvalidOperationException($"Unsupported pixel format: {Format}")
+        };
+    }
+
+    /// <summary>Writes a single pixel at (x, y), converting from <see cref="RgbaColor"/> to the image's native format.</summary>
+    public void SetPixel(int x, int y, RgbaColor color)
+    {
+        ValidateCoordinates(x, y);
+        Span<byte> row = GetRowSpan(y);
+
+        switch (Format)
+        {
+            case PixelFormat.Rgba32:
+            {
+                int i = x * 4;
+                row[i] = color.R;
+                row[i + 1] = color.G;
+                row[i + 2] = color.B;
+                row[i + 3] = color.A;
+                break;
+            }
+            case PixelFormat.Rgb24:
+            {
+                int i = x * 3;
+                row[i] = color.R;
+                row[i + 1] = color.G;
+                row[i + 2] = color.B;
+                break;
+            }
+            case PixelFormat.Gray8:
+                row[x] = color.ToGray8();
+                break;
+            case PixelFormat.Mono1:
+            {
+                int byteIndex = x >> 3;
+                byte mask = (byte)(1 << (7 - (x & 7)));
+                if (color.ToGray8() >= 128)
+                {
+                    row[byteIndex] |= mask;
+                }
+                else
+                {
+                    row[byteIndex] &= (byte)~mask;
+                }
+                break;
+            }
+            default:
+                throw new InvalidOperationException($"Unsupported pixel format: {Format}");
+        }
+    }
+
+    /// <summary>
+    /// Converts this image to the requested <paramref name="targetFormat"/>.
+    /// Returns a fresh copy if the format already matches so callers own the returned buffer.
+    /// </summary>
+    public RasterImage ConvertTo(PixelFormat targetFormat, byte monoThreshold = 128)
+    {
+        if (Format == targetFormat)
+        {
+            byte[] copy = new byte[Format.CalculateBufferSize(Width, Height)];
+            _pixels.AsSpan(0, copy.Length).CopyTo(copy);
+            return new RasterImage(Width, Height, Format, copy, DpiX, DpiY);
+        }
+
+        var result = new RasterImage(Width, Height, targetFormat, DpiX, DpiY);
+
+        for (int y = 0; y < Height; y++)
+        {
+            ReadOnlySpan<byte> srcRow = GetReadOnlyRowSpan(y);
+            Span<byte> dstRow = result.GetRowSpan(y);
+            ConvertScanline(srcRow, Format, dstRow, targetFormat, Width, monoThreshold);
+        }
+
+        return result;
+    }
+
+    private static void ConvertScanline(
+        ReadOnlySpan<byte> src,
+        PixelFormat srcFormat,
+        Span<byte> dst,
+        PixelFormat dstFormat,
+        int width,
+        byte monoThreshold)
+    {
+        // Fast paths for the most common pairs; fallback handles every remaining pair cleanly.
+        if (srcFormat == PixelFormat.Rgb24 && dstFormat == PixelFormat.Rgba32)
+        {
+            for (int x = 0; x < width; x++)
+            {
+                int s = x * 3;
+                int d = x * 4;
+                dst[d] = src[s];
+                dst[d + 1] = src[s + 1];
+                dst[d + 2] = src[s + 2];
+                dst[d + 3] = 255;
+            }
+            return;
+        }
+
+        if (srcFormat == PixelFormat.Rgba32 && dstFormat == PixelFormat.Rgb24)
+        {
+            for (int x = 0; x < width; x++)
+            {
+                int s = x * 4;
+                int d = x * 3;
+                dst[d] = src[s];
+                dst[d + 1] = src[s + 1];
+                dst[d + 2] = src[s + 2];
+            }
+            return;
+        }
+
+        if (srcFormat == PixelFormat.Gray8 && dstFormat == PixelFormat.Rgba32)
+        {
+            for (int x = 0; x < width; x++)
+            {
+                byte g = src[x];
+                int d = x * 4;
+                dst[d] = g;
+                dst[d + 1] = g;
+                dst[d + 2] = g;
+                dst[d + 3] = 255;
+            }
+            return;
+        }
+
+        if (srcFormat == PixelFormat.Mono1 && dstFormat == PixelFormat.Gray8)
+        {
+            for (int x = 0; x < width; x++)
+            {
+                bool isWhite = ((src[x >> 3] >> (7 - (x & 7))) & 1) != 0;
+                dst[x] = isWhite ? (byte)255 : (byte)0;
+            }
+            return;
+        }
+
+        // General path: decode each pixel to RgbaColor, then encode to dstFormat.
+        for (int x = 0; x < width; x++)
+        {
+            RgbaColor pixel = srcFormat switch
+            {
+                PixelFormat.Rgba32 => new RgbaColor(src[x * 4], src[(x * 4) + 1], src[(x * 4) + 2], src[(x * 4) + 3]),
+                PixelFormat.Rgb24 => new RgbaColor(src[x * 3], src[(x * 3) + 1], src[(x * 3) + 2], 255),
+                PixelFormat.Gray8 => new RgbaColor(src[x], src[x], src[x], 255),
+                PixelFormat.Mono1 => ((src[x >> 3] >> (7 - (x & 7))) & 1) != 0 ? RgbaColor.White : RgbaColor.Black,
+                _ => throw new InvalidOperationException($"Unsupported source format: {srcFormat}")
+            };
+
+            switch (dstFormat)
+            {
+                case PixelFormat.Rgba32:
+                    dst[x * 4] = pixel.R;
+                    dst[(x * 4) + 1] = pixel.G;
+                    dst[(x * 4) + 2] = pixel.B;
+                    dst[(x * 4) + 3] = pixel.A;
+                    break;
+                case PixelFormat.Rgb24:
+                    dst[x * 3] = pixel.R;
+                    dst[(x * 3) + 1] = pixel.G;
+                    dst[(x * 3) + 2] = pixel.B;
+                    break;
+                case PixelFormat.Gray8:
+                    dst[x] = pixel.ToGray8();
+                    break;
+                case PixelFormat.Mono1:
+                    if (pixel.ToGray8() >= monoThreshold)
+                    {
+                        dst[x >> 3] |= (byte)(1 << (7 - (x & 7)));
+                    }
+                    break;
+                default:
+                    throw new InvalidOperationException($"Unsupported destination format: {dstFormat}");
+            }
+        }
+    }
+
+    private void ValidateCoordinates(int x, int y)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(x);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(x, Width);
+        ArgumentOutOfRangeException.ThrowIfNegative(y);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(y, Height);
+    }
+}
