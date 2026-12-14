@@ -83,7 +83,7 @@ internal static class PdfPageRenderer
 
         // Fonts and form XObject contents parsed by the probe pass are reused by the composite pass.
         var cache = new RenderCache(page.Document, warnings, limits);
-        RasterImage? native = TryRenderNative(page, content, box, limits, Math.Max(1L, limits.MaxPixelBufferBytes / 3), cache);
+        RasterImage? native = TryRenderNative(page, content, box, limits, TargetPixels(box, dpi, limits), cache);
         RasterImage unrotated;
         if (native is not null)
         {
@@ -128,6 +128,33 @@ internal static class PdfPageRenderer
         }
     }
 
+    /// <summary>
+    /// The pixel count of the composite canvas at <paramref name="dpi"/> when it fits <paramref name="limits"/>, or 0
+    /// otherwise so an oversized target never inflates the optional native-image probe's work allowance.
+    /// </summary>
+    private static long TargetPixels(PdfRectangle box, double dpi, ImageDecodeLimits limits)
+    {
+        double scale = dpi / 72.0;
+        double widthPx = Math.Round(box.Width * scale);
+        double heightPx = Math.Round(box.Height * scale);
+        if (!double.IsFinite(widthPx) || !double.IsFinite(heightPx)
+            || widthPx > limits.MaxWidth || heightPx > limits.MaxHeight)
+        {
+            return 0;
+        }
+
+        long w = Math.Max(1, (long)widthPx);
+        long h = Math.Max(1, (long)heightPx);
+        if (w > long.MaxValue / h)
+        {
+            return 0;
+        }
+
+        long pixels = w * h;
+        long maxPixels = Math.Min(limits.MaxPixelBufferBytes, limits.MaxTotalPixelBytes) / 3;
+        return pixels <= maxPixels ? pixels : 0;
+    }
+
     private static (int Width, int Height) CanvasSize(PdfRectangle box, double dpi, ImageDecodeLimits limits)
     {
         double scale = dpi / 72.0;
@@ -151,7 +178,7 @@ internal static class PdfPageRenderer
         IReadOnlyList<byte[]> content,
         PdfRectangle box,
         ImageDecodeLimits limits,
-        long canvasPixels,
+        long targetPixels,
         RenderCache cache)
     {
         // Image and form XObjects are both named in the page's /XObject resources: without any, no image XObject can
@@ -162,7 +189,10 @@ internal static class PdfPageRenderer
         }
 
         var probe = new ProbeDevice();
-        var context = new RenderContext(cache, probe, new RenderBudget(limits, canvasPixels));
+        // The probe gets the same work allowance as the composite pass it may precede: the base floor at ordinary
+        // resolutions, scaled with the canvas for high-DPI renders (so a page the composite pass can render does not
+        // fail in this optional probe first).
+        var context = new RenderContext(cache, probe, new RenderBudget(limits, targetPixels));
         new ContentInterpreter(context, page.Resources, new GraphicsState(), formDepth: 0).Run(content);
 
         if (probe.LastImage is not { } draw || draw.IsClipped || draw.FillAlpha < 1 || draw.HasNonDefaultBlendMode || draw.HasSoftMask

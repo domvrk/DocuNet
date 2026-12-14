@@ -94,7 +94,7 @@ internal sealed class ScanlineRasterizer
             return;
         }
 
-        budget.AddWork(_edges.Count);
+        budget.AddWork(SortWork(_edges.Count)); // BuildEdges sorted them: O(n log n)
         int width = area.Width;
         EnsureCapacity(width + 2);
         _active.Clear();
@@ -116,7 +116,7 @@ internal sealed class ScanlineRasterizer
                 }
 
                 int crossings = CollectCrossings(sampleY);
-                work += crossings + _active.Count;
+                work += SortWork(crossings) + _active.Count; // CollectCrossings sorts them: O(n log n)
                 AccumulateSpans(crossings, rule, area.X0, width, ref touchedMin, ref touchedMax);
             }
 
@@ -134,6 +134,9 @@ internal sealed class ScanlineRasterizer
             EmitRow(y, area.X0, width, touchedMin, touchedMax, handler);
         }
     }
+
+    /// <summary>The work of sorting <paramref name="count"/> items: n log2 n comparisons.</summary>
+    private static long SortWork(int count) => (long)count * (1 + System.Numerics.BitOperations.Log2((uint)count + 1));
 
     private void BuildEdges(List<Polyline> polygons, PixelRect area)
     {

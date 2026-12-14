@@ -61,6 +61,7 @@ internal sealed partial class ContentInterpreter
             throw ImageCodecException.LimitExceeded($"PDF: form XObjects are nested deeper than the limit of {RenderBudget.MaxFormDepth}");
         }
 
+        _context.Budget.AddWork(RenderBudget.FormInvocationWork);
         _context.ActiveForms.Add(form);
 
         try
@@ -72,7 +73,9 @@ internal sealed partial class ContentInterpreter
 
             PdfDictionary dictionary = form.Dictionary;
             GraphicsState state = _state.Clone();
-            if (dictionary.TryGetArray("Matrix", out PdfArray matrixArray, Document) && matrixArray.TryGetNumbers(out double[] values, Document)
+            if (dictionary.TryGetArray("Matrix", out PdfArray matrixArray, Document)
+                && matrixArray.Count == 6
+                && matrixArray.TryGetNumbers(out double[] values, Document)
                 && PdfMatrix.TryFromArray(values, out PdfMatrix matrix))
             {
                 state.Ctm = matrix.Multiply(state.Ctm);

@@ -236,6 +236,7 @@ public sealed class PdfPage
     /// Returns the image XObjects named in this page's <c>/Resources /XObject</c> dictionary (form XObjects and
     /// images nested inside forms are not included).
     /// </summary>
+    /// <exception cref="Parsing.PdfParseException">An image's <c>/Filter</c> is neither a name nor an array of names.</exception>
     public IReadOnlyList<PdfImageXObject> GetImageXObjects()
     {
         if (!Resources.TryGetDictionary("XObject", out PdfDictionary xobjects, _document))
@@ -248,7 +249,14 @@ public sealed class PdfPage
         {
             if (xobjects.TryGetStream(name, out PdfStream stream, _document) && stream.Dictionary.IsName("Subtype", "Image", _document))
             {
-                images.Add(new PdfImageXObject(_document, name, stream));
+                try
+                {
+                    images.Add(new PdfImageXObject(_document, name, stream));
+                }
+                catch (Filters.PdfFilterException ex) when (!ex.IsLimitExceeded)
+                {
+                    throw new Parsing.PdfParseException($"Image /{name} has a malformed /Filter: {ex.Message}", ex);
+                }
             }
         }
 

@@ -21,6 +21,12 @@ internal sealed class RenderBudget
     /// <summary>Most operators executed on one page, including those inside form XObjects.</summary>
     public const long MaxOperators = 4_000_000;
 
+    /// <summary>
+    /// Work charged per form XObject invocation (state clone, clip, lexer and interpreter set-up), so a fan-out of tiny
+    /// forms is bounded by <see cref="MaxWork"/> rather than only by <see cref="MaxOperators"/>.
+    /// </summary>
+    public const long FormInvocationWork = 1024;
+
     /// <summary>Most segments (after curve flattening and stroke expansion) of one painted path.</summary>
     public const int MaxPathSegments = 2_000_000;
 
