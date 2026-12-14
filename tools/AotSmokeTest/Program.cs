@@ -3,6 +3,7 @@ using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
 using DocuNet.Imaging;
 using DocuNet.Pdf;
+using DocuNet.Pdf.Html;
 using DocuNet.Pdf.Writing;
 
 // Native AOT smoke test: every public entry point used here must work after ahead-of-time compilation and trimming.
@@ -109,6 +110,54 @@ Check("PDF <-> image conversion through the registry", () =>
         .GetAwaiter().GetResult();
     using Document tiff = registry.Decode(new MemoryStream(tiffOut.ToArray()));
     Require(tiff.PageCount == 3, $"PDF -> TIFF gave {tiff.PageCount} pages");
+});
+
+Check("HTML to PDF (string, streams, async, AddHtml)", () =>
+{
+    string png = "data:image/png;base64," + Convert.ToBase64String(Encode(Document.FromRaster(rgb), DocumentFormat.Png));
+    string html = $$"""
+        <!DOCTYPE html><html><head><title>AOT HTML</title>
+        <style>
+          @page { size: A4; margin: 2cm }
+          h1 { color: #036; border-bottom: 2px solid #036 }
+          table { width: 100%; border-collapse: collapse } td, th { border: 1px solid #999; padding: 4px }
+          .avoid { break-inside: avoid }
+        </style></head>
+        <body><h1>Native AOT &amp; HTML</h1>
+          <p style="text-align:justify">Some <b>bold</b>, <i>italic</i> and <code>mono</code> text that wraps across lines.</p>
+          <ul><li>One</li><li>Two<ol start="3"><li>Three</li></ol></li></ul>
+          <table><thead><tr><th>Item</th><th>Qty</th></tr></thead>
+          <tbody><tr><td>Widget</td><td>2</td></tr><tr><td colspan="2">Total</td></tr></tbody></table>
+          <p class="avoid"><img src="{{png}}" width="64" height="48" alt="gradient"></p>
+          <p style="page-break-before: always">Second page</p>
+        </body></html>
+        """;
+    byte[] pdfBytes = HtmlToPdfConverter.Convert(html);
+    using (PdfDocument pdf = PdfDocument.Open(pdfBytes, PdfOpenOptions.Strict))
+    {
+        Require(pdf.PageCount == 2, $"{pdf.PageCount} HTML pages");
+        Require(Math.Abs(pdf.Pages[0].MediaBox.Width - PdfPageSize.A4.Width) < 0.01, "@page size ignored");
+        Require(pdf.Pages[0].ExtractImages().Count == 1, "HTML image missing");
+        Require(CountDark(pdf.Pages[0].Render(dpi: 72)) > 0, "HTML text not drawn");
+    }
+
+    using var streamed = new MemoryStream();
+    HtmlToPdfConverter.ConvertAsync(new MemoryStream(System.Text.Encoding.UTF8.GetBytes(html)), streamed).GetAwaiter().GetResult();
+    Require(streamed.Length > 0, "async stream conversion wrote nothing");
+
+    byte[] mixed = new PdfDocumentBuilder().AddTextPage("Cover").AddHtml("<p>Appended</p>", new HtmlToPdfOptions { PageSize = PdfPageSize.A5 }).ToArray();
+    using PdfDocument mixedPdf = PdfDocument.Open(mixed);
+    Require(mixedPdf.PageCount == 2, $"AddHtml gave {mixedPdf.PageCount} pages");
+
+    try
+    {
+        HtmlToPdfConverter.Convert(string.Concat(Enumerable.Repeat("<div>", 5000)));
+        Require(false, "MaxDomDepth was not enforced");
+    }
+    catch (HtmlToPdfException)
+    {
+        // expected
+    }
 });
 
 Check("limits are enforced", () =>

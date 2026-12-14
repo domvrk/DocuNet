@@ -256,6 +256,67 @@ public sealed class PdfPageBuilder
         return this;
     }
 
+    /// <summary>
+    /// Draws an already encoded image (see <see cref="PdfDocumentBuilder.EncodeImage"/>). The same entry drawn several
+    /// times on a page shares one resource name, and the document writes each entry once.
+    /// </summary>
+    internal PdfPageBuilder DrawImageEntry(PdfDocumentBuilder.ImageEntry entry, double x, double y, double width, double height)
+    {
+        EnsureOpen();
+        ValidateCoordinate(x, nameof(x));
+        ValidateCoordinate(y, nameof(y));
+        ValidateSize(width, nameof(width));
+        ValidateSize(height, nameof(height));
+
+        (string Name, PdfDocumentBuilder.ImageEntry Image)? existing = null;
+        foreach ((string Name, PdfDocumentBuilder.ImageEntry Image) image in _images)
+        {
+            if (ReferenceEquals(image.Image, entry))
+            {
+                existing = image;
+                break;
+            }
+        }
+
+        string name = existing?.Name ?? string.Create(CultureInfo.InvariantCulture, $"Im{_images.Count + 1}");
+        var ops = new Operators();
+        ops.Add($"q {N(width)} 0 0 {N(height)} {N(x)} {N(y)} cm /{name} Do Q");
+        Commit(ops, image: existing is null ? (name, entry) : null);
+        return this;
+    }
+
+    /// <summary>Draws a circle centred on (<paramref name="centerX"/>, <paramref name="centerY"/>): filled, or stroked as a ring.</summary>
+    internal PdfPageBuilder DrawEllipse(double centerX, double centerY, double radius, RgbaColor color, bool filled)
+    {
+        EnsureOpen();
+        ValidateCoordinate(centerX, nameof(centerX));
+        ValidateCoordinate(centerY, nameof(centerY));
+        ValidateSize(radius, nameof(radius));
+
+        // Four cubic Bézier arcs; k is the standard control-point distance for a quarter circle.
+        const double Kappa = 0.5522847498;
+        double k = radius * Kappa;
+        double r = filled ? radius : radius * 0.85;
+        k = filled ? k : r * Kappa;
+        double x0 = centerX - r;
+        double x1 = centerX + r;
+        double y0 = centerY - r;
+        double y1 = centerY + r;
+        var ops = new Operators();
+        ops.Add("q");
+        ops.AddAlpha(filled ? color.A : null, filled ? null : color.A);
+        ops.Add(filled ? $"{Rgb(color)} rg" : $"{N(radius * 0.3)} w {Rgb(color)} RG");
+        ops.Add($"{N(x1)} {N(centerY)} m");
+        ops.Add($"{N(x1)} {N(centerY + k)} {N(centerX + k)} {N(y1)} {N(centerX)} {N(y1)} c");
+        ops.Add($"{N(centerX - k)} {N(y1)} {N(x0)} {N(centerY + k)} {N(x0)} {N(centerY)} c");
+        ops.Add($"{N(x0)} {N(centerY - k)} {N(centerX - k)} {N(y0)} {N(centerX)} {N(y0)} c");
+        ops.Add($"{N(centerX + k)} {N(y0)} {N(x1)} {N(centerY - k)} {N(x1)} {N(centerY)} c");
+        ops.Add(filled ? "f" : "s");
+        ops.Add("Q");
+        Commit(ops);
+        return this;
+    }
+
     /// <summary>Closes the page builder: no further drawing is allowed (safe to call more than once).</summary>
     internal void Close() => _completed = true;
 
