@@ -12,13 +12,15 @@ namespace DocuNet.Imaging.Tiff;
 /// Decoding reads every IFD in the chain (loops are detected), honouring <see cref="DecodeOptions.StartPage"/>
 /// and <see cref="DecodeOptions.PageCount"/>. Supported: little- and big-endian files; strips; chunky and planar
 /// configuration; WhiteIsZero, BlackIsZero, RGB and palette images at 1/2/4/8/16 bits; extra alpha samples
-/// (associated or unassociated); horizontal predictor; uncompressed, LZW, Deflate (8 and 32946) and PackBits.
-/// Tiled, BigTIFF, CCITT, JPEG-in-TIFF, CMYK and YCbCr files are rejected with an <see cref="ImageCodecException"/>.
+/// (associated or unassociated); horizontal predictor; FillOrder 1 and 2; uncompressed, LZW, Deflate (8 and 32946),
+/// PackBits and CCITT Group 4 (T.6 fax, 1-bit WhiteIsZero or BlackIsZero). Tiled, BigTIFF, CCITT Group 3,
+/// JPEG-in-TIFF, CMYK and YCbCr files are rejected with an <see cref="ImageCodecException"/>.
 /// </para>
 /// <para>
 /// Encoding writes all pages of the document (vector pages rendered at <see cref="EncodeOptions.RenderDpi"/>)
 /// into one little-endian file, each page in its native pixel format with its DPI, using the configured
-/// compression (Deflate with the horizontal predictor by default).
+/// compression (Deflate with the horizontal predictor by default). With <see cref="TiffCompression.CcittGroup4"/> every
+/// page is thresholded to 1 bit and written as a WhiteIsZero Group 4 fax page.
 /// </para>
 /// </remarks>
 public sealed class TiffCodec : IFormatCodec

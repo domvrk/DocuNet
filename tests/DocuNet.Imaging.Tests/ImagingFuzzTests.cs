@@ -29,6 +29,7 @@ public sealed class ImagingFuzzTests
     private static readonly IFormatCodec Png = new PngCodec(FuzzLimits);
     private static readonly IFormatCodec Jpeg = new JpegCodec(FuzzLimits);
     private static readonly IFormatCodec Tiff = new TiffCodec(FuzzLimits);
+    private static readonly IFormatCodec Bmp = new Bmp.BmpCodec(FuzzLimits);
 
     [Fact]
     public void Fuzz_Mutated_Png_Files()
@@ -97,6 +98,20 @@ public sealed class ImagingFuzzTests
             Encode(new TiffCodec(compression: TiffCompression.PackBits), document),
             Encode(new TiffCodec(compression: TiffCompression.Deflate), document),
             Encode(new TiffCodec(compression: TiffCompression.None), document),
+            Encode(new TiffCodec(compression: TiffCompression.CcittGroup4), document),
+            // CCITT Group 4, BlackIsZero, LSB-first, two strips.
+            TiffTestWriter.Write(
+                false,
+                new TiffTestPage
+                {
+                    Strips =
+                    [
+                        Ccitt.CcittGroup4.Encode(Pattern(40, 6, PixelFormat.Mono1).ReadOnlyData[..30], 40, 6, new Ccitt.CcittGroup4Options { BlackIs1 = true, ReverseBitOrder = true }),
+                        Ccitt.CcittGroup4.Encode(Pattern(40, 6, PixelFormat.Mono1).ReadOnlyData[..30], 40, 6, new Ccitt.CcittGroup4Options { BlackIs1 = true, ReverseBitOrder = true }),
+                    ],
+                }
+                    .Field(256, 4, 40).Field(257, 4, 12).Field(258, 3, 1).Field(259, 3, 4).Field(262, 3, 1)
+                    .Field(266, 3, 2).Field(278, 4, 6)),
             // Planar (PlanarConfiguration 2) 16-bit RGB with the horizontal predictor: one strip per sample plane.
             TiffTestWriter.Write(
                 true,
@@ -121,6 +136,29 @@ public sealed class ImagingFuzzTests
     }
 
     [Fact]
+    public void Fuzz_Mutated_Bmp_Files()
+    {
+        var rng = new Random(Seed + 4);
+        byte[][] seeds =
+        [
+            Encode(new Bmp.BmpCodec(), Pattern(19, 7, PixelFormat.Rgb24)),
+            Encode(new Bmp.BmpCodec(), Pattern(9, 9, PixelFormat.Mono1)),
+            Encode(new Bmp.BmpCodec(), Pattern(5, 12, PixelFormat.Rgba32)),
+            Encode(new Bmp.BmpCodec(), Pattern(11, 3, PixelFormat.Gray8)),
+        ];
+
+        int iteration = 0;
+        foreach (byte[] seed in seeds)
+        {
+            Assert.NotEmpty(Decode(Bmp, seed).Pages);
+            for (int i = 0; i < 300; i++, iteration++)
+            {
+                Exercise(Bmp, Mutate(seed, rng), $"bmp #{iteration}");
+            }
+        }
+    }
+
+    [Fact]
     public void Fuzz_Random_Bytes_With_And_Without_Valid_Signatures()
     {
         var rng = new Random(Seed + 3);
@@ -132,6 +170,8 @@ public sealed class ImagingFuzzTests
             [0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08],
             "II*\0"u8.ToArray(),
             "MM\0*"u8.ToArray(),
+            "BM"u8.ToArray(),
+            [.. "BM"u8, 0, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0],
             [.. "II*\0"u8, 8, 0, 0, 0],
         ];
 
@@ -145,6 +185,7 @@ public sealed class ImagingFuzzTests
             Exercise(Png, data, $"random png #{i}");
             Exercise(Jpeg, data, $"random jpeg #{i}");
             Exercise(Tiff, data, $"random tiff #{i}");
+            Exercise(Bmp, data, $"random bmp #{i}");
         }
     }
 

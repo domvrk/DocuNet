@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
+using DocuNet.Imaging.Ccitt;
 using DocuNet.Imaging.Internal;
 
 namespace DocuNet.Imaging.Tiff;
@@ -77,6 +78,11 @@ internal sealed class TiffEncoder
     /// <summary>Writes one page and returns the offset of its IFD; the buffer ends just after the IFD.</summary>
     private long WritePage(RasterImage image, int pageIndex, int pageCount)
     {
+        if (_compression == TiffCompression.CcittGroup4)
+        {
+            return WriteCcittPage(image, pageIndex, pageCount);
+        }
+
         (ushort samples, ushort bits, ushort photometric) = image.Format switch
         {
             PixelFormat.Rgba32 => ((ushort)4, (ushort)8, (ushort)2),
@@ -109,24 +115,7 @@ internal sealed class TiffEncoder
             Write(packed);
         }
 
-        var entries = new List<IfdEntry>
-        {
-            IfdEntry.Long(TiffTags.ImageWidth, (uint)image.Width),
-            IfdEntry.Long(TiffTags.ImageLength, (uint)image.Height),
-            IfdEntry.Shorts(TiffTags.BitsPerSample, Enumerable.Repeat(bits, samples).ToArray()),
-            IfdEntry.Shorts(TiffTags.Compression, (ushort)_compression),
-            IfdEntry.Shorts(TiffTags.PhotometricInterpretation, photometric),
-            IfdEntry.Longs(TiffTags.StripOffsets, stripOffsets),
-            IfdEntry.Shorts(TiffTags.SamplesPerPixel, samples),
-            IfdEntry.Long(TiffTags.RowsPerStrip, (uint)rowsPerStrip),
-            IfdEntry.Longs(TiffTags.StripByteCounts, stripByteCounts),
-            IfdEntry.Rational(TiffTags.XResolution, image.DpiX),
-            IfdEntry.Rational(TiffTags.YResolution, image.DpiY),
-            IfdEntry.Shorts(TiffTags.PlanarConfiguration, 1),
-            IfdEntry.Shorts(TiffTags.ResolutionUnit, 2), // inch
-            IfdEntry.Shorts(TiffTags.PageNumber, (ushort)Math.Min(pageIndex, ushort.MaxValue), (ushort)Math.Min(pageCount, ushort.MaxValue)),
-        };
-
+        List<IfdEntry> entries = CommonEntries(image, samples, bits, photometric, rowsPerStrip, stripOffsets, stripByteCounts, pageIndex, pageCount);
         if (usePredictor)
         {
             entries.Add(IfdEntry.Shorts(TiffTags.Predictor, 2));
@@ -140,6 +129,44 @@ internal sealed class TiffEncoder
         entries.Sort((a, b) => a.Tag.CompareTo(b.Tag));
         return WriteIfd(entries);
     }
+
+    /// <summary>
+    /// Writes a page as one CCITT Group 4 strip (the fax convention). Non-bilevel pages are thresholded to
+    /// <c>Mono1</c> first; pages are stored WhiteIsZero, so the code's white runs are white in every viewer.
+    /// </summary>
+    private long WriteCcittPage(RasterImage image, int pageIndex, int pageCount)
+    {
+        RasterImage mono = image.Format == PixelFormat.Mono1 ? image : image.ConvertTo(PixelFormat.Mono1);
+        byte[] strip = CcittGroup4.Encode(mono); // Mono1 polarity: 1 bits are white = the code's white
+        Align();
+        uint offset = CheckedOffset(Position);
+        Write(strip);
+
+        List<IfdEntry> entries = CommonEntries(mono, 1, 1, 0, mono.Height, [offset], [(uint)strip.Length], pageIndex, pageCount);
+        entries.Add(IfdEntry.Long(TiffTags.T6Options, 0));
+        entries.Sort((a, b) => a.Tag.CompareTo(b.Tag));
+        return WriteIfd(entries);
+    }
+
+    private List<IfdEntry> CommonEntries(
+        RasterImage image, ushort samples, ushort bits, ushort photometric, int rowsPerStrip,
+        uint[] stripOffsets, uint[] stripByteCounts, int pageIndex, int pageCount) =>
+    [
+        IfdEntry.Long(TiffTags.ImageWidth, (uint)image.Width),
+        IfdEntry.Long(TiffTags.ImageLength, (uint)image.Height),
+        IfdEntry.Shorts(TiffTags.BitsPerSample, Enumerable.Repeat(bits, samples).ToArray()),
+        IfdEntry.Shorts(TiffTags.Compression, (ushort)_compression),
+        IfdEntry.Shorts(TiffTags.PhotometricInterpretation, photometric),
+        IfdEntry.Longs(TiffTags.StripOffsets, stripOffsets),
+        IfdEntry.Shorts(TiffTags.SamplesPerPixel, samples),
+        IfdEntry.Long(TiffTags.RowsPerStrip, (uint)rowsPerStrip),
+        IfdEntry.Longs(TiffTags.StripByteCounts, stripByteCounts),
+        IfdEntry.Rational(TiffTags.XResolution, image.DpiX),
+        IfdEntry.Rational(TiffTags.YResolution, image.DpiY),
+        IfdEntry.Shorts(TiffTags.PlanarConfiguration, 1),
+        IfdEntry.Shorts(TiffTags.ResolutionUnit, 2), // inch
+        IfdEntry.Shorts(TiffTags.PageNumber, (ushort)Math.Min(pageIndex, ushort.MaxValue), (ushort)Math.Min(pageCount, ushort.MaxValue)),
+    ];
 
     private long WriteIfd(List<IfdEntry> entries)
     {

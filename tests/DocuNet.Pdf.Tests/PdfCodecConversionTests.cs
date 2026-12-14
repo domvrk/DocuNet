@@ -2,6 +2,7 @@ using DocuNet.Core.Codecs;
 using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
 using DocuNet.Imaging;
+using DocuNet.Imaging.Bmp;
 using DocuNet.Imaging.Jpeg;
 using DocuNet.Imaging.Png;
 using DocuNet.Imaging.Tiff;
@@ -109,6 +110,54 @@ public sealed class PdfCodecConversionTests
             AssertPixelsEqual(pages[i], page);
             Assert.Equal(pages[i].DpiX, page.DpiX, 1);
             Assert.Equal(pages[i].DpiY, page.DpiY, 1);
+        }
+    }
+
+    [Fact]
+    public void Three_Page_Ccitt_Group4_Fax_Tiff_To_Pdf_To_Fax_Tiff()
+    {
+        // Fax registry: TIFF output uses CCITT Group 4 (registered last, it wins for DocumentFormat.Tiff).
+        CodecRegistry registry = Registry().Register(new TiffCodec(compression: TiffCompression.CcittGroup4));
+        RasterImage[] pages =
+        [
+            Pattern(216, 280, PixelFormat.Mono1, 200, 200),
+            Pattern(173, 90, PixelFormat.Mono1, 200, 200),
+            Pattern(64, 64, PixelFormat.Mono1, 100, 100),
+        ];
+        var fax = new TiffCodec(compression: TiffCompression.CcittGroup4);
+        byte[] tiff = Encode(fax, new Document(pages.Select(DocumentPage.FromRaster)));
+
+        byte[] pdf = Convert(registry, tiff, DocumentFormat.Pdf);
+        Assert.Equal(3, Decode(_codec, pdf).PageCount);
+
+        Document result = Decode(fax, Convert(registry, pdf, DocumentFormat.Tiff));
+        Assert.Equal(3, result.PageCount);
+        for (int i = 0; i < 3; i++)
+        {
+            RasterImage page = result.Pages[i].RenderToRaster();
+            Assert.Equal(PixelFormat.Mono1, page.Format);
+            AssertPixelsEqual(pages[i], page);
+            Assert.Equal(pages[i].DpiX, page.DpiX, 1);
+        }
+    }
+
+    [Fact]
+    public void Bmp_To_Pdf_To_Bmp_Preserves_Every_Pixel()
+    {
+        CodecRegistry registry = Registry();
+        foreach (PixelFormat format in new[] { PixelFormat.Rgb24, PixelFormat.Gray8, PixelFormat.Mono1 })
+        {
+            RasterImage source = Pattern(37, 23, format, 150, 150);
+            byte[] bmp = Encode(new BmpCodec(), Document.FromRaster(source));
+            Assert.Equal(DocumentFormat.Bmp, registry.DetectFormat(bmp));
+
+            byte[] pdf = Convert(registry, bmp, DocumentFormat.Pdf);
+            byte[] back = Convert(registry, pdf, DocumentFormat.Bmp);
+            RasterImage result = Decode(new BmpCodec(), back).Pages[0].RenderToRaster();
+
+            Assert.Equal((source.Width, source.Height), (result.Width, result.Height));
+            Assert.Equal(150.0, result.DpiX, 1);
+            AssertPixelsEqual(source.Format == result.Format ? source : source.ConvertTo(result.Format), result);
         }
     }
 

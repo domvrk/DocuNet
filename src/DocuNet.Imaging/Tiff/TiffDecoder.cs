@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using DocuNet.Core.Codecs;
 using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
+using DocuNet.Imaging.Ccitt;
 using DocuNet.Imaging.Internal;
 
 namespace DocuNet.Imaging.Tiff;
@@ -22,11 +23,13 @@ namespace DocuNet.Imaging.Tiff;
 internal sealed class TiffDecoder
 {
     private const string Fmt = "TIFF";
+    private const int CcittGroup4Compression = 4;
 
     private readonly byte[] _data;
     private readonly bool _bigEndian;
     private readonly ImageDecodeLimits _limits;
     private TiffLzw.Scratch? _lzwScratch;
+    private CcittGroup4.LineBuffers? _ccittScratch;
 
     private TiffDecoder(byte[] data, bool bigEndian, ImageDecodeLimits limits)
     {
@@ -179,6 +182,11 @@ internal sealed class TiffDecoder
         }
 
         ImageIO.CheckBuffer(page.RowBytes * page.Height * planeCount, _limits, Fmt, "decoded strip data");
+        if (page.Compression == CcittGroup4Compression)
+        {
+            ImageIO.CheckBuffer(CcittGroup4.ScratchBytes(page.Width), _limits, Fmt, "CCITT change-position buffers");
+        }
+
         byte[][] planes = new byte[planeCount][];
         for (int p = 0; p < planeCount; p++)
         {
@@ -197,6 +205,12 @@ internal sealed class TiffDecoder
                 }
 
                 ReadOnlyMemory<byte> source = _data.AsMemory((int)stripOffset, (int)stripLength);
+                if (page.LsbFirst && page.Compression != CcittGroup4Compression)
+                {
+                    ImageIO.CheckBuffer(stripLength, _limits, "TIFF", "FillOrder 2 strip");
+                    source = CcittGroup4.ReverseBits(source.Span); // the CCITT decoder does this itself
+                }
+
                 if (Decompress(page, source, target) < target.Length)
                 {
                     throw new ImageCodecException($"TIFF: strip {index} is truncated");
@@ -226,9 +240,48 @@ internal sealed class TiffDecoder
                 return target.Length;
             case 32773:
                 return TiffPackBits.Decode(source.Span, target, (int)page.RowBytes);
+            case CcittGroup4Compression:
+                return DecompressCcitt(page, source.Span, target);
+            case 2 or 3:
+                throw new ImageCodecException($"TIFF: CCITT Group 3 compression ({page.Compression}) is not supported");
             default:
                 throw new ImageCodecException($"TIFF: unsupported compression {page.Compression}");
         }
+    }
+
+    /// <summary>
+    /// Decodes one CCITT Group 4 strip. Each strip is an independent T.6 stream. The code's white is always sample 0
+    /// in TIFF (the photometric interpretation then says whether sample 0 displays white or black), hence BlackIs1;
+    /// FillOrder 2 is undone bit by bit inside the decoder.
+    /// </summary>
+    /// <remarks>
+    /// A strip that ends with a clean EOFB before all its rows is valid (TIFF 6.0 §11): the missing rows are filled
+    /// with white as displayed (0 bits for WhiteIsZero, 1 bits for BlackIsZero). A strip whose data simply runs out
+    /// without EOFB is reported short, so the caller rejects it as truncated.
+    /// </remarks>
+    private int DecompressCcitt(PageLayout page, ReadOnlySpan<byte> source, Span<byte> target)
+    {
+        int rowBytes = (int)page.RowBytes;
+        int stripRows = target.Length / rowBytes;
+        var ccitt = new CcittGroup4Options { BlackIs1 = true, ReverseBitOrder = page.LsbFirst };
+        _ccittScratch ??= new CcittGroup4.LineBuffers();
+        CcittGroup4DecodeResult result;
+        try
+        {
+            result = CcittGroup4.DecodeRows(source, target, page.Width, stripRows, ccitt, _ccittScratch);
+        }
+        catch (ImageCodecException ex)
+        {
+            throw new ImageCodecException($"TIFF: corrupt CCITT Group 4 strip ({ex.Message})", ex);
+        }
+
+        if (result.StopReason != CcittGroup4StopReason.EndOfBlock)
+        {
+            return result.Rows * rowBytes;
+        }
+
+        target[(result.Rows * rowBytes)..].Fill(page.Photometric == 1 ? (byte)0xFF : (byte)0);
+        return target.Length;
     }
 
     /// <summary>Normalises 16-bit samples to big-endian and undoes horizontal differencing.</summary>
@@ -418,6 +471,9 @@ internal sealed class TiffDecoder
         public int Compression { get; private init; }
         public int Photometric { get; private init; }
         public bool Planar { get; private init; }
+
+        /// <summary>FillOrder 2: the bits of every stored byte are in reverse (LSB-first) order.</summary>
+        public bool LsbFirst { get; private init; }
         public int Predictor { get; private init; }
         public int RowsPerStrip { get; private init; }
 
@@ -472,9 +528,16 @@ internal sealed class TiffDecoder
                 throw new ImageCodecException($"TIFF: unsupported Predictor {predictor} for {bitsPerSample}-bit samples");
             }
 
-            if (decoder.GetScalar(ifd, TiffTags.FillOrder, 1) != 1)
+            uint fillOrder = decoder.GetScalar(ifd, TiffTags.FillOrder, 1);
+            if (fillOrder is not (1 or 2))
             {
-                throw new ImageCodecException("TIFF: FillOrder 2 (LSB-first bytes) is not supported");
+                throw new ImageCodecException($"TIFF: invalid FillOrder {fillOrder}");
+            }
+
+            uint compression = decoder.GetScalar(ifd, TiffTags.Compression, 1);
+            if (compression == CcittGroup4Compression)
+            {
+                CheckCcittLayout(decoder, ifd, samples, bitsPerSample, photometric);
             }
 
             uint planar = decoder.GetScalar(ifd, TiffTags.PlanarConfiguration, 1);
@@ -497,14 +560,33 @@ internal sealed class TiffDecoder
                 Height = (int)height,
                 SamplesPerPixel = (int)samples,
                 BitsPerSample = (int)bitsPerSample,
-                Compression = (int)decoder.GetScalar(ifd, TiffTags.Compression, 1),
+                Compression = (int)compression,
                 Photometric = (int)photometric,
+                LsbFirst = fillOrder == 2,
                 Planar = planar == 2 && samples > 1,
                 Predictor = (int)predictor,
                 RowsPerStrip = rowsPerStrip > height ? (int)height : (int)rowsPerStrip,
                 AlphaSample = alphaSample,
                 PremultipliedAlpha = premultiplied,
             };
+        }
+
+        /// <summary>
+        /// CCITT Group 4 codes bilevel images only: one 1-bit sample, WhiteIsZero or BlackIsZero, and no
+        /// uncompressed mode (T6Options bit 1).
+        /// </summary>
+        private static void CheckCcittLayout(TiffDecoder decoder, Dictionary<ushort, Entry> ifd, uint samples, uint bitsPerSample, uint photometric)
+        {
+            if (samples != 1 || bitsPerSample != 1 || photometric > 1)
+            {
+                throw new ImageCodecException(
+                    $"TIFF: CCITT Group 4 needs a 1-bit WhiteIsZero or BlackIsZero image, found {samples} sample(s) of {bitsPerSample} bit(s), photometric {photometric}");
+            }
+
+            if ((decoder.GetScalar(ifd, TiffTags.T6Options, 0) & 2) != 0)
+            {
+                throw new ImageCodecException("TIFF: CCITT Group 4 uncompressed mode (T6Options bit 1) is not supported");
+            }
         }
 
         /// <summary>BitsPerSample holds one value per sample; all must be equal and 1, 2, 4, 8 or 16.</summary>

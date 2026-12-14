@@ -1,6 +1,7 @@
 using DocuNet.Core.Codecs;
 using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
+using DocuNet.Imaging.Bmp;
 using DocuNet.Imaging.Jpeg;
 using DocuNet.Imaging.Png;
 using DocuNet.Imaging.Tiff;
@@ -15,13 +16,16 @@ public sealed class CodecConversionTests
     private readonly CodecRegistry _registry = new CodecRegistry().RegisterDefaultImageCodecs();
 
     [Fact]
-    public void RegisterDefaultImageCodecs_Registers_All_Three()
+    public void RegisterDefaultImageCodecs_Registers_All_Four()
     {
         Assert.Collection(
             _registry.Codecs,
             c => Assert.IsType<PngCodec>(c),
             c => Assert.IsType<JpegCodec>(c),
-            c => Assert.IsType<TiffCodec>(c));
+            c => Assert.IsType<TiffCodec>(c),
+            c => Assert.IsType<BmpCodec>(c));
+        Assert.True(_registry.TryGetCodecByExtension("photo.BMP", out IFormatCodec bmp));
+        Assert.Equal(DocumentFormat.Bmp, bmp.Format);
         Assert.True(_registry.TryGetCodecByExtension("scan.TIFF", out IFormatCodec tiff));
         Assert.Equal(DocumentFormat.Tiff, tiff.Format);
         Assert.True(_registry.TryGetCodecByExtension(".jpeg", out _));
@@ -46,6 +50,57 @@ public sealed class CodecConversionTests
         byte[] tiff = Convert(Encode(new PngCodec(), source), DocumentFormat.Tiff);
 
         AssertSameImage(source, DecodeSingle(new TiffCodec(), tiff));
+    }
+
+    [Fact]
+    public void Png_To_Bmp_To_Png_Is_Lossless_For_Every_Format()
+    {
+        foreach (PixelFormat format in new[] { PixelFormat.Rgba32, PixelFormat.Rgb24, PixelFormat.Gray8, PixelFormat.Mono1 })
+        {
+            RasterImage source = Pattern(29, 13, format, 96, 96);
+            byte[] bmp = Convert(Encode(new PngCodec(), source), DocumentFormat.Bmp);
+            Assert.Equal(DocumentFormat.Bmp, _registry.DetectFormat(bmp));
+            AssertSameImage(source, DecodeSingle(new BmpCodec(), bmp));
+
+            byte[] png = Convert(bmp, DocumentFormat.Png);
+            AssertSameImage(source, DecodeSingle(new PngCodec(), png));
+        }
+    }
+
+    [Fact]
+    public void Bmp_To_Tiff_And_Jpeg()
+    {
+        RasterImage source = Smooth(40, 30, PixelFormat.Rgb24, 150, 150);
+        byte[] bmp = Encode(new BmpCodec(), source);
+
+        AssertSameImage(source, DecodeSingle(new TiffCodec(), Convert(bmp, DocumentFormat.Tiff)));
+        RasterImage jpeg = DecodeSingle(new JpegCodec(), Convert(bmp, DocumentFormat.Jpeg));
+        Assert.True(MeanAbsoluteError(source, jpeg) < 4, $"MAE {MeanAbsoluteError(source, jpeg)}");
+    }
+
+    [Fact]
+    public void Png_To_Ccitt_Group4_Tiff_To_Png()
+    {
+        // A registry whose TIFF writer uses Group 4 (registered last, so it wins for DocumentFormat.Tiff).
+        CodecRegistry fax = new CodecRegistry().RegisterDefaultImageCodecs().Register(new TiffCodec(compression: TiffCompression.CcittGroup4));
+        RasterImage source = Pattern(203, 61, PixelFormat.Mono1, 200, 200);
+        RasterImage color = Smooth(64, 48, PixelFormat.Rgb24, 200, 200);
+
+        foreach (RasterImage image in new[] { source, color })
+        {
+            using var input = new MemoryStream(Encode(new PngCodec(), image));
+            using var tiff = new MemoryStream();
+            fax.Convert(input, tiff, DocumentFormat.Tiff);
+            byte[] bytes = tiff.ToArray();
+            int ifd = (int)BitConverter.ToUInt32(bytes, 4);
+            Assert.Equal(259, BitConverter.ToUInt16(bytes, ifd + 2 + (12 * 3))); // the 4th IFD entry is Compression ...
+            Assert.Equal(4, BitConverter.ToUInt16(bytes, ifd + 2 + (12 * 3) + 8)); // ... = 4 (CCITT Group 4)
+
+            tiff.Position = 0;
+            using var png = new MemoryStream();
+            fax.Convert(tiff, png, DocumentFormat.Png);
+            AssertSameImage(image.ConvertTo(PixelFormat.Mono1), DecodeSingle(new PngCodec(), png.ToArray()));
+        }
     }
 
     [Fact]

@@ -1,6 +1,8 @@
 using DocuNet.Core.Codecs;
 using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
+using DocuNet.Imaging.Ccitt;
+using DocuNet.Imaging.Png;
 using DocuNet.Imaging.Tiff;
 using Xunit;
 using static DocuNet.Imaging.Tests.TestImages;
@@ -401,6 +403,248 @@ public sealed class TiffCodecTests
         Assert.True(_codec.CanDecode("MM\0*"u8));
         Assert.False(_codec.CanDecode("MM*\0"u8));
         Assert.Throws<ArgumentOutOfRangeException>(() => new TiffCodec(compression: (TiffCompression)7));
+    }
+
+    [Fact]
+    public void CcittGroup4_ThreePage_Fax_RoundTrip_At_200_Dpi()
+    {
+        var codec = new TiffCodec(compression: TiffCompression.CcittGroup4);
+        RasterImage[] pages = [FaxPage(1728, 2200, 0), FaxPage(1728, 2200, 1), FaxPage(1728, 1100, 2)];
+
+        byte[] tiff = Encode(codec, new Document(pages.Select(DocumentPage.FromRaster)));
+        long raw = pages.Sum(p => (long)p.Stride * p.Height);
+        Assert.True(tiff.Length < raw / 3, $"{tiff.Length} bytes for {raw} raw bytes");
+
+        // Every IFD declares Group 4, WhiteIsZero, one 1-bit sample, T6Options 0 and a single strip.
+        uint offset = BitConverter.ToUInt32(tiff, 4);
+        while (offset != 0)
+        {
+            Assert.Equal(4u, ReadTag(tiff, offset, 259));
+            Assert.Equal(0u, ReadTag(tiff, offset, 262));
+            Assert.Equal(1u, ReadTag(tiff, offset, 258));
+            Assert.Equal(1u, ReadTag(tiff, offset, 277));
+            Assert.Equal(0u, ReadTag(tiff, offset, 293));
+            Assert.Equal(ReadTag(tiff, offset, 257), ReadTag(tiff, offset, 278));
+            int count = BitConverter.ToUInt16(tiff, (int)offset);
+            offset = BitConverter.ToUInt32(tiff, (int)offset + 2 + (count * 12));
+        }
+
+        Document decoded = Decode(codec, tiff);
+        Assert.Equal(3, decoded.PageCount);
+        for (int i = 0; i < 3; i++)
+        {
+            RasterImage page = decoded.Pages[i].RenderToRaster();
+            Assert.Equal((PixelFormat.Mono1, 1728, pages[i].Height), (page.Format, page.Width, page.Height));
+            Assert.Equal(200.0, page.DpiX, DpiTolerance);
+            Assert.Equal(200.0, page.DpiY, DpiTolerance);
+            Assert.True(pages[i].ReadOnlyData.SequenceEqual(page.ReadOnlyData), $"page {i} pixels differ");
+        }
+    }
+
+    [Theory]
+    [InlineData(PixelFormat.Rgb24)]
+    [InlineData(PixelFormat.Rgba32)]
+    [InlineData(PixelFormat.Gray8)]
+    [InlineData(PixelFormat.Mono1)]
+    public void CcittGroup4_Encoder_Thresholds_Any_Page_To_Mono1(PixelFormat format)
+    {
+        RasterImage source = Pattern(45, 23, format, 300, 300);
+        byte[] tiff = Encode(new TiffCodec(compression: TiffCompression.CcittGroup4), source);
+        AssertSameImage(source.ConvertTo(PixelFormat.Mono1), DecodeSingle(_codec, tiff));
+    }
+
+    [Theory]
+    [InlineData(0, 1, 1)] // WhiteIsZero, MSB-first, one strip
+    [InlineData(1, 1, 1)] // BlackIsZero
+    [InlineData(0, 2, 1)] // FillOrder 2 (LSB-first)
+    [InlineData(1, 2, 7)] // BlackIsZero + LSB-first + 7-row strips
+    [InlineData(0, 1, 5)] // several strips, each an independent T.6 stream
+    public void Decodes_Independently_Written_Ccitt_Files(int photometric, int fillOrder, int rowsPerStrip)
+    {
+        const int Width = 61;
+        const int Height = 30;
+        RasterImage image = Pattern(Width, Height, PixelFormat.Mono1);
+        int stride = image.Stride;
+
+        // TIFF samples: the code's white is sample 0. With WhiteIsZero (0) sample 0 displays white, so the samples
+        // are the Mono1 bits inverted; with BlackIsZero (1) sample 1 displays white, so they are the Mono1 bits.
+        var options = new CcittGroup4Options { BlackIs1 = photometric == 1, ReverseBitOrder = fillOrder == 2 };
+        var strips = new List<byte[]>();
+        for (int first = 0; first < Height; first += rowsPerStrip)
+        {
+            int rows = Math.Min(rowsPerStrip, Height - first);
+            byte[] samples = image.ReadOnlyData.Slice(first * stride, rows * stride).ToArray();
+            if (photometric == 0)
+            {
+                samples = [.. samples.Select(b => (byte)~b)];
+            }
+
+            strips.Add(CcittGroup4.Encode(samples, Width, rows, options with { BlackIs1 = true }));
+        }
+
+        var page = new TiffTestPage { Strips = strips }
+            .Field(256, Long, Width).Field(257, Long, Height).Field(258, Short, 1).Field(259, Short, 4)
+            .Field(262, Short, (uint)photometric).Field(266, Short, (uint)fillOrder).Field(278, Long, (uint)rowsPerStrip)
+            .Field(293, Long, 0);
+        foreach (bool bigEndian in new[] { false, true })
+        {
+            AssertSameImage(image, DecodeSingle(_codec, TiffTestWriter.Write(bigEndian, page)));
+        }
+    }
+
+    [Fact]
+    public void Decodes_A_Ccitt_Group4_File_Written_By_Windows_Gdiplus()
+    {
+        // A 2550 x 300 text/graphics page written by GDI+ (an independent T.6 encoder); the expected pixels are what
+        // GDI+ itself decodes from it.
+        byte[] tiff = File.ReadAllBytes(TestDataPath("tiff", "gdiplus-ccitt-g4.tif"));
+        RasterImage expected = DecodeSingle(new PngCodec(), File.ReadAllBytes(TestDataPath("tiff", "gdiplus-ccitt-g4.expected.png")));
+
+        RasterImage decoded = DecodeSingle(_codec, tiff);
+        Assert.Equal((PixelFormat.Mono1, 2550, 300), (decoded.Format, decoded.Width, decoded.Height));
+        Assert.True(expected.ReadOnlyData.SequenceEqual(decoded.ReadOnlyData), "pixels differ from the GDI+ decode");
+
+        // Our encoder compresses the same page about as well as GDI+ does, and decodes back exactly.
+        byte[] ours = Encode(new TiffCodec(compression: TiffCompression.CcittGroup4), decoded);
+        Assert.InRange(ours.Length, tiff.Length * 0.9, tiff.Length * 1.1);
+        Assert.True(decoded.ReadOnlyData.SequenceEqual(DecodeSingle(_codec, ours).ReadOnlyData));
+    }
+
+    [Fact]
+    public void FillOrder_2_Applies_To_Uncompressed_Bilevel_Data()
+    {
+        // 0b0000_0101 read LSB-first is 1010 0000: WhiteIsZero black, white, black, white.
+        var mono = new TiffTestPage { Strips = [[0b0000_0101]] }
+            .Field(256, Long, 4).Field(257, Long, 1).Field(258, Short, 1).Field(259, Short, 1).Field(262, Short, 0).Field(266, Short, 2);
+        RasterImage m = DecodeSingle(_codec, TiffTestWriter.Write(false, mono));
+        Assert.Equal([RgbaColor.Black, RgbaColor.White, RgbaColor.Black, RgbaColor.White], [.. Enumerable.Range(0, 4).Select(x => m.GetPixel(x, 0))]);
+
+        AssertRejected(Replace(GrayPage(1, 1, [0], 1), 266, Short, 3), "FillOrder");
+    }
+
+    [Fact]
+    public void Rejects_Unsupported_Or_Corrupt_Ccitt_Files()
+    {
+        byte[] strip = CcittGroup4.Encode(Pattern(16, 4, PixelFormat.Mono1));
+        TiffTestPage Fax() => new TiffTestPage { Strips = [strip] }
+            .Field(256, Long, 16).Field(257, Long, 4).Field(258, Short, 1).Field(259, Short, 4).Field(262, Short, 0);
+
+        DecodeSingle(_codec, TiffTestWriter.Write(false, Fax())); // the baseline decodes
+        AssertRejected(Fax().Field(293, Long, 2), "uncompressed");
+        AssertRejected(Replace(Fax(), 258, Short, 8), "CCITT Group 4 needs");
+        AssertRejected(Replace(Fax(), 262, Short, 3), "CCITT Group 4 needs");
+        AssertRejected(Replace(Fax(), 259, Short, 3), "Group 3");
+        AssertRejected(new TiffTestPage { Strips = [strip[..2]] } // cut mid-row or at a row end: either way rejected
+            .Field(256, Long, 16).Field(257, Long, 4).Field(258, Short, 1).Field(259, Short, 4).Field(262, Short, 0), "TIFF");
+        AssertRejected(new TiffTestPage { Strips = [[0x02, 0x13, 0x37, 0x00]] }
+            .Field(256, Long, 16).Field(257, Long, 4).Field(258, Short, 1).Field(259, Short, 4).Field(262, Short, 0), "CCITT");
+
+        // A stream that runs out of data before the strip's rows, without EOFB, is a truncated strip.
+        byte[] twoRows = CcittGroup4.Encode(Pattern(16, 2, PixelFormat.Mono1), new CcittGroup4Options { EndOfBlock = false });
+        AssertRejected(new TiffTestPage { Strips = [twoRows] }
+            .Field(256, Long, 16).Field(257, Long, 4).Field(258, Short, 1).Field(259, Short, 4).Field(262, Short, 0), "truncated");
+
+        // ... and so is one cut in the middle of the EOFB marker.
+        byte[] withEofb = CcittGroup4.Encode(Pattern(16, 2, PixelFormat.Mono1));
+        AssertRejected(new TiffTestPage { Strips = [withEofb[..^2]] }
+            .Field(256, Long, 16).Field(257, Long, 4).Field(258, Short, 1).Field(259, Short, 4).Field(262, Short, 0), "TIFF");
+    }
+
+    [Theory]
+    [InlineData(0, 1)] // WhiteIsZero: the missing rows are 0 samples
+    [InlineData(1, 1)] // BlackIsZero: the missing rows are 1 samples
+    [InlineData(0, 2)] // FillOrder 2
+    [InlineData(1, 2)]
+    public void A_Ccitt_Strip_Ending_With_An_Early_Eofb_Is_Filled_With_White(int photometric, int fillOrder)
+    {
+        const int Width = 21;
+        RasterImage top = Pattern(Width, 2, PixelFormat.Mono1);
+        byte[] samples = top.ReadOnlyData.ToArray();
+        if (photometric == 0)
+        {
+            samples = [.. samples.Select(b => (byte)~b)]; // see Decodes_Independently_Written_Ccitt_Files
+        }
+
+        // Two 5-row strips; the first holds only two coded rows and then EOFB, the second is complete.
+        var options = new CcittGroup4Options { BlackIs1 = true, ReverseBitOrder = fillOrder == 2 };
+        byte[] shortStrip = CcittGroup4.Encode(samples, Width, 2, options);
+        RasterImage bottom = Pattern(Width, 5, PixelFormat.Mono1);
+        byte[] bottomSamples = bottom.ReadOnlyData.ToArray();
+        if (photometric == 0)
+        {
+            bottomSamples = [.. bottomSamples.Select(b => (byte)~b)];
+        }
+
+        byte[] fullStrip = CcittGroup4.Encode(bottomSamples, Width, 5, options);
+        var page = new TiffTestPage { Strips = [shortStrip, fullStrip] }
+            .Field(256, Long, Width).Field(257, Long, 10).Field(258, Short, 1).Field(259, Short, 4)
+            .Field(262, Short, (uint)photometric).Field(266, Short, (uint)fillOrder).Field(278, Long, 5);
+
+        RasterImage decoded = DecodeSingle(_codec, TiffTestWriter.Write(false, page));
+        for (int y = 0; y < 10; y++)
+        {
+            for (int x = 0; x < Width; x++)
+            {
+                RgbaColor expected = y switch
+                {
+                    < 2 => top.GetPixel(x, y),
+                    < 5 => RgbaColor.White,
+                    _ => bottom.GetPixel(x, y - 5),
+                };
+                Assert.Equal(expected, decoded.GetPixel(x, y));
+            }
+        }
+    }
+
+    /// <summary>A text-like fax page: lines of glyph blobs with ruled lines and a solid block, built bytewise.</summary>
+    private static RasterImage FaxPage(int width, int height, int seed)
+    {
+        var image = new RasterImage(width, height, PixelFormat.Mono1, 200, 200);
+        image.Data.Fill(0xFF);
+        for (int y = 0; y < height; y++)
+        {
+            Span<byte> row = image.GetRowSpan(y);
+            if (y % 400 == 399)
+            {
+                row[10..^10].Clear(); // a horizontal rule
+                continue;
+            }
+
+            int line = y / 40;
+            int glyphRow = (y % 40) - 8;
+            if (glyphRow is >= 0 and < 22)
+            {
+                // One "character" per byte, picked per text line, drawn the same way on every row of its band:
+                // vertically coherent strokes, as in real text.
+                var glyphs = new Random((seed * 1000) + line);
+                for (int b = 12; b < row.Length - 12; b++)
+                {
+                    int glyph = glyphs.Next(12);
+                    int bar = glyphRow % (glyph + 3) == 0 ? 0x7E : 0; // a horizontal bar every few rows
+                    row[b] = glyph == 0 ? (byte)0xFF : (byte)~((0x18 << (glyph % 4)) | bar);
+                }
+            }
+
+            row[5] = 0x00; // a vertical margin line
+        }
+
+        return image;
+    }
+
+    private static uint ReadTag(byte[] tiff, uint ifd, ushort tag)
+    {
+        int count = BitConverter.ToUInt16(tiff, (int)ifd);
+        for (int i = 0; i < count; i++)
+        {
+            int entry = (int)ifd + 2 + (i * 12);
+            if (BitConverter.ToUInt16(tiff, entry) == tag)
+            {
+                ushort type = BitConverter.ToUInt16(tiff, entry + 2);
+                return type == Short ? BitConverter.ToUInt16(tiff, entry + 8) : BitConverter.ToUInt32(tiff, entry + 8);
+            }
+        }
+
+        throw new Xunit.Sdk.XunitException($"tag {tag} not found");
     }
 
     private void AssertRejected(TiffTestPage page, string messagePart)
