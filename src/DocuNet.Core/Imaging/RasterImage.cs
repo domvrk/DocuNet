@@ -61,6 +61,12 @@ public sealed class RasterImage
         _pixels = pixelBuffer;
     }
 
+    /// <summary>
+    /// Returns an image with this image's pixels and a different resolution, without copying: the result shares this
+    /// image's buffer. For callers that own a freshly decoded image and discard it afterwards.
+    /// </summary>
+    internal RasterImage WithResolutionSharingBuffer(double dpiX, double dpiY) => new(Width, Height, Format, _pixels, dpiX, dpiY);
+
     /// <summary>Returns a writable span for a single horizontal scanline.</summary>
     public Span<byte> GetRowSpan(int y)
     {

@@ -191,7 +191,7 @@ public sealed class PdfCodecConversionTests
     }
 
     [Fact]
-    public void Pages_Without_Images_Render_White_At_The_Requested_Dpi()
+    public void Vector_Pages_Render_At_The_Requested_Dpi()
     {
         Document document = Decode(_codec, File.ReadAllBytes(TestHelpers.FixturePath("01-minimal-uncompressed.pdf")));
         DocumentPage page = Assert.Single(document.Pages);
@@ -200,7 +200,8 @@ public sealed class PdfCodecConversionTests
         RasterImage raster = page.RenderToRaster(36);
         Assert.Equal((306, 396, PixelFormat.Rgb24), (raster.Width, raster.Height, raster.Format));
         Assert.Equal(36, raster.DpiX);
-        Assert.Equal(RgbaColor.White, raster.GetPixel(100, 100));
+        Assert.Equal(RgbaColor.White, raster.GetPixel(10, 10));
+        Assert.Equal(new RgbaColor(38, 115, 217), raster.GetPixel(100, 100)); // the filled blue rectangle
     }
 
     [Fact]

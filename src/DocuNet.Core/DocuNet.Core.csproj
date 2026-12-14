@@ -6,4 +6,8 @@
     <EnableAotAnalyzer>true</EnableAotAnalyzer>
   </PropertyGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="DocuNet.Pdf" />
+  </ItemGroup>
+
 </Project>

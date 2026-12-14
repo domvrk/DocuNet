@@ -1,6 +1,7 @@
 using DocuNet.Core.Imaging;
 using DocuNet.Imaging;
 using DocuNet.Pdf.Objects;
+using DocuNet.Pdf.Rendering;
 
 namespace DocuNet.Pdf;
 
@@ -173,6 +174,24 @@ public sealed class PdfPage
     /// <exception cref="PdfParseException">An image is malformed or unsupported.</exception>
     /// <exception cref="ImageCodecException">An image exceeds <paramref name="limits"/> or its JPEG data is corrupt.</exception>
     public IReadOnlyList<RasterImage> ExtractImages(ImageDecodeLimits? limits = null) => PdfImageExtractor.ExtractImages(this, limits);
+
+    /// <summary>
+    /// Renders the page to an image at <paramref name="dpi"/>: vector paths (fills, strokes with caps, joins and dashes,
+    /// clipping), text (drawn with a built-in vector font), image and form XObjects and inline images, with
+    /// anti-aliasing, constant opacity and <c>/Rotate</c>.
+    /// </summary>
+    /// <remarks>
+    /// The result is an RGB image of the visible box at <paramref name="dpi"/>, except for pages that consist of one
+    /// full-page opaque image, which are returned at the image's native resolution and pixel format (lossless).
+    /// Crafted content cannot exceed <paramref name="limits"/> or the renderer's internal work budgets: rendering
+    /// stops with an <see cref="ImageCodecException"/> instead.
+    /// </remarks>
+    /// <param name="dpi">The output resolution in dots per inch (default 150).</param>
+    /// <param name="limits">Size and work limits (default <see cref="ImageDecodeLimits.Default"/>).</param>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="dpi"/> is not a positive finite number.</exception>
+    /// <exception cref="ImageCodecException">The page exceeds a limit or contains corrupt JPEG data.</exception>
+    public RasterImage Render(double dpi = 150.0, ImageDecodeLimits? limits = null) =>
+        PdfPageRenderer.Render(this, dpi, limits ?? ImageDecodeLimits.Default);
 
     /// <summary>The owning document.</summary>
     internal PdfDocument Document => _document;

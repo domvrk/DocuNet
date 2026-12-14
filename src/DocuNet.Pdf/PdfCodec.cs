@@ -3,6 +3,7 @@ using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
 using DocuNet.Imaging;
 using DocuNet.Pdf.Parsing;
+using DocuNet.Pdf.Rendering;
 using DocuNet.Pdf.Writing;
 
 namespace DocuNet.Pdf;
@@ -14,9 +15,9 @@ namespace DocuNet.Pdf;
 /// <remarks>
 /// <para>
 /// Decoding: every page becomes <see cref="DocumentPage.FromVector"/> with the page's visible size in points
-/// (width and height swapped for <c>/Rotate 90</c> and <c>270</c>). Rendering is currently image-only (see
-/// <see cref="PdfPage.ExtractImages"/>): a page that is one full-page image renders losslessly at the image's native
-/// resolution, other pages composite their images onto a white canvas at the requested DPI.
+/// (width and height swapped for <c>/Rotate 90</c> and <c>270</c>), rendered on demand by <see cref="PdfPage.Render"/>:
+/// vector paths, text (with a built-in font) and images are rasterized onto a white canvas at the requested DPI,
+/// and a page that is one full-page image renders losslessly at the image's native resolution.
 /// </para>
 /// <para>
 /// Encoding: raster pages are embedded as they are; vector pages are rendered at
