@@ -222,28 +222,24 @@ public sealed class HtmlFollowUpRegressionTests
     [Fact]
     public void Painting_Observes_Cancellation_Between_The_Items_Of_A_Page()
     {
-        // One page of large, distinct images, each slow to encode; cancellation is requested once box building is
-        // done, so it arrives while the page is painted (encoding the images), not only between pages.
-        var random = new Random(1);
-        RasterImage[] images = [.. Enumerable.Range(0, 12).Select(_ => Noise(random, 1_200, 1_200))];
+        // Cancel deterministically after the first item on a single-page document is painted so the next item in the
+        // same page's display list must observe cancellation without depending on wall-clock timers.
         using var cts = new CancellationTokenSource();
-        int next = 0;
-        var options = new HtmlToPdfOptions
-        {
-            ImageResolver = _ =>
-            {
-                RasterImage image = images[next++];
-                if (next == images.Length)
+        int painted = 0;
+        var options = new HtmlToPdfOptions();
+
+        Assert.ThrowsAny<OperationCanceledException>(() =>
+            HtmlRenderer.Render(
+                "<p>First</p><p>Second</p><p>Third</p>",
+                options,
+                cts.Token,
+                onItemPainted: () =>
                 {
-                    cts.CancelAfter(TimeSpan.FromMilliseconds(100));
-                }
+                    painted++;
+                    cts.Cancel();
+                }));
 
-                return image;
-            },
-        };
-        string html = string.Concat(Enumerable.Range(0, images.Length).Select(i => $"<img src='i{i}.png' style='width:20pt;height:20pt'>"));
-
-        Assert.ThrowsAny<OperationCanceledException>(() => HtmlRenderer.Render(html, options, cts.Token));
+        Assert.Equal(1, painted);
     }
 
     // ---- Helpers ----
@@ -275,13 +271,6 @@ public sealed class HtmlFollowUpRegressionTests
             }
         }
 
-        return image;
-    }
-
-    private static RasterImage Noise(Random random, int width, int height)
-    {
-        var image = new RasterImage(width, height, PixelFormat.Rgb24);
-        random.NextBytes(image.Data);
         return image;
     }
 

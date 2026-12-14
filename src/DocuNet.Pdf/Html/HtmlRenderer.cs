@@ -45,9 +45,15 @@ internal static class HtmlRenderer
     /// Whether to check the UTF-8 size of <paramref name="html"/> against <see cref="HtmlToPdfOptions.MaxHtmlBytes"/>:
     /// true for string input; false for stream input, whose raw byte count was already checked while reading.
     /// </param>
+    /// <param name="onItemPainted">Optional internal test hook invoked after each display item is painted on a page.</param>
     /// <exception cref="HtmlToPdfException">A resource limit of <paramref name="options"/> is exceeded.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
-    public static HtmlRenderResult Render(string html, HtmlToPdfOptions options, CancellationToken cancellationToken = default, bool checkUtf8Size = true)
+    public static HtmlRenderResult Render(
+        string html,
+        HtmlToPdfOptions options,
+        CancellationToken cancellationToken = default,
+        bool checkUtf8Size = true,
+        Action? onItemPainted = null)
     {
         if (checkUtf8Size && (html.Length > options.MaxHtmlBytes || Encoding.UTF8.GetByteCount(html) > options.MaxHtmlBytes))
         {
@@ -63,7 +69,7 @@ internal static class HtmlRenderer
 
         var context = new LayoutContext(page.ContentHeight, options.MaxPages, cancellationToken);
         double bottom = new LayoutEngine(context).LayoutRoot(root, page.ContentWidth);
-        List<PdfDocumentBuilder.DrawnPage> pages = Paint(context, bottom, page, options);
+        List<PdfDocumentBuilder.DrawnPage> pages = Paint(context, bottom, page, options, onItemPainted);
         string? title = options.Title ?? CollapseWhitespace(document.Title);
         return new HtmlRenderResult(pages, string.IsNullOrEmpty(title) ? null : title);
     }
@@ -184,7 +190,7 @@ internal static class HtmlRenderer
 
     // ---- Painting -------------------------------------------------------------------------------------------------
 
-    private static List<PdfDocumentBuilder.DrawnPage> Paint(LayoutContext context, double bottom, PageSetup page, HtmlToPdfOptions options)
+    private static List<PdfDocumentBuilder.DrawnPage> Paint(LayoutContext context, double bottom, PageSetup page, HtmlToPdfOptions options, Action? onItemPainted)
     {
         double pageHeight = page.ContentHeight;
         int pageCount = context.LastPageIndex(bottom) + 1;
@@ -232,6 +238,7 @@ internal static class HtmlRenderer
                 {
                     context.ThrowIfCancellationRequested(); // a page may hold many items, or images slow to encode
                     painter.Draw(item);
+                    onItemPainted?.Invoke();
                 }
             }
 
