@@ -321,31 +321,6 @@ internal static class PdfPageRenderer
                 $"PDF: rotating a {image.Width}x{image.Height} image exceeds the {limits.MaxTotalPixelBytes} byte total pixel limit");
         }
 
-        var result = new RasterImage(width, height, image.Format, swap ? image.DpiY : image.DpiX, swap ? image.DpiX : image.DpiY);
-        int bitsPerPixel = image.Format.GetBitsPerPixel();
-        for (int y = 0; y < image.Height; y++)
-        {
-            for (int x = 0; x < image.Width; x++)
-            {
-                (int tx, int ty) = turns switch
-                {
-                    1 => (image.Height - 1 - y, x),
-                    2 => (image.Width - 1 - x, image.Height - 1 - y),
-                    _ => (y, image.Width - 1 - x),
-                };
-
-                if (bitsPerPixel % 8 == 0)
-                {
-                    int bytes = bitsPerPixel / 8;
-                    image.GetReadOnlyRowSpan(y).Slice(x * bytes, bytes).CopyTo(result.GetRowSpan(ty).Slice(tx * bytes, bytes));
-                }
-                else
-                {
-                    result.SetPixel(tx, ty, image.GetPixel(x, y));
-                }
-            }
-        }
-
-        return image.CarryIccProfileTo(result);
+        return image.Rotate((RotationAngle)(turns * 90));
     }
 }

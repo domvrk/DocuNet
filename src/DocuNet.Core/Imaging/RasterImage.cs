@@ -387,6 +387,184 @@ public sealed class RasterImage
         }
     }
 
+    /// <summary>
+    /// Returns this image rotated clockwise by <paramref name="angle"/>. The rotation is exact and lossless, and the
+    /// result always has a newly allocated pixel buffer (also for <see cref="RotationAngle.None"/>), so callers own it.
+    /// </summary>
+    /// <remarks>
+    /// The pixel format and ICC profile are kept. For <see cref="RotationAngle.Clockwise90"/> and
+    /// <see cref="RotationAngle.Clockwise270"/> the width and height swap, and so do <see cref="DpiX"/> and
+    /// <see cref="DpiY"/>, so the physical size in points is rotated too. A pixel at (x, y) moves to
+    /// (<c>Height - 1 - y</c>, x) for 90°, (<c>Width - 1 - x</c>, <c>Height - 1 - y</c>) for 180° and
+    /// (y, <c>Width - 1 - x</c>) for 270°. For <see cref="PixelFormat.Mono1"/>, the padding bits at the end of each
+    /// row of the result are zero.
+    /// </remarks>
+    /// <param name="angle">The clockwise rotation.</param>
+    /// <returns>The rotated image.</returns>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="angle"/> is not a defined <see cref="RotationAngle"/>.</exception>
+    public RasterImage Rotate(RotationAngle angle)
+    {
+        RotationAngleHelpers.ThrowIfUndefined(angle);
+
+        bool swap = angle.SwapsAxes();
+        var result = new RasterImage(
+            swap ? Height : Width,
+            swap ? Width : Height,
+            Format,
+            swap ? DpiY : DpiX,
+            swap ? DpiX : DpiY)
+        {
+            IccProfileData = IccProfileData,
+        };
+
+        if (Format == PixelFormat.Mono1)
+        {
+            RotateMono1(angle, result);
+        }
+        else
+        {
+            RotateBytes(angle, result, Format.GetBitsPerPixel() / 8);
+        }
+
+        return result;
+    }
+
+    /// <summary>Rotates a whole-byte-per-pixel image into <paramref name="result"/>, one destination row at a time.</summary>
+    private void RotateBytes(RotationAngle angle, RasterImage result, int bytesPerPixel)
+    {
+        ReadOnlySpan<byte> src = _pixels.AsSpan(0, Format.CalculateBufferSize(Width, Height));
+        if (angle == RotationAngle.None)
+        {
+            src.CopyTo(result._pixels);
+            return;
+        }
+
+        int dstWidth = result.Width;
+        for (int dy = 0; dy < result.Height; dy++)
+        {
+            // Each destination row is a straight run through the source: a column read bottom-up (90°), a row read
+            // right-to-left (180°) or a column read top-down (270°). Start at its first pixel and step per pixel.
+            (int start, int step) = angle switch
+            {
+                RotationAngle.Clockwise90 => (((Height - 1) * Stride) + (dy * bytesPerPixel), -Stride),
+                RotationAngle.Clockwise180 => (((Height - 1 - dy) * Stride) + ((Width - 1) * bytesPerPixel), -bytesPerPixel),
+                _ => ((Width - 1 - dy) * bytesPerPixel, Stride),
+            };
+
+            Span<byte> dstRow = result._pixels.AsSpan(dy * result.Stride, result.Stride);
+            int s = start;
+            switch (bytesPerPixel)
+            {
+                case 1:
+                    for (int dx = 0; dx < dstWidth; dx++, s += step)
+                    {
+                        dstRow[dx] = src[s];
+                    }
+                    break;
+                case 3:
+                    for (int d = 0; d < dstRow.Length; d += 3, s += step)
+                    {
+                        dstRow[d] = src[s];
+                        dstRow[d + 1] = src[s + 1];
+                        dstRow[d + 2] = src[s + 2];
+                    }
+                    break;
+                case 4:
+                    for (int d = 0; d < dstRow.Length; d += 4, s += step)
+                    {
+                        dstRow[d] = src[s];
+                        dstRow[d + 1] = src[s + 1];
+                        dstRow[d + 2] = src[s + 2];
+                        dstRow[d + 3] = src[s + 3];
+                    }
+                    break;
+                default:
+                    for (int d = 0; d < dstRow.Length; d += bytesPerPixel, s += step)
+                    {
+                        src.Slice(s, bytesPerPixel).CopyTo(dstRow.Slice(d, bytesPerPixel));
+                    }
+                    break;
+            }
+        }
+    }
+
+    /// <summary>Rotates a <see cref="PixelFormat.Mono1"/> image into <paramref name="result"/> (whose buffer is zeroed).</summary>
+    private void RotateMono1(RotationAngle angle, RasterImage result)
+    {
+        ReadOnlySpan<byte> src = _pixels;
+        Span<byte> dst = result._pixels;
+        int padBits = (Stride * 8) - Width;
+        byte lastByteMask = (byte)(0xFF << padBits);
+
+        if (angle == RotationAngle.None)
+        {
+            src[..dst.Length].CopyTo(dst);
+            if (padBits != 0)
+            {
+                for (int y = 0; y < Height; y++)
+                {
+                    dst[((y + 1) * Stride) - 1] &= lastByteMask;
+                }
+            }
+            return;
+        }
+
+        if (angle == RotationAngle.Clockwise180)
+        {
+            // Mirroring a row = reversing its bytes and the bits within each byte; that puts the source padding bits
+            // first, so the reversed row is then shifted left by the padding width (shifting zeros in at the end).
+            for (int dy = 0; dy < Height; dy++)
+            {
+                ReadOnlySpan<byte> srcRow = src.Slice((Height - 1 - dy) * Stride, Stride);
+                Span<byte> dstRow = dst.Slice(dy * Stride, Stride);
+                for (int i = 0; i < Stride; i++)
+                {
+                    int current = ReverseBits(srcRow[Stride - 1 - i]);
+                    int next = i + 1 < Stride ? ReverseBits(srcRow[Stride - 2 - i]) : 0;
+                    dstRow[i] = (byte)((current << padBits) | (next >> (8 - padBits)));
+                }
+            }
+            return;
+        }
+
+        // Quarter turns: each destination row is one source column (bottom-up for 90°, top-down for 270°), so the
+        // source bit position is fixed per row; gather 8 bits at a time into whole destination bytes.
+        int dstWidth = result.Width;
+        int dstStride = result.Stride;
+        for (int dy = 0; dy < result.Height; dy++)
+        {
+            int sx = angle == RotationAngle.Clockwise90 ? dy : Width - 1 - dy;
+            int s = angle == RotationAngle.Clockwise90 ? ((Height - 1) * Stride) + (sx >> 3) : sx >> 3;
+            int step = angle == RotationAngle.Clockwise90 ? -Stride : Stride;
+            int shift = 7 - (sx & 7);
+            Span<byte> dstRow = dst.Slice(dy * dstStride, dstStride);
+
+            int dx = 0;
+            for (int d = 0; d < dstStride; d++)
+            {
+                int count = Math.Min(8, dstWidth - dx);
+                int packed = 0;
+                for (int bit = 0; bit < count; bit++, s += step)
+                {
+                    packed |= ((src[s] >> shift) & 1) << (7 - bit);
+                }
+
+                dstRow[d] = (byte)packed;
+                dx += count;
+            }
+        }
+    }
+
+    /// <summary>Reverses the bit order of a byte (bit 7 becomes bit 0).</summary>
+    private static int ReverseBits(byte value)
+    {
+        int v = value;
+        v = ((v & 0xF0) >> 4) | ((v & 0x0F) << 4);
+        v = ((v & 0xCC) >> 2) | ((v & 0x33) << 2);
+        v = ((v & 0xAA) >> 1) | ((v & 0x55) << 1);
+        return v;
+    }
+
     private void ValidateCoordinates(int x, int y)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(x);
