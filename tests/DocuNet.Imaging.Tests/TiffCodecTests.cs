@@ -533,7 +533,7 @@ public sealed class TiffCodecTests
         AssertRejected(Fax().Field(293, Long, 2), "uncompressed");
         AssertRejected(Replace(Fax(), 258, Short, 8), "CCITT Group 4 needs");
         AssertRejected(Replace(Fax(), 262, Short, 3), "CCITT Group 4 needs");
-        AssertRejected(Replace(Fax(), 259, Short, 3), "Group 3");
+        AssertRejected(Replace(Fax(), 259, Short, 3).Field(292, Long, 2), "uncompressed"); // Group 3 uncompressed mode (T4Options bit 1)
         AssertRejectedOnRender(new TiffTestPage { Strips = [strip[..2]] } // cut mid-row or at a row end: either way rejected
             .Field(256, Long, 16).Field(257, Long, 4).Field(258, Short, 1).Field(259, Short, 4).Field(262, Short, 0), "TIFF");
         AssertRejectedOnRender(new TiffTestPage { Strips = [[0x02, 0x13, 0x37, 0x00]] }

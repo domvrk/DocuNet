@@ -196,7 +196,7 @@ internal sealed class TiffEncoder
     /// </summary>
     private List<IfdEntry> BuildPage(RasterImage image, int pageIndex, int pageCount, List<byte[]> strips)
     {
-        if (_compression == TiffCompression.CcittGroup4)
+        if (_compression is TiffCompression.CcittGroup4 or TiffCompression.CcittGroup3 or TiffCompression.CcittRle)
         {
             return BuildCcittPage(image, pageIndex, pageCount, strips);
         }
@@ -259,17 +259,34 @@ internal sealed class TiffEncoder
     }
 
     /// <summary>
-    /// Builds a page as one CCITT Group 4 strip (the fax convention). Non-bilevel pages are thresholded to
+    /// Builds a page as one CCITT strip (the fax convention): Group 4 (with <c>T6Options</c> 0), Group 3 one-dimensional
+    /// with EOL codes and RTC (with <c>T4Options</c> 0), or Modified Huffman RLE. Non-bilevel pages are thresholded to
     /// <c>Mono1</c> first; pages are stored WhiteIsZero, so the code's white runs are white in every viewer.
     /// </summary>
     private List<IfdEntry> BuildCcittPage(RasterImage image, int pageIndex, int pageCount, List<byte[]> strips)
     {
         RasterImage mono = image.Format == PixelFormat.Mono1 ? image : image.ConvertTo(PixelFormat.Mono1);
-        byte[] strip = CcittGroup4.Encode(mono); // Mono1 polarity: 1 bits are white = the code's white
+
+        // Mono1 polarity: 1 bits are white = the code's white.
+        byte[] strip = _compression switch
+        {
+            TiffCompression.CcittGroup4 => CcittGroup4.Encode(mono),
+            TiffCompression.CcittGroup3 => CcittGroup3.Encode(mono, new CcittGroup3Options { Mode = CcittGroup3Mode.OneDimensional }),
+            _ => CcittGroup3.Encode(mono, new CcittGroup3Options { Mode = CcittGroup3Mode.ModifiedHuffman }),
+        };
         strips.Add(strip);
 
         List<IfdEntry> entries = CommonEntries(mono, 1, 1, 0, mono.Height, [0], [(uint)strip.Length], pageIndex, pageCount);
-        entries.Add(IfdEntry.Long(TiffTags.T6Options, 0));
+        switch (_compression)
+        {
+            case TiffCompression.CcittGroup4:
+                entries.Add(IfdEntry.Long(TiffTags.T6Options, 0));
+                break;
+            case TiffCompression.CcittGroup3:
+                entries.Add(IfdEntry.Long(TiffTags.T4Options, 0));
+                break;
+        }
+
         AddIccProfile(entries, mono, grayChannels: true);
         entries.Sort((a, b) => a.Tag.CompareTo(b.Tag));
         return entries;

@@ -16,6 +16,7 @@ internal static class TiffTags
     public const ushort XResolution = 282;
     public const ushort YResolution = 283;
     public const ushort PlanarConfiguration = 284;
+    public const ushort T4Options = 292;
     public const ushort T6Options = 293;
     public const ushort ResolutionUnit = 296;
     public const ushort PageNumber = 297;

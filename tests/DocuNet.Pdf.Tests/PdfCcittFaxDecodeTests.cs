@@ -10,7 +10,7 @@ using static DocuNet.Pdf.Tests.RenderTestHelpers;
 
 namespace DocuNet.Pdf.Tests;
 
-/// <summary><c>/CCITTFaxDecode</c> (Group 4) image XObjects: extraction and rendering.</summary>
+/// <summary><c>/CCITTFaxDecode</c> (Group 4) image XObjects: extraction and rendering. Group 3 is covered by <see cref="PdfCcittGroup3Tests"/>.</summary>
 public sealed class PdfCcittFaxDecodeTests
 {
     private const int Size = 50;
@@ -250,8 +250,7 @@ public sealed class PdfCcittFaxDecodeTests
     {
         byte[] data = CcittGroup4.Encode(Scan);
 
-        AssertRejected(CcittEntries(k: 0), data, "Group 3");
-        AssertRejected(CcittEntries(k: 4), data, "Group 3");
+        AssertRejected(CcittEntries(extra: ("EndOfLine", PdfBoolean.True)), data, "EndOfLine");
         AssertRejected(CcittEntries(extra: ("Columns", I(Size + 1))), data, "Columns");
 
         List<(string Key, PdfObject Value)> eightBit = CcittEntries();
