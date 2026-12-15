@@ -8,6 +8,7 @@ using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
 using DocuNet.Imaging.Color;
 using DocuNet.Imaging.Jpeg;
+using DocuNet.Pdf.Html;
 using DocuNet.Pdf.Objects;
 
 namespace DocuNet.Pdf.Writing;
@@ -231,6 +232,41 @@ public sealed class PdfDocumentBuilder
         _pages.Add(new ImagePage(PageSize(info.Width * 72.0 / resolvedX), PageSize(info.Height * 72.0 / resolvedY), entry));
         return this;
     }
+
+    /// <summary>
+    /// Adds the pages of an HTML document, laid out and paginated with the options' page size and margins (or the
+    /// document's CSS <c>@page</c> rule). The pages can be mixed freely with <see cref="AddPage"/>,
+    /// <see cref="AddTextPage"/>, <see cref="AddImagePage"/> and <see cref="AddJpegPage"/> pages.
+    /// </summary>
+    /// <remarks>
+    /// The document metadata comes from this builder (<see cref="Title"/>, <see cref="Author"/>, ...); the metadata
+    /// properties of <paramref name="options"/> are only used by <see cref="HtmlToPdfConverter"/>. All pages are laid
+    /// out before any is added, so a failure leaves the builder unchanged. See <see cref="HtmlToPdfConverter"/> for
+    /// the supported HTML and CSS.
+    /// </remarks>
+    /// <example>
+    /// <code>
+    /// byte[] pdf = new PdfDocumentBuilder { Title = "Report" }
+    ///     .AddHtml("&lt;h1&gt;Report&lt;/h1&gt;&lt;p&gt;Generated from &lt;b&gt;HTML&lt;/b&gt;.&lt;/p&gt;")
+    ///     .AddImagePage(chart)
+    ///     .ToArray();
+    /// </code>
+    /// </example>
+    /// <param name="html">The HTML document or fragment.</param>
+    /// <param name="options">Page geometry, typography, image and resource-limit options (default <see cref="HtmlToPdfOptions"/>).</param>
+    /// <exception cref="ArgumentOutOfRangeException">An option is out of range.</exception>
+    /// <exception cref="HtmlToPdfException">The HTML exceeds a resource limit of <paramref name="options"/>.</exception>
+    public PdfDocumentBuilder AddHtml(string html, HtmlToPdfOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(html);
+        options ??= new HtmlToPdfOptions();
+        options.Validate(nameof(options));
+        AddRenderedPages(HtmlRenderer.Render(html, options).Pages);
+        return this;
+    }
+
+    /// <summary>Adds pages laid out by the HTML renderer.</summary>
+    internal void AddRenderedPages(IEnumerable<DrawnPage> pages) => _pages.AddRange(pages);
 
     /// <summary>Writes the document to <paramref name="output"/> (which need not be seekable).</summary>
     /// <exception cref="InvalidOperationException">No pages were added.</exception>
@@ -483,7 +519,14 @@ public sealed class PdfDocumentBuilder
             var images = new List<KeyValuePair<string, PdfObject>>(page.Images.Count);
             foreach ((string name, ImageEntry image) in page.Images)
             {
-                images.Add(new(name, WriteImage(writer, image, shared.IccStreams)));
+                // An entry drawn on several pages (PdfPageBuilder.DrawImageEntry) is written once.
+                if (!shared.Images.TryGetValue(image, out PdfIndirectReference? reference))
+                {
+                    reference = WriteImage(writer, image, shared.IccStreams);
+                    shared.Images[image] = reference;
+                }
+
+                images.Add(new(name, reference));
             }
 
             resources.Add(new("XObject", new PdfDictionary(images)));
@@ -964,5 +1007,8 @@ public sealed class PdfDocumentBuilder
         public Dictionary<PdfStandardFont, PdfIndirectReference> Fonts { get; } = [];
 
         public Dictionary<PdfPageBuilder.AlphaState, PdfIndirectReference> ExtGStates { get; } = [];
+
+        /// <summary>Image XObjects by entry identity (entries are records, so value equality must not be used).</summary>
+        public Dictionary<ImageEntry, PdfIndirectReference> Images { get; } = new(ReferenceEqualityComparer.Instance);
     }
 }

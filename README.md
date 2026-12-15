@@ -2,11 +2,12 @@
 
 # DocuNet
 
-A pure managed C# (`.NET 10+`), zero-dependency, **Native AOT–compatible** library for reading, writing, rendering, merging, and converting PDFs and raster images.
+A pure managed C# (`.NET 10+`), zero-dependency, **Native AOT–compatible** library for reading, writing, rendering, merging, and converting PDFs and raster images, including **HTML-to-PDF** conversion.
 
 - **Zero native or third-party runtime dependencies** — runs identically on Linux, Windows, and macOS.
 - **Native AOT & trim safe** — explicit codec registration with zero reflection.
 - **Async & streaming I/O** — works with non-seekable and async-only streams (ASP.NET Core, cloud blob storage) with per-page memory bounding.
+- **HTML to PDF** — a built-in managed HTML/CSS layout engine (no browser, no external process) for reports, invoices, and other documents.
 - **Built-in resource limits** — configurable bounds on input size, dimensions, pixel buffers, and page counts.
 
 ---
@@ -17,7 +18,7 @@ Requires **.NET 10 or later** (`net10.0`, compatible with .NET 10, .NET 11, and 
 
 | Package | What's Included |
 |---|---|
-| `DocuNet.Pdf` | PDF parsing, rendering, image extraction, creation, lossless merging, and `PdfCodec` (includes `Imaging` & `Core`) |
+| `DocuNet.Pdf` | PDF parsing, rendering, image extraction, creation, HTML-to-PDF conversion, lossless merging, and `PdfCodec` (includes `Imaging` & `Core`) |
 | `DocuNet.Imaging` | PNG, JPEG, Multi-Page TIFF (incl. CCITT Group 4 fax), BMP, and ICC color management (includes `Core`) |
 | `DocuNet.Core` | Shared types (`RasterImage`, `Document`, `DocumentPage`, `CodecRegistry`) |
 
@@ -40,6 +41,7 @@ dotnet add package DocuNet.Imaging
 | **JPEG** | Yes | Yes | 8-bit Baseline & Extended Sequential decode; Baseline JFIF encode with quality & DPI; ICC profiles |
 | **TIFF** | Yes | Yes | Multi-page, Uncompressed, PackBits, LZW, Deflate, CCITT Group 4 fax, lazy page decoding, forward-only streaming write |
 | **BMP** | Yes | Yes | 1/4/8/16/24/32-bit decode; `Rgb24`, `Gray8`, `Mono1`, and alpha-preserving `Rgba32` encode |
+| **HTML** | Yes (to PDF) | — | HTML5-style lenient parsing, CSS cascade (`<style>`, inline styles, `@page`, `@media print`), text, lists, tables with repeating headers, `data:` images, automatic and forced page breaks |
 
 ---
 
@@ -136,6 +138,68 @@ byte[] pdfBytes = new PdfDocumentBuilder { Title = "Quarterly Report" }
     .ToArray();
 ```
 
+### Convert HTML to PDF
+
+`HtmlToPdfConverter` lays out HTML and CSS with a built-in managed engine and paginates the result. It uses the PDF Standard 14 fonts, needs no browser or OS fonts, and never touches the file system or network: images come from `data:` URIs or your own `ImageResolver`.
+
+```csharp
+using DocuNet.Core.Imaging;
+using DocuNet.Pdf.Html;
+using DocuNet.Pdf.Writing;
+
+string html = """
+    <html><head><title>Invoice #1234</title>
+    <style>
+      @page { size: A4; margin: 2cm }
+      body { font-family: Helvetica, sans-serif; font-size: 10pt }
+      h1 { color: #036; border-bottom: 2px solid #036 }
+      table { width: 100%; border-collapse: collapse }
+      th, td { border: 1px solid #999; padding: 4px 8px }
+      th { background: #036; color: white }
+      .total td { font-weight: bold; background: #eef }
+    </style></head>
+    <body>
+      <img src="logo.png" width="120" alt="ACME">
+      <h1>Invoice #1234</h1>
+      <table>
+        <thead><tr><th>Item</th><th>Qty</th><th style="text-align: right">Price</th></tr></thead>
+        <tbody>
+          <tr><td>Widget</td><td>2</td><td style="text-align: right">$20.00</td></tr>
+          <tr class="total"><td colspan="2">Total</td><td style="text-align: right">$20.00</td></tr>
+        </tbody>
+      </table>
+      <p style="page-break-before: always">Terms and conditions…</p>
+    </body></html>
+    """;
+
+var options = new HtmlToPdfOptions
+{
+    PageSize = PdfPageSize.Letter,          // overridden here by @page
+    DefaultFont = PdfStandardFont.TimesRoman,
+    // Non-data: image sources are resolved by your code only (return null to show the alt text).
+    ImageResolver = src => src == "logo.png" ? logo : null, // logo: a RasterImage you decoded
+};
+
+byte[] pdf = HtmlToPdfConverter.Convert(html, options);
+
+// Streams (the input size is bounded by options.MaxHtmlBytes while reading; encoding from BOM / <meta charset>)
+await using (FileStream input = File.OpenRead("invoice.html"))
+await using (FileStream output = File.Create("invoice.pdf"))
+{
+    await HtmlToPdfConverter.ConvertAsync(input, output, options, encoding: null, ct);
+}
+
+// Mix HTML pages with other pages in one document
+byte[] combined = new PdfDocumentBuilder { Title = "Report" }
+    .AddTextPage("Cover page")
+    .AddHtml("<h1>Summary</h1><p>Generated from <b>HTML</b>.</p>")
+    .ToArray();
+```
+
+Untrusted HTML is bounded by `MaxHtmlBytes` (16 MiB: UTF-8 bytes of a string, raw bytes of a stream), `MaxDomDepth` (256), `MaxDomNodes` (100,000 elements, text nodes, and attributes), `MaxPages` (1,000), `MaxCssWork` (100,000,000 units of selector parsing, matching, and cascading), and `ImageDecodeLimits`; exceeding a limit throws `HtmlToPdfException`, and `ConvertAsync` checks its `CancellationToken` throughout the conversion.
+
+Images degrade gracefully one at a time but are bounded together: an image that is malformed, unsupported, over a per-image `ImageDecodeLimits` limit, or that your `ImageResolver` returns `null` for is replaced by its `alt` text, while the decoded pixels of all `data:` URI images in one conversion share `ImageDecodeLimits.MaxTotalPixelBytes` (512 MiB by default), and exceeding that total throws `HtmlToPdfException`.
+
 ### Merge PDFs Losslessly
 
 `PdfMerger` copies PDF objects and streams verbatim without re-rendering or recompressing, preserving internal cross-page links and opening stream inputs one at a time.
@@ -187,6 +251,13 @@ RasterImage srgb = IccColorConverter.ConvertToSrgb(photo);
 - **PDF text rendering** uses a built-in scalable vector fallback font rather than rasterizing embedded font programs.
 - **Thread safety**: a single `PdfDocument` serializes object loading under an internal lock (open separate instances for parallel rendering), and `OpenStreaming` advances the caller's seekable stream `Position` while open.
 - **`RasterImage(…, byte[] pixelBuffer)`** aliases the caller's array directly without copying.
+- **HTML to PDF** implements a practical subset of HTML and CSS 2.1 for document layout, not a browser:
+  - No JavaScript, forms, `float`, `position`, flexbox, grid, transforms, `::before`/`::after`, or interactive pseudo-classes (rules with unsupported selectors are skipped).
+  - Only the PDF Standard 14 fonts (`font-family` maps to Helvetica, Times, or Courier); `@font-face` and web fonts are ignored, and characters outside Windows-1252 print as `?`.
+  - External resources are never fetched: `<link rel="stylesheet">` and `@import` are ignored, and images other than `data:` URIs need an `ImageResolver`. Images may be PNG, JPEG, BMP, or TIFF (first page).
+  - Borders are drawn solid regardless of `border-style` (`none`/`hidden` excepted); no rounded corners, shadows, gradients, or background images.
+  - Pagination breaks between lines, images, and table rows (rows taller than a page are split by line); `widows`/`orphans` are not supported.
+  - `<body>` has no default margin (page margins come from `HtmlToPdfOptions` or `@page`), and `<pre>` wraps long lines (`white-space: pre-wrap`).
 
 ---
 
@@ -200,4 +271,4 @@ dotnet pack DocuNet.slnx -c Release
 
 ## License
 
-Licensed under the [GNU General Public License v2.0](https://github.com/domvrk/DocuNet/blob/main/LICENSE.md) (`GPL-2.0-only`).
+Licensed under the [MIT License](https://github.com/domvrk/DocuNet/blob/main/LICENSE.md).

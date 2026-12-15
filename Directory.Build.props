@@ -20,10 +20,10 @@
     <Version>0.2.0</Version>
     <Authors>dom</Authors>
     <Copyright>Copyright (c) 2026 dom</Copyright>
-    <PackageLicenseExpression>GPL-2.0-only</PackageLicenseExpression>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageIcon>icon.png</PackageIcon>
-    <PackageTags>pdf;tiff;png;jpeg;bmp;ccitt;image;codec;render;convert;merge;aot;trimming</PackageTags>
+    <PackageTags>pdf;html;tiff;png;jpeg;bmp;ccitt;image;codec;render;convert;merge;aot;trimming</PackageTags>
     <RepositoryType>git</RepositoryType>
     <RepositoryUrl>https://github.com/domvrk/DocuNet</RepositoryUrl>
     <PackageProjectUrl>https://github.com/domvrk/DocuNet</PackageProjectUrl>
@@ -41,6 +41,7 @@
   <!-- Item conditions are evaluated after all properties, so IsPackable set in a project file is already known here. -->
   <ItemGroup Condition="'$(IsPackable)' != 'false'">
     <None Include="$(MSBuildThisFileDirectory)README.md" Pack="true" PackagePath="\" Visible="false" />
+    <None Include="$(MSBuildThisFileDirectory)LICENSE.md" Pack="true" PackagePath="\" Visible="false" />
     <None Include="$(MSBuildThisFileDirectory)assets/icon.png" Pack="true" PackagePath="\" Visible="false" />
   </ItemGroup>
 </Project>
