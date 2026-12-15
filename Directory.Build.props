@@ -17,7 +17,7 @@
 
   <!-- NuGet package metadata (used by the packable library projects under src/; tests and tools set IsPackable=false). -->
   <PropertyGroup>
-    <Version>0.3.0</Version>
+    <Version>0.4.0</Version>
     <Authors>dom</Authors>
     <Copyright>Copyright (c) 2026 dom</Copyright>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>

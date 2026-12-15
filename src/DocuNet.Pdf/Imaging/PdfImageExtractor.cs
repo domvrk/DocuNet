@@ -22,8 +22,10 @@ namespace DocuNet.Pdf;
 ///     (by component count) and <c>/Indexed</c> over any of those (string or stream lookup table).
 ///   </item>
 ///   <item>
-///     <c>/CCITTFaxDecode</c> Group 4 (<c>/K &lt; 0</c>) fax streams with <c>/Columns</c>, <c>/Rows</c>,
-///     <c>/BlackIs1</c> and <c>/EncodedByteAlign</c>, as 1-bit gray images or <c>/ImageMask</c> stencils.
+///     <c>/CCITTFaxDecode</c> fax streams, Group 4 (<c>/K &lt; 0</c>) and Group 3 one-dimensional (<c>/K 0</c>) or
+///     two-dimensional (<c>/K &gt; 0</c>), with <c>/Columns</c>, <c>/Rows</c>, <c>/BlackIs1</c>, <c>/EncodedByteAlign</c>,
+///     <c>/EndOfBlock</c> and (Group 3) <c>/EndOfLine</c> and <c>/DamagedRowsBeforeError</c>, as 1-bit gray images or
+///     <c>/ImageMask</c> stencils.
 ///   </item>
 ///   <item>The <c>/Decode</c> array (e.g. <c>[1 0]</c> inverts a grayscale image) and <c>/ImageMask</c> stencils.</item>
 ///   <item>An <c>/SMask</c> soft mask, which turns the result into <see cref="PixelFormat.Rgba32"/>.</item>
@@ -508,14 +510,18 @@ public static class PdfImageExtractor
     }
 
     /// <summary>
-    /// Decodes a <c>/CCITTFaxDecode</c> stream (Group 4 only, <c>/K &lt; 0</c>) into packed 1-bit samples, with
-    /// <c>/BlackIs1</c> deciding what a 1 bit means. Rows missing at the end of the data are left white.
+    /// Decodes a <c>/CCITTFaxDecode</c> stream (Group 4 for <c>/K &lt; 0</c>, Group 3 1D for <c>/K 0</c>, Group 3 2D
+    /// for <c>/K &gt; 0</c>) into packed 1-bit samples, with <c>/BlackIs1</c> deciding what a 1 bit means. Rows missing
+    /// at the end of the data are left white.
     /// </summary>
     /// <remarks>
-    /// Per ISO 32000-1 Table 11, with <c>/EndOfBlock true</c> (the default) the data is terminated by EOFB and
-    /// <c>/Rows</c> is not used: up to <c>/Height</c> rows are decoded. Only with <c>/EndOfBlock false</c> does
-    /// <c>/Rows</c> (when positive) cap the decoded rows. Corrupt fax data or malformed parameters raise
-    /// <see cref="PdfParseException"/>, so a renderer skips just this image.
+    /// Per ISO 32000-1 Table 11, with <c>/EndOfBlock true</c> (the default) the data is terminated by EOFB (Group 4) or
+    /// RTC (Group 3) and <c>/Rows</c> is not used: up to <c>/Height</c> rows are decoded. Only with
+    /// <c>/EndOfBlock false</c> does <c>/Rows</c> (when positive) cap the decoded rows. For Group 3,
+    /// <c>/EndOfLine true</c> requires an EOL code before every row, and then up to <c>/DamagedRowsBeforeError</c> rows
+    /// that fail to decode are concealed (a copy of the preceding good row; white for the first row and for consecutive
+    /// damaged rows) and skipped up to the next EOL before the image is rejected; without <c>/EndOfLine true</c> that
+    /// entry is ignored. Corrupt fax data or malformed parameters raise <see cref="PdfParseException"/>, so a renderer skips just this image.
     /// </remarks>
     private static byte[] DecodeCcitt(PdfImageXObject image, ImageDecodeLimits limits, int sampleBytes, PdfWarnings warnings)
     {
@@ -534,10 +540,6 @@ public static class PdfImageExtractor
 
         PdfDictionary parms = encoded.RemainingFilters[0].DecodeParms ?? PdfDictionary.Empty;
         int k = ReadCcittInt(image, parms, "K", 0, allowNegative: true);
-        if (k >= 0)
-        {
-            throw new PdfParseException($"Image /{image.Name}: CCITT Group 3 (/K {k}) is not supported, only Group 4 (/K < 0)");
-        }
 
         // The default /Columns is 1728 (a standard fax line); lenient readers assume the image width instead.
         int columns = ReadCcittInt(image, parms, "Columns", warnings.Lenient ? image.Width : 1728, allowNegative: false);
@@ -547,41 +549,62 @@ public static class PdfImageExtractor
         }
 
         int declaredRows = ReadCcittInt(image, parms, "Rows", 0, allowNegative: false);
-        ReadCcittInt(image, parms, "DamagedRowsBeforeError", 0, allowNegative: false); // validated; damaged rows are always errors here
+        int damagedRowsBeforeError = ReadCcittInt(image, parms, "DamagedRowsBeforeError", 0, allowNegative: false);
         bool endOfBlock = ReadCcittBoolean(image, parms, "EndOfBlock", defaultValue: true);
-        if (ReadCcittBoolean(image, parms, "EndOfLine", defaultValue: false))
+        bool endOfLine = ReadCcittBoolean(image, parms, "EndOfLine", defaultValue: false);
+        if (k < 0 && endOfLine)
         {
             throw new PdfParseException($"Image /{image.Name}: /CCITTFaxDecode /EndOfLine true is not supported for Group 4 (/K < 0)");
         }
 
-        var options = new CcittGroup4Options
-        {
-            BlackIs1 = ReadCcittBoolean(image, parms, "BlackIs1", defaultValue: false),
-            EncodedByteAlign = ReadCcittBoolean(image, parms, "EncodedByteAlign", defaultValue: false),
-            Lenient = warnings.Lenient,
-        };
-
+        bool blackIs1 = ReadCcittBoolean(image, parms, "BlackIs1", defaultValue: false);
+        bool encodedByteAlign = ReadCcittBoolean(image, parms, "EncodedByteAlign", defaultValue: false);
         int rows = !endOfBlock && declaredRows > 0 ? Math.Min(declaredRows, image.Height) : image.Height;
 
         // The decoder leaves rows missing from the data white; rows past the decoded ones are whitened here (white
         // is a 1 bit unless /BlackIs1).
         byte[] samples = new byte[sampleBytes];
         int stride = (int)(((long)image.Width + 7) / 8);
-        if (!options.BlackIs1)
+        if (!blackIs1)
         {
             samples.AsSpan(rows * stride).Fill(0xFF);
         }
 
+        // ISO 32000-1 Table 11: /DamagedRowsBeforeError applies only with /EndOfLine true.
+        int damagedRowsBudget = endOfLine ? damagedRowsBeforeError : 0;
+        CcittGroup3Mode group3Mode = k == 0 ? CcittGroup3Mode.OneDimensional : CcittGroup3Mode.TwoDimensional;
         try
         {
-            CcittGroup4DecodeResult result = CcittGroup4.DecodeRows(encoded.Data, samples.AsSpan(0, rows * stride), image.Width, rows, options);
-            if (result.StopReason == CcittGroup4StopReason.CorruptData)
+            (int decodedRows, bool corrupt, bool endedWithoutMarker, int damagedRows) = k < 0
+                ? DecodeCcittGroup4(encoded.Data, samples.AsSpan(0, rows * stride), image.Width, rows, blackIs1, encodedByteAlign, warnings.Lenient)
+                : DecodeCcittGroup3(
+                    encoded.Data,
+                    samples.AsSpan(0, rows * stride),
+                    image.Width,
+                    rows,
+                    new CcittGroup3Options
+                    {
+                        Mode = group3Mode,
+                        BlackIs1 = blackIs1,
+                        EncodedByteAlign = encodedByteAlign,
+                        EndOfLine = endOfLine,
+                        DamagedRowsBeforeError = damagedRowsBudget,
+                        Lenient = warnings.Lenient,
+                    });
+
+            if (damagedRows > 0)
             {
-                warnings.Add($"Image /{image.Name}: corrupt or truncated CCITT fax data after {result.Rows} of {rows} rows; the rest was left white");
+                warnings.Add($"Image /{image.Name}: {damagedRows} damaged CCITT fax row(s) were repaired by repeating the preceding good row (or with white for the first row or consecutive damaged rows)");
             }
-            else if (endOfBlock && result.StopReason == CcittGroup4StopReason.EndOfData)
+
+            if (corrupt)
             {
-                string message = $"Image /{image.Name}: CCITT fax stream ended after {result.Rows} of {rows} rows without an EOFB marker";
+                warnings.Add($"Image /{image.Name}: corrupt or truncated CCITT fax data after {decodedRows} of {rows} rows; the rest was left white");
+            }
+            else if (endOfBlock && endedWithoutMarker)
+            {
+                string marker = k < 0 ? "EOFB" : "RTC";
+                string message = $"Image /{image.Name}: CCITT fax stream ended after {decodedRows} of {rows} rows without an {marker} marker";
                 if (!warnings.Lenient)
                 {
                     throw new PdfParseException(message);
@@ -596,6 +619,21 @@ public static class PdfImageExtractor
         }
 
         return samples;
+    }
+
+    private static (int Rows, bool Corrupt, bool EndedWithoutMarker, int DamagedRows) DecodeCcittGroup4(
+        ReadOnlySpan<byte> data, Span<byte> output, int width, int rows, bool blackIs1, bool encodedByteAlign, bool lenient)
+    {
+        var options = new CcittGroup4Options { BlackIs1 = blackIs1, EncodedByteAlign = encodedByteAlign, Lenient = lenient };
+        CcittGroup4DecodeResult result = CcittGroup4.DecodeRows(data, output, width, rows, options);
+        return (result.Rows, result.StopReason == CcittGroup4StopReason.CorruptData, result.StopReason == CcittGroup4StopReason.EndOfData, 0);
+    }
+
+    private static (int Rows, bool Corrupt, bool EndedWithoutMarker, int DamagedRows) DecodeCcittGroup3(
+        ReadOnlySpan<byte> data, Span<byte> output, int width, int rows, CcittGroup3Options options)
+    {
+        CcittGroup3DecodeResult result = CcittGroup3.DecodeRows(data, output, width, rows, options);
+        return (result.Rows, result.StopReason == CcittGroup3StopReason.CorruptData, result.StopReason == CcittGroup3StopReason.EndOfData, result.DamagedRows);
     }
 
     /// <summary>Reads an integer <c>/CCITTFaxDecode</c> parameter, rejecting a wrongly typed or (unless allowed) negative value.</summary>

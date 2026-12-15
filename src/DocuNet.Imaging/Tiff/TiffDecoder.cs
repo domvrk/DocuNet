@@ -31,6 +31,8 @@ namespace DocuNet.Imaging.Tiff;
 internal sealed class TiffDecoder : IDisposable
 {
     private const string Fmt = "TIFF";
+    private const int CcittRleCompression = 2;
+    private const int CcittGroup3Compression = 3;
     private const int CcittGroup4Compression = 4;
 
     private readonly TiffByteSource _source;
@@ -38,7 +40,7 @@ internal sealed class TiffDecoder : IDisposable
     private readonly ImageDecodeLimits _limits;
     private readonly Lock _lock = new();
     private TiffLzw.Scratch? _lzwScratch;
-    private CcittGroup4.LineBuffers? _ccittScratch;
+    private CcittCoding.LineBuffers? _ccittScratch;
     private byte[]? _stripScratch;
     private bool _disposed;
 
@@ -229,9 +231,9 @@ internal sealed class TiffDecoder : IDisposable
         }
 
         ImageIO.CheckBuffer(page.RowBytes * page.Height * planeCount, _limits, Fmt, "decoded strip data");
-        if (page.Compression == CcittGroup4Compression)
+        if (IsCcitt(page.Compression))
         {
-            ImageIO.CheckBuffer(CcittGroup4.ScratchBytes(page.Width), _limits, Fmt, "CCITT change-position buffers");
+            ImageIO.CheckBuffer(CcittCoding.ScratchBytes(page.Width), _limits, Fmt, "CCITT change-position buffers");
         }
 
         CheckCompression(page.Compression);
@@ -328,14 +330,15 @@ internal sealed class TiffDecoder : IDisposable
     {
         switch (compression)
         {
-            case 1 or 5 or 8 or 32946 or 32773 or CcittGroup4Compression:
+            case 1 or 5 or 8 or 32946 or 32773 or CcittRleCompression or CcittGroup3Compression or CcittGroup4Compression:
                 return;
-            case 2 or 3:
-                throw new ImageCodecException($"TIFF: CCITT Group 3 compression ({compression}) is not supported");
             default:
                 throw new ImageCodecException($"TIFF: unsupported compression {compression}");
         }
     }
+
+    /// <summary>True for the bilevel CCITT fax schemes: Modified Huffman RLE (2), Group 3 (3) and Group 4 (4).</summary>
+    private static bool IsCcitt(int compression) => compression is CcittRleCompression or CcittGroup3Compression or CcittGroup4Compression;
 
     /// <summary>Decodes one page's pixels; the only place strip data is read. Serialised with <see cref="Dispose"/>.</summary>
     private RasterImage RenderPage(PageInfo info)
@@ -491,9 +494,9 @@ internal sealed class TiffDecoder : IDisposable
 
                 int length = (int)stripLength; // bounded by CheckStrip (compressed) or by the target (uncompressed)
                 ReadOnlyMemory<byte> source = _source.GetBytes(stripOffset, length, ref _stripScratch);
-                if (page.LsbFirst && page.Compression != CcittGroup4Compression)
+                if (page.LsbFirst && !IsCcitt(page.Compression))
                 {
-                    source = CcittGroup4.ReverseBits(source.Span); // the CCITT decoder does this itself
+                    source = CcittCoding.ReverseBits(source.Span); // the CCITT decoders do this themselves
                 }
 
                 produced = Decompress(page, source, target);
@@ -526,7 +529,9 @@ internal sealed class TiffDecoder : IDisposable
             case 32773:
                 return TiffPackBits.Decode(source.Span, target, (int)page.RowBytes);
             case CcittGroup4Compression:
-                return DecompressCcitt(page, source.Span, target);
+                return DecompressCcittGroup4(page, source.Span, target);
+            case CcittRleCompression or CcittGroup3Compression:
+                return DecompressCcittGroup3(page, source.Span, target);
             default:
                 CheckCompression(page.Compression);
                 throw new ImageCodecException($"TIFF: unsupported compression {page.Compression}");
@@ -543,12 +548,12 @@ internal sealed class TiffDecoder : IDisposable
     /// with white as displayed (0 bits for WhiteIsZero, 1 bits for BlackIsZero). A strip whose data simply runs out
     /// without EOFB is reported short, so the caller rejects it as truncated.
     /// </remarks>
-    private int DecompressCcitt(PageLayout page, ReadOnlySpan<byte> source, Span<byte> target)
+    private int DecompressCcittGroup4(PageLayout page, ReadOnlySpan<byte> source, Span<byte> target)
     {
         int rowBytes = (int)page.RowBytes;
         int stripRows = target.Length / rowBytes;
         var ccitt = new CcittGroup4Options { BlackIs1 = true, ReverseBitOrder = page.LsbFirst };
-        _ccittScratch ??= new CcittGroup4.LineBuffers();
+        _ccittScratch ??= new CcittCoding.LineBuffers();
         CcittGroup4DecodeResult result;
         try
         {
@@ -559,12 +564,63 @@ internal sealed class TiffDecoder : IDisposable
             throw new ImageCodecException($"TIFF: corrupt CCITT Group 4 strip ({ex.Message})", ex);
         }
 
-        if (result.StopReason != CcittGroup4StopReason.EndOfBlock)
+        return FinishCcittStrip(page, target, result.Rows, result.StopReason == CcittGroup4StopReason.EndOfBlock);
+    }
+
+    /// <summary>
+    /// Decodes one CCITT Group 3 strip: Modified Huffman RLE (Compression 2, byte-aligned rows without EOL codes) or
+    /// T.4 (Compression 3, one- or two-dimensional per <c>T4Options</c> bit 0). Each strip is an independent stream;
+    /// polarity and FillOrder are handled as for Group 4. Compression 3 requires an EOL code before every row (fill bits
+    /// are accepted before it), and its two-dimensional first row must be one-dimensionally coded; Compression 2 rejects
+    /// EOL codes.
+    /// </summary>
+    /// <remarks>
+    /// A strip that ends with a clean RTC (six EOL codes) before all its rows is valid: the missing rows are filled with white as
+    /// displayed. A strip whose data simply runs out is reported short, so the caller rejects it as truncated.
+    /// </remarks>
+    private int DecompressCcittGroup3(PageLayout page, ReadOnlySpan<byte> source, Span<byte> target)
+    {
+        int rowBytes = (int)page.RowBytes;
+        int stripRows = target.Length / rowBytes;
+        CcittGroup3Mode mode = page.Group3TwoDimensional ? CcittGroup3Mode.TwoDimensional : CcittGroup3Mode.OneDimensional;
+        var ccitt = new CcittGroup3Options
         {
-            return result.Rows * rowBytes;
+            Mode = page.Compression == CcittRleCompression ? CcittGroup3Mode.ModifiedHuffman : mode,
+            BlackIs1 = true,
+            ReverseBitOrder = page.LsbFirst,
+            // TIFF 6.0 §11: Compression 3 rows each begin with an EOL code; Compression 2 (§10) has none.
+            EndOfLine = page.Compression != CcittRleCompression,
+        };
+
+        _ccittScratch ??= new CcittCoding.LineBuffers();
+        CcittGroup3DecodeResult result;
+        try
+        {
+            result = CcittGroup3.DecodeRows(source, target, page.Width, stripRows, ccitt, _ccittScratch);
+        }
+        catch (ImageCodecException ex) when (!ex.IsLimitExceeded)
+        {
+            string scheme = page.Compression == CcittRleCompression ? "CCITT Modified Huffman RLE" : "CCITT Group 3";
+            throw new ImageCodecException($"TIFF: corrupt {scheme} strip ({ex.Message})", ex);
         }
 
-        target[(result.Rows * rowBytes)..].Fill(page.Photometric == 1 ? (byte)0xFF : (byte)0);
+        return FinishCcittStrip(page, target, result.Rows, result.StopReason == CcittGroup3StopReason.EndOfBlock);
+    }
+
+    /// <summary>
+    /// After a CCITT strip decoded <paramref name="rows"/> rows: when an end-of-block marker ended it early, fills the
+    /// remaining rows with white as displayed (0 bits for WhiteIsZero, 1 bits for BlackIsZero) and reports the strip
+    /// complete; otherwise reports the bytes actually decoded.
+    /// </summary>
+    private static int FinishCcittStrip(PageLayout page, Span<byte> target, int rows, bool endOfBlock)
+    {
+        int rowBytes = (int)page.RowBytes;
+        if (!endOfBlock)
+        {
+            return rows * rowBytes;
+        }
+
+        target[(rows * rowBytes)..].Fill(page.Photometric == 1 ? (byte)0xFF : (byte)0);
         return target.Length;
     }
 
@@ -866,6 +922,9 @@ internal sealed class TiffDecoder : IDisposable
         public int Photometric { get; private init; }
         public bool Planar { get; private init; }
 
+        /// <summary>Compression 3 with <c>T4Options</c> bit 0 set: rows are coded one- or two-dimensionally (T.4 2D).</summary>
+        public bool Group3TwoDimensional { get; private init; }
+
         /// <summary>FillOrder 2: the bits of every stored byte are in reverse (LSB-first) order.</summary>
         public bool LsbFirst { get; private init; }
         public int Predictor { get; private init; }
@@ -929,9 +988,10 @@ internal sealed class TiffDecoder : IDisposable
             }
 
             uint compression = decoder.GetScalar(ifd, TiffTags.Compression, 1);
-            if (compression == CcittGroup4Compression)
+            bool group3TwoDimensional = false;
+            if (compression <= int.MaxValue && IsCcitt((int)compression))
             {
-                CheckCcittLayout(decoder, ifd, samples, bitsPerSample, photometric);
+                group3TwoDimensional = CheckCcittLayout(decoder, ifd, (int)compression, samples, bitsPerSample, photometric);
             }
 
             uint planar = decoder.GetScalar(ifd, TiffTags.PlanarConfiguration, 1);
@@ -955,6 +1015,7 @@ internal sealed class TiffDecoder : IDisposable
                 SamplesPerPixel = (int)samples,
                 BitsPerSample = (int)bitsPerSample,
                 Compression = (int)compression,
+                Group3TwoDimensional = group3TwoDimensional,
                 Photometric = (int)photometric,
                 LsbFirst = fillOrder == 2,
                 Planar = planar == 2 && samples > 1,
@@ -966,21 +1027,44 @@ internal sealed class TiffDecoder : IDisposable
         }
 
         /// <summary>
-        /// CCITT Group 4 codes bilevel images only: one 1-bit sample, WhiteIsZero or BlackIsZero, and no
-        /// uncompressed mode (T6Options bit 1).
+        /// The CCITT schemes code bilevel images only: one 1-bit sample, WhiteIsZero or BlackIsZero, and no
+        /// uncompressed mode (bit 1 of <c>T4Options</c> for Group 3, of <c>T6Options</c> for Group 4). Returns
+        /// <c>T4Options</c> bit 0 for Group 3 (two-dimensional coding); bit 2 (fill bits before EOL) needs no setting,
+        /// as the decoder always accepts fill bits.
         /// </summary>
-        private static void CheckCcittLayout(TiffDecoder decoder, Dictionary<ushort, Entry> ifd, uint samples, uint bitsPerSample, uint photometric)
+        private static bool CheckCcittLayout(
+            TiffDecoder decoder, Dictionary<ushort, Entry> ifd, int compression, uint samples, uint bitsPerSample, uint photometric)
         {
+            string scheme = compression switch
+            {
+                CcittRleCompression => "CCITT Modified Huffman RLE",
+                CcittGroup3Compression => "CCITT Group 3",
+                _ => "CCITT Group 4",
+            };
+
             if (samples != 1 || bitsPerSample != 1 || photometric > 1)
             {
                 throw new ImageCodecException(
-                    $"TIFF: CCITT Group 4 needs a 1-bit WhiteIsZero or BlackIsZero image, found {samples} sample(s) of {bitsPerSample} bit(s), photometric {photometric}");
+                    $"TIFF: {scheme} needs a 1-bit WhiteIsZero or BlackIsZero image, found {samples} sample(s) of {bitsPerSample} bit(s), photometric {photometric}");
             }
 
-            if ((decoder.GetScalar(ifd, TiffTags.T6Options, 0) & 2) != 0)
+            if (compression == CcittGroup3Compression)
+            {
+                uint t4Options = decoder.GetScalar(ifd, TiffTags.T4Options, 0);
+                if ((t4Options & 2) != 0)
+                {
+                    throw new ImageCodecException("TIFF: CCITT Group 3 uncompressed mode (T4Options bit 1) is not supported");
+                }
+
+                return (t4Options & 1) != 0;
+            }
+
+            if (compression == CcittGroup4Compression && (decoder.GetScalar(ifd, TiffTags.T6Options, 0) & 2) != 0)
             {
                 throw new ImageCodecException("TIFF: CCITT Group 4 uncompressed mode (T6Options bit 1) is not supported");
             }
+
+            return false;
         }
 
         /// <summary>BitsPerSample holds one value per sample; all must be equal and 1, 2, 4, 8 or 16.</summary>

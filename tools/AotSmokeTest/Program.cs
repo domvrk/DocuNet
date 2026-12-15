@@ -2,6 +2,8 @@ using DocuNet.Core.Codecs;
 using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
 using DocuNet.Imaging;
+using DocuNet.Imaging.Ccitt;
+using DocuNet.Imaging.Tiff;
 using DocuNet.Pdf;
 using DocuNet.Pdf.Html;
 using DocuNet.Pdf.Writing;
@@ -46,6 +48,35 @@ Check("multi-page TIFF", () =>
     using Document decoded = registry.Decode(new MemoryStream(Encode(document, DocumentFormat.Tiff)));
     Require(decoded.PageCount == 3, $"{decoded.PageCount} pages");
     Require(decoded.Pages[1].RenderToRaster().Width == rgba.Width, "page 2 size");
+});
+
+Check("CCITT Group 3 fax TIFF, page-by-page PNG conversion and in-format rotation", () =>
+{
+    RasterImage mono = rgb.ConvertTo(PixelFormat.Mono1);
+    foreach (CcittGroup3Mode mode in new[] { CcittGroup3Mode.ModifiedHuffman, CcittGroup3Mode.OneDimensional, CcittGroup3Mode.TwoDimensional })
+    {
+        var options = new CcittGroup3Options { Mode = mode };
+        RasterImage fax = CcittGroup3.DecodeImage(CcittGroup3.Encode(mono, options), mono.Width, mono.Height, options);
+        Require(fax.ReadOnlyData.SequenceEqual(mono.ReadOnlyData), $"CCITT G3 {mode} round trip differs");
+    }
+
+    using var tiff = new MemoryStream();
+    new TiffCodec(compression: TiffCompression.CcittGroup3).Encode(new Document([DocumentPage.FromRaster(mono), DocumentPage.FromRaster(mono)]), tiff);
+    var pngs = new List<MemoryStream>();
+    int pages = registry.ConvertPages(new MemoryStream(tiff.ToArray()), DocumentFormat.Png, _ =>
+    {
+        var page = new MemoryStream();
+        pngs.Add(page);
+        return page;
+    }, leaveOpen: true);
+    Require(pages == 2 && pngs.All(p => registry.DetectFormat(p.ToArray()) == DocumentFormat.Png), $"TIFF -> PNG pages gave {pages}");
+
+    using var rotated = new MemoryStream();
+    registry.RotateAsync(new MemoryStream(tiff.ToArray()), rotated, RotationAngle.Clockwise90).GetAwaiter().GetResult();
+    Require(registry.DetectFormat(rotated.ToArray()) == DocumentFormat.Tiff, "rotated TIFF is not a TIFF");
+    using Document turned = registry.Decode(new MemoryStream(rotated.ToArray()));
+    RasterImage first = turned.Pages[0].RenderToRaster();
+    Require(turned.PageCount == 2 && first.ReadOnlyData.SequenceEqual(mono.Rotate(RotationAngle.Clockwise90).ReadOnlyData), "rotated TIFF pixels differ");
 });
 
 byte[] generated = [];

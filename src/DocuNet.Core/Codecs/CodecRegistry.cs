@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using DocuNet.Core.Documents;
+using DocuNet.Core.Imaging;
 
 namespace DocuNet.Core.Codecs;
 
@@ -297,6 +298,362 @@ public sealed class CodecRegistry
         using Document doc = Decode(input, decodeOptions);
         Encode(doc, targetFormat, output, encodeOptions);
     }
+
+    /// <summary>
+    /// Encodes every page of <paramref name="document"/> as a separate single-page document in
+    /// <paramref name="targetFormat"/>, one output stream per page: the way to turn a multi-page TIFF or PDF into one
+    /// PNG (or any other single-image format) per page without losing pages 2..N.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Pages are encoded in order. For page <c>i</c> (0-based), <paramref name="pageOutputFactory"/> is called with
+    /// <c>i</c> to open its output; the page is wrapped in a single-page <see cref="Document"/> (keeping
+    /// <see cref="Document.SourceFormat"/>) and encoded by the target codec. Lazily decoded pages are rendered one at a
+    /// time, so memory stays bounded by one page.
+    /// </para>
+    /// <para>
+    /// Unless <paramref name="leaveOpen"/> is true, each stream the factory returned is disposed as soon as its page is
+    /// written, also when encoding that page fails. A failure stops at the failing page; the pages before it are
+    /// already written.
+    /// </para>
+    /// </remarks>
+    /// <param name="document">The document whose pages are encoded. It is not disposed.</param>
+    /// <param name="targetFormat">The format of every page output.</param>
+    /// <param name="pageOutputFactory">Opens the output stream of the page with the given 0-based index.</param>
+    /// <param name="options">Encoder options applied to every page.</param>
+    /// <param name="leaveOpen">True to leave the page streams open; false (the default) to dispose each after its page.</param>
+    /// <returns>The number of pages encoded.</returns>
+    /// <exception cref="NotSupportedException">No codec that can encode <paramref name="targetFormat"/> is registered.</exception>
+    /// <exception cref="InvalidOperationException"><paramref name="pageOutputFactory"/> returned null.</exception>
+    public int EncodePages(
+        Document document,
+        DocumentFormat targetFormat,
+        Func<int, Stream> pageOutputFactory,
+        EncodeOptions? options = null,
+        bool leaveOpen = false)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        ArgumentNullException.ThrowIfNull(pageOutputFactory);
+        IFormatCodec codec = FindEncoder(targetFormat);
+        options ??= EncodeOptions.Default;
+
+        int pageCount = document.PageCount;
+        for (int i = 0; i < pageCount; i++)
+        {
+            Stream output = OpenPageOutput(pageOutputFactory, i);
+            try
+            {
+                codec.Encode(SinglePage(document, i), output, options);
+            }
+            finally
+            {
+                if (!leaveOpen)
+                {
+                    output.Dispose();
+                }
+            }
+        }
+
+        return pageCount;
+    }
+
+    /// <summary>
+    /// Asynchronous counterpart of <see cref="EncodePages"/>: every page is written with the target codec's
+    /// <see cref="IFormatCodec.EncodeAsync"/> (asynchronous writes only, for the built-in codecs) and, unless
+    /// <paramref name="leaveOpen"/>, each page stream is disposed with <see cref="Stream.DisposeAsync"/> as soon as its
+    /// page is written, also on failure or cancellation. Cancellation is checked before each page.
+    /// </summary>
+    /// <param name="document">The document whose pages are encoded. It is not disposed.</param>
+    /// <param name="targetFormat">The format of every page output.</param>
+    /// <param name="pageOutputFactory">Opens the output stream of the page with the given 0-based index.</param>
+    /// <param name="options">Encoder options applied to every page.</param>
+    /// <param name="leaveOpen">True to leave the page streams open; false (the default) to dispose each after its page.</param>
+    /// <param name="cancellationToken">Cancels the remaining pages.</param>
+    /// <returns>The number of pages encoded.</returns>
+    /// <exception cref="NotSupportedException">No codec that can encode <paramref name="targetFormat"/> is registered.</exception>
+    /// <exception cref="InvalidOperationException"><paramref name="pageOutputFactory"/> returned null.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public async Task<int> EncodePagesAsync(
+        Document document,
+        DocumentFormat targetFormat,
+        Func<int, Stream> pageOutputFactory,
+        EncodeOptions? options = null,
+        bool leaveOpen = false,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        ArgumentNullException.ThrowIfNull(pageOutputFactory);
+        IFormatCodec codec = FindEncoder(targetFormat);
+        options ??= EncodeOptions.Default;
+
+        int pageCount = document.PageCount;
+        for (int i = 0; i < pageCount; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Stream output = OpenPageOutput(pageOutputFactory, i);
+            try
+            {
+                await codec.EncodeAsync(SinglePage(document, i), output, options, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                if (!leaveOpen)
+                {
+                    await output.DisposeAsync().ConfigureAwait(false);
+                }
+            }
+        }
+
+        return pageCount;
+    }
+
+    /// <summary>
+    /// One-step page-by-page conversion: decodes <paramref name="input"/> (sniffing its format) and encodes each page
+    /// into its own output in <paramref name="targetFormat"/>, as <see cref="EncodePages"/> does. For example, a
+    /// multi-page TIFF becomes one PNG per page.
+    /// </summary>
+    /// <remarks>
+    /// The target codec is checked before <paramref name="input"/> is read. The intermediate document is disposed when
+    /// the conversion ends, also on failure. Use <see cref="DecodeOptions.StartPage"/> and
+    /// <see cref="DecodeOptions.PageCount"/> to convert a range of pages; the factory then receives indices relative to
+    /// the first decoded page.
+    /// </remarks>
+    /// <param name="input">The document to convert.</param>
+    /// <param name="targetFormat">The format of every page output.</param>
+    /// <param name="pageOutputFactory">Opens the output stream of the page with the given 0-based index.</param>
+    /// <param name="decodeOptions">Decoder options.</param>
+    /// <param name="encodeOptions">Encoder options applied to every page.</param>
+    /// <param name="leaveOpen">True to leave the page streams open; false (the default) to dispose each after its page.</param>
+    /// <returns>The number of pages converted.</returns>
+    /// <exception cref="NotSupportedException">The input format is not recognised, or no codec can encode <paramref name="targetFormat"/>.</exception>
+    /// <exception cref="InvalidOperationException"><paramref name="pageOutputFactory"/> returned null.</exception>
+    /// <exception cref="ArgumentException"><paramref name="pageOutputFactory"/> returned <paramref name="input"/> (which is then neither written nor disposed).</exception>
+    public int ConvertPages(
+        Stream input,
+        DocumentFormat targetFormat,
+        Func<int, Stream> pageOutputFactory,
+        DecodeOptions? decodeOptions = null,
+        EncodeOptions? encodeOptions = null,
+        bool leaveOpen = false)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        ArgumentNullException.ThrowIfNull(pageOutputFactory);
+        FindEncoder(targetFormat);
+
+        using Document doc = Decode(input, decodeOptions);
+        return EncodePages(doc, targetFormat, DistinctPageOutputs(input, pageOutputFactory), encodeOptions, leaveOpen);
+    }
+
+    /// <summary>
+    /// Asynchronous counterpart of <see cref="ConvertPages"/>: the input is decoded as by <see cref="DecodeAsync"/> and
+    /// the pages written as by <see cref="EncodePagesAsync"/>, with asynchronous I/O only on caller streams (for the
+    /// built-in codecs).
+    /// </summary>
+    /// <param name="input">The document to convert.</param>
+    /// <param name="targetFormat">The format of every page output.</param>
+    /// <param name="pageOutputFactory">Opens the output stream of the page with the given 0-based index.</param>
+    /// <param name="decodeOptions">Decoder options.</param>
+    /// <param name="encodeOptions">Encoder options applied to every page.</param>
+    /// <param name="leaveOpen">True to leave the page streams open; false (the default) to dispose each after its page.</param>
+    /// <param name="cancellationToken">Cancels the conversion.</param>
+    /// <returns>The number of pages converted.</returns>
+    /// <exception cref="NotSupportedException">The input format is not recognised, or no codec can encode <paramref name="targetFormat"/>.</exception>
+    /// <exception cref="InvalidOperationException"><paramref name="pageOutputFactory"/> returned null.</exception>
+    /// <exception cref="ArgumentException"><paramref name="pageOutputFactory"/> returned <paramref name="input"/> (which is then neither written nor disposed).</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public async Task<int> ConvertPagesAsync(
+        Stream input,
+        DocumentFormat targetFormat,
+        Func<int, Stream> pageOutputFactory,
+        DecodeOptions? decodeOptions = null,
+        EncodeOptions? encodeOptions = null,
+        bool leaveOpen = false,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        ArgumentNullException.ThrowIfNull(pageOutputFactory);
+        FindEncoder(targetFormat);
+
+        using Document doc = await DecodeAsync(input, decodeOptions, cancellationToken).ConfigureAwait(false);
+        return await EncodePagesAsync(doc, targetFormat, DistinctPageOutputs(input, pageOutputFactory), encodeOptions, leaveOpen, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Rotates every page of a document clockwise by <paramref name="angle"/> and writes it back in the
+    /// <em>same</em> format it was read in (a TIFF stays a TIFF, a PNG a PNG), without going through another format.
+    /// </summary>
+    /// <remarks>
+    /// The input format is sniffed as by <see cref="Decode"/>; the pages are rotated with
+    /// <see cref="Document.Rotate(RotationAngle)"/> and encoded by the codec registered for
+    /// <see cref="Document.SourceFormat"/> (with its own encoder settings, such as a <c>TiffCodec</c>'s compression).
+    /// Raster pages are re-encoded losslessly by the lossless formats (PNG, TIFF, BMP); JPEG is re-encoded. Lazily
+    /// decoded pages (TIFF, PDF) are rendered and rotated one at a time while the decoded document stays open.
+    /// </remarks>
+    /// <param name="input">The document to rotate.</param>
+    /// <param name="output">Receives the rotated document. Must not be <paramref name="input"/>.</param>
+    /// <param name="angle">The clockwise rotation.</param>
+    /// <param name="decodeOptions">Decoder options (a page range keeps only those pages).</param>
+    /// <param name="encodeOptions">Encoder options.</param>
+    /// <exception cref="ArgumentException"><paramref name="input"/> and <paramref name="output"/> are the same stream, or <paramref name="output"/> is not writable.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="angle"/> is not a defined <see cref="RotationAngle"/>.</exception>
+    /// <exception cref="NotSupportedException">The input format is not recognised, or its codec cannot encode.</exception>
+    public void Rotate(
+        Stream input,
+        Stream output,
+        RotationAngle angle,
+        DecodeOptions? decodeOptions = null,
+        EncodeOptions? encodeOptions = null)
+    {
+        CheckRotateArguments(input, output, angle);
+
+        // The source document owns the backing resource the rotated document's lazy pages read from: it stays open
+        // until the rotated document is fully encoded.
+        using Document doc = Decode(input, decodeOptions);
+        IFormatCodec codec = FindEncoder(doc.SourceFormat);
+        using Document rotated = doc.Rotate(angle);
+        codec.Encode(rotated, output, encodeOptions ?? EncodeOptions.Default);
+    }
+
+    /// <summary>
+    /// Asynchronous counterpart of <see cref="Rotate"/>: decodes as by <see cref="DecodeAsync"/> and encodes with the
+    /// source format codec's <see cref="IFormatCodec.EncodeAsync"/>, with asynchronous I/O only on caller streams (for
+    /// the built-in codecs).
+    /// </summary>
+    /// <param name="input">The document to rotate.</param>
+    /// <param name="output">Receives the rotated document. Must not be <paramref name="input"/>.</param>
+    /// <param name="angle">The clockwise rotation.</param>
+    /// <param name="decodeOptions">Decoder options.</param>
+    /// <param name="encodeOptions">Encoder options.</param>
+    /// <param name="cancellationToken">Cancels the operation.</param>
+    /// <exception cref="ArgumentException"><paramref name="input"/> and <paramref name="output"/> are the same stream, or <paramref name="output"/> is not writable.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="angle"/> is not a defined <see cref="RotationAngle"/>.</exception>
+    /// <exception cref="NotSupportedException">The input format is not recognised, or its codec cannot encode.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public async Task RotateAsync(
+        Stream input,
+        Stream output,
+        RotationAngle angle,
+        DecodeOptions? decodeOptions = null,
+        EncodeOptions? encodeOptions = null,
+        CancellationToken cancellationToken = default)
+    {
+        CheckRotateArguments(input, output, angle);
+
+        using Document doc = await DecodeAsync(input, decodeOptions, cancellationToken).ConfigureAwait(false);
+        IFormatCodec codec = FindEncoder(doc.SourceFormat);
+        using Document rotated = doc.Rotate(angle);
+        cancellationToken.ThrowIfCancellationRequested();
+        await codec.EncodeAsync(rotated, output, encodeOptions ?? EncodeOptions.Default, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Rotates only the page at <paramref name="pageIndex"/> clockwise by <paramref name="angle"/> and writes the whole
+    /// document back in the same format it was read in, as <see cref="Rotate"/> does; the other pages are re-encoded
+    /// unrotated.
+    /// </summary>
+    /// <param name="input">The document.</param>
+    /// <param name="output">Receives the document with the page rotated. Must not be <paramref name="input"/>.</param>
+    /// <param name="pageIndex">The 0-based index of the page to rotate, among the decoded pages.</param>
+    /// <param name="angle">The clockwise rotation.</param>
+    /// <param name="decodeOptions">Decoder options.</param>
+    /// <param name="encodeOptions">Encoder options.</param>
+    /// <exception cref="ArgumentException"><paramref name="input"/> and <paramref name="output"/> are the same stream, or <paramref name="output"/> is not writable.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="pageIndex"/> is negative or not below the decoded page count, or <paramref name="angle"/> is
+    /// not a defined <see cref="RotationAngle"/>.
+    /// </exception>
+    /// <exception cref="NotSupportedException">The input format is not recognised, or its codec cannot encode.</exception>
+    public void RotatePage(
+        Stream input,
+        Stream output,
+        int pageIndex,
+        RotationAngle angle,
+        DecodeOptions? decodeOptions = null,
+        EncodeOptions? encodeOptions = null)
+    {
+        CheckRotateArguments(input, output, angle);
+        ArgumentOutOfRangeException.ThrowIfNegative(pageIndex);
+
+        using Document doc = Decode(input, decodeOptions);
+        IFormatCodec codec = FindEncoder(doc.SourceFormat);
+        using Document rotated = doc.RotatePage(pageIndex, angle);
+        codec.Encode(rotated, output, encodeOptions ?? EncodeOptions.Default);
+    }
+
+    /// <summary>Asynchronous counterpart of <see cref="RotatePage"/> (see <see cref="RotateAsync"/>).</summary>
+    /// <param name="input">The document.</param>
+    /// <param name="output">Receives the document with the page rotated. Must not be <paramref name="input"/>.</param>
+    /// <param name="pageIndex">The 0-based index of the page to rotate, among the decoded pages.</param>
+    /// <param name="angle">The clockwise rotation.</param>
+    /// <param name="decodeOptions">Decoder options.</param>
+    /// <param name="encodeOptions">Encoder options.</param>
+    /// <param name="cancellationToken">Cancels the operation.</param>
+    /// <exception cref="ArgumentException"><paramref name="input"/> and <paramref name="output"/> are the same stream, or <paramref name="output"/> is not writable.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="pageIndex"/> is negative or not below the decoded page count, or <paramref name="angle"/> is
+    /// not a defined <see cref="RotationAngle"/>.
+    /// </exception>
+    /// <exception cref="NotSupportedException">The input format is not recognised, or its codec cannot encode.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public async Task RotatePageAsync(
+        Stream input,
+        Stream output,
+        int pageIndex,
+        RotationAngle angle,
+        DecodeOptions? decodeOptions = null,
+        EncodeOptions? encodeOptions = null,
+        CancellationToken cancellationToken = default)
+    {
+        CheckRotateArguments(input, output, angle);
+        ArgumentOutOfRangeException.ThrowIfNegative(pageIndex);
+
+        using Document doc = await DecodeAsync(input, decodeOptions, cancellationToken).ConfigureAwait(false);
+        IFormatCodec codec = FindEncoder(doc.SourceFormat);
+        using Document rotated = doc.RotatePage(pageIndex, angle);
+        cancellationToken.ThrowIfCancellationRequested();
+        await codec.EncodeAsync(rotated, output, encodeOptions ?? EncodeOptions.Default, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static void CheckRotateArguments(Stream input, Stream output, RotationAngle angle)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        ArgumentNullException.ThrowIfNull(output);
+        if (ReferenceEquals(input, output))
+        {
+            throw new ArgumentException("Input and output streams must be distinct.", nameof(output));
+        }
+
+        if (!output.CanWrite)
+        {
+            throw new ArgumentException("Output stream must be writable.", nameof(output));
+        }
+
+        RotationAngleHelpers.ThrowIfUndefined(angle);
+    }
+
+    /// <summary>
+    /// Wraps a conversion's page output factory so that a page stream that is the conversion's own input is rejected
+    /// before anything is written to it or it is disposed.
+    /// </summary>
+    private static Func<int, Stream> DistinctPageOutputs(Stream input, Func<int, Stream> pageOutputFactory) =>
+        pageIndex => OpenDistinctPageOutput(input, pageOutputFactory, pageIndex);
+
+    private static Stream OpenDistinctPageOutput(Stream input, Func<int, Stream> pageOutputFactory, int pageIndex)
+    {
+        Stream output = OpenPageOutput(pageOutputFactory, pageIndex);
+        return ReferenceEquals(output, input)
+            ? throw new ArgumentException("Input and output streams must be distinct.", nameof(pageOutputFactory))
+            : output;
+    }
+
+    private static Stream OpenPageOutput(Func<int, Stream> pageOutputFactory, int pageIndex) =>
+        pageOutputFactory(pageIndex)
+        ?? throw new InvalidOperationException($"The page output factory returned null for page {pageIndex}.");
+
+    /// <summary>A document holding only page <paramref name="pageIndex"/> of <paramref name="document"/> (no backing resource of its own).</summary>
+    private static Document SinglePage(Document document, int pageIndex) =>
+        new([document.Pages[pageIndex]], document.SourceFormat);
 
     private IFormatCodec FindDecoder(ReadOnlySpan<byte> header) =>
         TryFindDecoder(header, out IFormatCodec? codec)

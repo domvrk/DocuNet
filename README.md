@@ -19,7 +19,7 @@ Requires **.NET 10 or later** (`net10.0`, compatible with .NET 10, .NET 11, and 
 | Package | What's Included |
 |---|---|
 | `DocuNet.Pdf` | PDF parsing, rendering, image extraction, creation, HTML-to-PDF conversion, lossless merging, and `PdfCodec` (includes `Imaging` & `Core`) |
-| `DocuNet.Imaging` | PNG, JPEG, Multi-Page TIFF (incl. CCITT Group 4 fax), BMP, and ICC color management (includes `Core`) |
+| `DocuNet.Imaging` | PNG, JPEG, Multi-Page TIFF (incl. CCITT Group 3 & Group 4 fax), BMP, and ICC color management (includes `Core`) |
 | `DocuNet.Core` | Shared types (`RasterImage`, `Document`, `DocumentPage`, `CodecRegistry`) |
 
 ```bash
@@ -36,10 +36,10 @@ dotnet add package DocuNet.Imaging
 
 | Format | Read | Write | Highlights |
 |---|---|---|---|
-| **PDF** | Yes | Yes | PDF 1.4/1.5+, strict & lenient modes, 2D rendering, image extraction, text/vector/image generation, lossless merge |
+| **PDF** | Yes | Yes | PDF 1.4/1.5+, strict & lenient modes, 2D rendering, image extraction (incl. CCITT Group 3 & 4 fax), text/vector/image generation, lossless merge |
 | **PNG** | Yes | Yes | `Rgba32`, `Rgb24`, `Gray8`, `Mono1`, Adam7 interlacing, DPI, embedded ICC profiles |
 | **JPEG** | Yes | Yes | 8-bit Baseline & Extended Sequential decode; Baseline JFIF encode with quality & DPI; ICC profiles |
-| **TIFF** | Yes | Yes | Multi-page, Uncompressed, PackBits, LZW, Deflate, CCITT Group 4 fax, lazy page decoding, forward-only streaming write |
+| **TIFF** | Yes | Yes | Multi-page, Uncompressed, PackBits, LZW, Deflate, CCITT fax (Modified Huffman RLE, Group 3 1D/2D, Group 4), lazy page decoding, forward-only streaming write |
 | **BMP** | Yes | Yes | 1/4/8/16/24/32-bit decode; `Rgb24`, `Gray8`, `Mono1`, and alpha-preserving `Rgba32` encode |
 | **HTML** | Yes (to PDF) | — | HTML5-style lenient parsing, CSS cascade (`<style>`, inline styles, `@page`, `@media print`), text, lists, tables with repeating headers, `data:` images, automatic and forced page breaks |
 
@@ -84,6 +84,44 @@ Every conversion method also has an async counterpart (`ConvertAsync`, `DecodeAs
 ```csharp
 await registry.ConvertAsync(request.Body, response.Body, DocumentFormat.Tiff, cancellationToken: ct);
 ```
+
+### Convert a Multi-Page TIFF (or PDF) to One PNG per Page
+
+`Convert` to a single-image format (PNG, JPEG, BMP) writes only the first page. `ConvertPages` writes every page to
+its own stream, rendering one page at a time; each stream the factory opens is disposed after its page (pass
+`leaveOpen: true` to keep them open):
+
+```csharp
+using (var input = File.OpenRead("fax.tif"))
+{
+    int pages = registry.ConvertPages(input, DocumentFormat.Png, i => File.Create($"fax-page{i + 1}.png"));
+}
+
+// Or from an already decoded document, asynchronously:
+using Document doc = await registry.DecodeAsync(request.Body, cancellationToken: ct);
+await registry.EncodePagesAsync(doc, DocumentFormat.Png, i => File.Create($"page{i + 1}.png"), cancellationToken: ct);
+```
+
+### Rotate a TIFF or PNG Without Converting It
+
+`Rotate` sniffs the input, rotates every page clockwise by 90°, 180° or 270°, and writes it back in the **same**
+format (a TIFF stays a multi-page TIFF, a PNG stays a PNG, with DPI swapped for quarter turns and ICC profiles kept).
+`RotatePage` turns a single page:
+
+```csharp
+using DocuNet.Core.Imaging;
+
+using (var input = File.OpenRead("scan.tif"))
+using (var output = File.Create("scan-rotated.tif"))
+{
+    registry.Rotate(input, output, RotationAngle.Clockwise90);
+}
+
+await registry.RotatePageAsync(request.Body, response.Body, pageIndex: 2, RotationAngle.Clockwise180, cancellationToken: ct);
+```
+
+The output is encoded by the codec registered for the input's format, so register e.g.
+`new TiffCodec(compression: TiffCompression.CcittGroup4)` to keep fax TIFFs bilevel-compressed.
 
 ### Render Pages & Extract Images from a PDF
 
@@ -247,7 +285,8 @@ RasterImage srgb = IccColorConverter.ConvertToSrgb(photo);
 
 - **Encrypted PDFs** are not supported (opening or merging one throws `NotSupportedException`).
 - **JPEG** supports 8-bit Baseline and Extended Sequential only; progressive, lossless, arithmetic-coded, 12-bit, and CMYK JPEGs are not supported.
-- **Single-image formats** (PNG, JPEG, BMP) write only the first page when given a multi-page `Document`. Use TIFF or PDF (or `DecodeOptions.StartPage`/`PageCount`) to keep all pages.
+- **Single-image formats** (PNG, JPEG, BMP) write only the first page when given a multi-page `Document`. Use `ConvertPages`/`EncodePages` for one file per page, TIFF or PDF to keep all pages in one file, or `DecodeOptions.StartPage`/`PageCount` to pick a page.
+- **CCITT uncompressed mode** (TIFF `T4Options`/`T6Options` bit 1) is not supported; the TIFF encoder writes Group 3 as one-dimensional T.4 only (two-dimensional Group 3 is read, and written by `CcittGroup3.Encode`).
 - **PDF text rendering** uses a built-in scalable vector fallback font rather than rasterizing embedded font programs.
 - **Thread safety**: a single `PdfDocument` serializes object loading under an internal lock (open separate instances for parallel rendering), and `OpenStreaming` advances the caller's seekable stream `Position` while open.
 - **`RasterImage(…, byte[] pixelBuffer)`** aliases the caller's array directly without copying.

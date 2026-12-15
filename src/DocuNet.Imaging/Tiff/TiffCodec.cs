@@ -12,14 +12,17 @@ namespace DocuNet.Imaging.Tiff;
 /// and <see cref="DecodeOptions.PageCount"/>. Supported: little- and big-endian files; strips; chunky and planar
 /// configuration; WhiteIsZero, BlackIsZero, RGB and palette images at 1/2/4/8/16 bits; extra alpha samples
 /// (associated or unassociated); horizontal predictor; FillOrder 1 and 2; uncompressed, LZW, Deflate (8 and 32946),
-/// PackBits and CCITT Group 4 (T.6 fax, 1-bit WhiteIsZero or BlackIsZero). Tiled, BigTIFF, CCITT Group 3,
-/// JPEG-in-TIFF, CMYK and YCbCr files are rejected with an <see cref="ImageCodecException"/>.
+/// PackBits and the CCITT fax schemes for 1-bit WhiteIsZero or BlackIsZero images: Modified Huffman RLE
+/// (<c>Compression</c> 2), Group 3 (<c>Compression</c> 3, T.4 one- or two-dimensional per <c>T4Options</c>, with or
+/// without fill bits) and Group 4 (<c>Compression</c> 4, T.6). Tiled, BigTIFF, CCITT uncompressed mode, JPEG-in-TIFF,
+/// CMYK and YCbCr files are rejected with an <see cref="ImageCodecException"/>.
 /// </para>
 /// <para>
 /// Encoding writes all pages of the document (vector pages rendered at <see cref="EncodeOptions.RenderDpi"/>)
 /// into one little-endian file, each page in its native pixel format with its DPI, using the configured
-/// compression (Deflate with the horizontal predictor by default). With <see cref="TiffCompression.CcittGroup4"/> every
-/// page is thresholded to 1 bit and written as a WhiteIsZero Group 4 fax page.
+/// compression (Deflate with the horizontal predictor by default). With <see cref="TiffCompression.CcittGroup4"/>,
+/// <see cref="TiffCompression.CcittGroup3"/> or <see cref="TiffCompression.CcittRle"/> every page is thresholded to
+/// 1 bit and written as a WhiteIsZero fax page in one strip.
 /// </para>
 /// </remarks>
 public sealed class TiffCodec : IFormatCodec
