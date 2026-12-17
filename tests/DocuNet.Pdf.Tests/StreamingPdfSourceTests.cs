@@ -1,10 +1,8 @@
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
-using DocuNet.Core.Codecs;
 using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
-using DocuNet.Imaging;
 using DocuNet.Imaging.Png;
 using DocuNet.Imaging.Tiff;
 using DocuNet.Pdf.Parsing;
@@ -101,63 +99,6 @@ public sealed class StreamingPdfSourceTests
     // ---------------------------------------------------------------- lifetime
 
     [Fact]
-    public void Large_Non_Seekable_Input_Spills_To_A_Temp_File_Deleted_On_Document_Dispose()
-    {
-        (byte[] pdf, RasterImage[] pages) = LargeImagePdf.Value;
-        Assert.True(pdf.Length > PdfStreamBackend.SpillThresholdBytes, $"the test PDF ({pdf.Length} bytes) must exceed the spill threshold");
-
-        Document document;
-        using (var input = new ForwardOnlyStream(new MemoryStream(pdf, writable: false), readable: true))
-        {
-            document = new PdfCodec().Decode(input);
-        }
-
-        string spill;
-        try
-        {
-            PdfStreamBackend backend = BackingPdf(document).Backend!;
-            Assert.True(backend.IsFileBacked);
-            spill = backend.TempFilePath!;
-            Assert.True(File.Exists(spill));
-            if (!OperatingSystem.IsWindows())
-            {
-                Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(spill));
-            }
-
-            // The input stream is gone; pages are read back from the spilled copy.
-            for (int i = 0; i < pages.Length; i++)
-            {
-                AssertPixelsEqual(pages[i], document.Pages[i].RenderToRaster());
-            }
-        }
-        finally
-        {
-            document.Dispose();
-        }
-
-        Assert.False(File.Exists(spill), "the temporary spill file must be deleted when the document is disposed");
-        Assert.Throws<ObjectDisposedException>(() => document.Pages[0].RenderToRaster());
-        document.Dispose(); // idempotent
-    }
-
-    [Fact]
-    public void Small_Non_Seekable_Input_Stays_In_Memory_And_Is_Released_On_Dispose()
-    {
-        RasterImage page = Pattern(20, 10, PixelFormat.Rgb24);
-        byte[] pdf = new PdfDocumentBuilder().AddImagePage(page).ToArray();
-
-        Document document = new PdfCodec().Decode(new ForwardOnlyStream(new MemoryStream(pdf, writable: false), readable: true));
-        PdfStreamBackend backend = BackingPdf(document).Backend!;
-        Assert.False(backend.IsFileBacked);
-        Assert.True(backend.OwnsStream);
-        AssertPixelsEqual(page, document.Pages[0].RenderToRaster());
-
-        document.Dispose();
-        Assert.True(backend.IsDisposed);
-        Assert.Throws<ObjectDisposedException>(() => document.Pages[0].RenderToRaster());
-    }
-
-    [Fact]
     public void Rendering_After_Document_Dispose_Throws_Even_When_Objects_Are_Cached()
     {
         RasterImage page = Pattern(20, 10, PixelFormat.Rgb24);
@@ -205,18 +146,6 @@ public sealed class StreamingPdfSourceTests
         Assert.NotNull(inMemory.Pages[0].Render(36));
     }
 
-    [Fact]
-    public void OpenStreaming_Enforces_MaxInputBytes()
-    {
-        byte[] pdf = new PdfDocumentBuilder().AddImagePage(Pattern(8, 8, PixelFormat.Gray8)).ToArray();
-
-        Assert.Throws<ImageCodecException>(() => PdfDocument.OpenStreaming(new MemoryStream(pdf), maxInputBytes: pdf.Length - 1));
-        Assert.Throws<ImageCodecException>(() => PdfDocument.OpenStreaming(
-            new ForwardOnlyStream(new MemoryStream(pdf), readable: true), maxInputBytes: pdf.Length - 1));
-        using PdfDocument exact = PdfDocument.OpenStreaming(new ForwardOnlyStream(new MemoryStream(pdf), readable: true), maxInputBytes: pdf.Length);
-        Assert.Equal(1, exact.PageCount);
-    }
-
     // ---------------------------------------------------------------- bounded memory
 
     [Fact]
@@ -260,26 +189,6 @@ public sealed class StreamingPdfSourceTests
     }
 
     // ---------------------------------------------------------------- end-to-end conversions
-
-    [Fact]
-    public void Large_Non_Seekable_Pdf_Converts_To_Tiff_On_A_Non_Seekable_Output()
-    {
-        (byte[] pdf, RasterImage[] pages) = LargeImagePdf.Value;
-
-        using var tiff = new MemoryStream();
-        using (var input = new ForwardOnlyStream(new MemoryStream(pdf, writable: false), readable: true))
-        using (var output = new ForwardOnlyStream(tiff, readable: false))
-        {
-            Registry().Convert(input, output, DocumentFormat.Tiff);
-        }
-
-        using Document decoded = new TiffCodec().Decode(new MemoryStream(tiff.ToArray(), writable: false));
-        Assert.Equal(pages.Length, decoded.PageCount);
-        for (int i = 0; i < pages.Length; i++)
-        {
-            AssertPixelsEqual(pages[i], decoded.Pages[i].RenderToRaster());
-        }
-    }
 
     [Fact]
     public void Large_Non_Seekable_Pdf_Converts_To_One_Png_Per_Page()

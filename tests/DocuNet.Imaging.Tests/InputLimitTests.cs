@@ -7,7 +7,7 @@ namespace DocuNet.Imaging.Tests;
 /// <summary>
 /// <see cref="ImageDecodeLimits.MaxInputBytes"/> at its edges (negative, zero, exactly the input size, one byte short and
 /// <see cref="long.MaxValue"/>) for the buffered readers and the TIFF byte source, synchronous and asynchronous, with
-/// seekable and non-seekable inputs.
+/// seekable and non-seekable inputs; and the validation and defaults of every <see cref="ImageDecodeLimits"/> property.
 /// </summary>
 public sealed class InputLimitTests
 {
@@ -18,6 +18,37 @@ public sealed class InputLimitTests
     {
         Assert.Throws<ArgumentOutOfRangeException>(() => new ImageDecodeLimits { MaxInputBytes = -1 });
         Assert.Throws<ArgumentOutOfRangeException>(() => ImageDecodeLimits.Default with { MaxInputBytes = long.MinValue });
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(int.MinValue)]
+    public void Every_Limit_Rejects_Zero_And_Negative_Values_On_Init(int value)
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => new ImageDecodeLimits { MaxWidth = value });
+        Assert.Throws<ArgumentOutOfRangeException>(() => new ImageDecodeLimits { MaxHeight = value });
+        Assert.Throws<ArgumentOutOfRangeException>(() => new ImageDecodeLimits { MaxPixelBufferBytes = value });
+        Assert.Throws<ArgumentOutOfRangeException>(() => new ImageDecodeLimits { MaxTotalPixelBytes = value });
+        Assert.Throws<ArgumentOutOfRangeException>(() => new ImageDecodeLimits { MaxPages = value });
+        Assert.Throws<ArgumentOutOfRangeException>(() => new ImageDecodeLimits { MaxIccProfileBytes = value });
+        Assert.Throws<ArgumentOutOfRangeException>(() => new ImageDecodeLimits { MaxTotalIccProfileBytes = value });
+        Assert.Throws<ArgumentOutOfRangeException>(() => ImageDecodeLimits.Default with { MaxPages = value });
+    }
+
+    [Fact]
+    public void Defaults_Are_Unchanged_And_Valid_Values_Round_Trip()
+    {
+        ImageDecodeLimits d = ImageDecodeLimits.Default;
+        Assert.Equal((65_535, 65_535, 128L << 20, 512L << 20, 10_000, 256L << 20), (d.MaxWidth, d.MaxHeight, d.MaxPixelBufferBytes, d.MaxTotalPixelBytes, d.MaxPages, d.MaxInputBytes));
+        Assert.Equal(4 * 1024 * 1024, d.MaxIccProfileBytes);
+        Assert.Equal(16L * 1024 * 1024, d.MaxTotalIccProfileBytes);
+
+        var custom = new ImageDecodeLimits { MaxWidth = 1, MaxHeight = 2, MaxPixelBufferBytes = 3, MaxTotalPixelBytes = 4, MaxPages = 5, MaxInputBytes = 0, MaxIccProfileBytes = 6, MaxTotalIccProfileBytes = 7 };
+        Assert.Equal((1, 2, 3L, 4L, 5, 0L), (custom.MaxWidth, custom.MaxHeight, custom.MaxPixelBufferBytes, custom.MaxTotalPixelBytes, custom.MaxPages, custom.MaxInputBytes));
+        Assert.Equal(6, custom.MaxIccProfileBytes);
+        Assert.Equal(7, custom.MaxTotalIccProfileBytes);
+        Assert.Equal(new ImageDecodeLimits(), ImageDecodeLimits.Default); // record equality still covers every limit
     }
 
     public static TheoryData<bool, bool> Modes => new()

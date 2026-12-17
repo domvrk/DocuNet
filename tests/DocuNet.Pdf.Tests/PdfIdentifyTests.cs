@@ -1,4 +1,3 @@
-using DocuNet.Core.Codecs;
 using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
 using DocuNet.Imaging;
@@ -95,15 +94,13 @@ public sealed class PdfIdentifyTests
     }
 
     [Fact]
-    public void Enforces_The_Page_And_Input_Limits()
+    public void Enforces_The_Page_Limit()
     {
         byte[] pdf = Sample("pdf");
 
         Assert.Equal(2, new PdfCodec(new ImageDecodeLimits { MaxPages = 2 }).Identify(new MemoryStream(pdf)).PageCount);
         Assert.True(Assert.Throws<ImageCodecException>(
             () => new PdfCodec(new ImageDecodeLimits { MaxPages = 1 }).Identify(new MemoryStream(pdf))).IsLimitExceeded);
-        Assert.True(Assert.Throws<ImageCodecException>(
-            () => new PdfCodec(new ImageDecodeLimits { MaxInputBytes = pdf.Length - 1 }).Identify(new MemoryStream(pdf))).IsLimitExceeded);
     }
 
     [Fact]

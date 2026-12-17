@@ -18,8 +18,8 @@ namespace DocuNet.Pdf.Tests;
 /// </summary>
 public sealed class AsyncPagesAndRotationTests
 {
-    public static TheoryData<TiffCompression> Compressions =>
-        [TiffCompression.Deflate, TiffCompression.CcittGroup3, TiffCompression.CcittGroup4, TiffCompression.CcittRle];
+    /// <summary>One fax compression stands for all: CodecRegistryPagesAndRotationTests covers each of them, sync and async.</summary>
+    public static TheoryData<TiffCompression> Compressions => [TiffCompression.Deflate, TiffCompression.CcittGroup4];
 
     [Theory]
     [MemberData(nameof(Compressions))]

@@ -68,6 +68,18 @@ public sealed class JpegCodecTests
     }
 
     [Fact]
+    public void Jpeg_Uses_Quality_90_When_EncodeOptions_Quality_Is_Not_Set()
+    {
+        var codec = new JpegCodec();
+        RasterImage image = Smooth(32, 32, PixelFormat.Rgb24);
+
+        byte[] unspecified = Encode(codec, image);
+        Assert.Equal(Encode(codec, image, new EncodeOptions { Quality = 90 }), unspecified);
+        Assert.Equal(unspecified, Encode(codec, image, new EncodeOptions { RenderDpi = 300 }));
+        Assert.NotEqual(unspecified, Encode(codec, image, new EncodeOptions { Quality = 30 }));
+    }
+
+    [Fact]
     public void RoundTrip_Preserves_Dpi()
     {
         RasterImage source = Smooth(16, 16, PixelFormat.Rgb24, dpiX: 300, dpiY: 200);

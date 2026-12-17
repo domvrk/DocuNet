@@ -118,6 +118,12 @@ internal static class TestImages
             $"Expected {expected} ± {tolerance}, got {actual}");
     }
 
+    /// <summary>
+    /// A zlib stream whose header has FDICT set: the inflater returns Z_NEED_DICT, which .NET reports as
+    /// System.IO.Compression.ZLibException (an IOException), not InvalidDataException.
+    /// </summary>
+    public static byte[] PresetDictionaryZlib => [0x78, 0xBB, 0x00, 0x00, 0x00, 0x01, 0x63, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01];
+
     public static byte[] Zlib(byte[] data, CompressionLevel level = CompressionLevel.Optimal)
     {
         using var output = new MemoryStream();

@@ -33,6 +33,9 @@ public sealed class HtmlFuzzTests
 {
     private const int Seed = 20261214;
 
+    /// <summary>The most elements that nest inside <c>body</c> (depth 1) at <see cref="HtmlToPdfOptions.MaxSupportedDomDepth"/>.</summary>
+    private const int MaxNestedElements = HtmlToPdfOptions.MaxSupportedDomDepth - 1;
+
     [Fact]
     public Task Fuzz_Mutated_Corpus_Documents_Convert_Or_Throw_Only_Documented_Exceptions() =>
         HtmlFuzz.AssertNoFindingsAsync(HtmlFuzzCategory.MutatedCorpus, Seed, 100);
@@ -71,32 +74,116 @@ public sealed class HtmlFuzzTests
         var findings = new List<string>();
         foreach (int stackSize in new[] { 256 * 1024, 1024 * 1024 })
         {
-            Exception? failure = null;
-            var thread = new Thread(
-                () =>
-                {
-                    try
-                    {
-                        foreach (string finding in HtmlFuzz.DeepNestingFindings(stackSize))
-                        {
-                            lock (findings)
-                            {
-                                findings.Add(finding);
-                            }
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        failure = ex;
-                    }
-                },
-                stackSize);
-            thread.Start();
-            thread.Join();
+            Exception? failure = RunOnThread(stackSize, () => findings.AddRange(HtmlFuzz.DeepNestingFindings(stackSize)));
             Assert.Null(failure);
         }
 
         Assert.True(findings.Count == 0, string.Join(Environment.NewLine, findings.Take(5)));
+    }
+
+    /// <summary>
+    /// Nesting deeper than the stack of the calling thread can lay out used to surface as an undocumented
+    /// <see cref="InsufficientExecutionStackException"/> (from the block, table and intrinsic-width stack checks); it is
+    /// now an <see cref="HtmlToPdfException"/> that names the remedy, with the stack exception as its inner exception.
+    /// </summary>
+    [Theory]
+    [InlineData("<div>", 256)]
+    [InlineData("<span>", 256)]
+    [InlineData("<span style=\"display:inline-block\">", 256)]
+    [InlineData("<span style=\"display:inline-block;width:50%\">x", 256)]
+    [InlineData("<div style=\"display:table-cell\">", 256)]
+    // Inline-blocks recurse through InlineLayout and LayoutBlockBox only; they once overflowed a 1 MiB stack past every check.
+    [InlineData("<span style=\"display:inline-block;border:1px solid;width:50%\">x", 1024)]
+    public void Nesting_Too_Deep_For_The_Thread_Stack_Either_Succeeds_Or_Throws_HtmlToPdfException(string open, int stackKiB)
+    {
+        string html = Nest(open, MaxNestedElements);
+        var options = new HtmlToPdfOptions { MaxDomDepth = HtmlToPdfOptions.MaxSupportedDomDepth };
+
+        byte[]? pdf = null;
+        Exception? failure = RunOnThread(stackKiB * 1024, () => pdf = HtmlToPdfConverter.Convert(html, options));
+
+        if (failure is null)
+        {
+            Assert.NotNull(pdf);
+            using PdfDocument doc = PdfDocument.Open(pdf, PdfOpenOptions.Strict);
+            Assert.True(doc.PageCount >= 1);
+            return;
+        }
+
+        HtmlToPdfException ex = Assert.IsType<HtmlToPdfException>(failure);
+        Assert.IsType<InsufficientExecutionStackException>(ex.InnerException);
+        Assert.Contains("MaxDomDepth", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Exhausting_A_Tiny_Thread_Stack_Wraps_InsufficientExecutionStackException_As_HtmlToPdfException()
+    {
+        string html = Nest("<span style=\"display:inline-block;width:50%\">x", MaxNestedElements);
+        var options = new HtmlToPdfOptions { MaxDomDepth = HtmlToPdfOptions.MaxSupportedDomDepth };
+
+        Exception? failure = RunOnThread(128 * 1024, () => HtmlToPdfConverter.Convert(html, options));
+
+        HtmlToPdfException ex = Assert.IsType<HtmlToPdfException>(failure);
+        Assert.IsType<InsufficientExecutionStackException>(ex.InnerException);
+        Assert.Contains("MaxDomDepth", ex.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>The stack checks fire only when the stack is really short: with room to spare, the default depth converts every construct.</summary>
+    [Fact]
+    public void The_Default_Depth_Limit_Converts_Every_Nesting_Pattern_Given_Enough_Stack()
+    {
+        var options = new HtmlToPdfOptions();
+        var failures = new List<string>();
+        Exception? failure = RunOnThread(8 * 1024 * 1024, () =>
+        {
+            foreach ((string label, string html) in HtmlFuzz.DeepNestingDocuments(seed: 1, maxDomDepth: options.MaxDomDepth))
+            {
+                try
+                {
+                    using PdfDocument doc = PdfDocument.Open(HtmlToPdfConverter.Convert(html, options), PdfOpenOptions.Strict);
+                }
+                catch (HtmlToPdfException ex)
+                {
+                    failures.Add($"{label}: {ex.Message}");
+                }
+            }
+        });
+
+        Assert.Null(failure);
+        Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
+    }
+
+    private static string Nest(string open, int count)
+    {
+        var builder = new StringBuilder(open.Length * count);
+        for (int i = 0; i < count; i++)
+        {
+            builder.Append(open);
+        }
+
+        return builder.ToString();
+    }
+
+    /// <summary>Runs <paramref name="action"/> on a new thread with the given stack size and returns the exception it threw, if any.</summary>
+    private static Exception? RunOnThread(int stackSize, Action action)
+    {
+        Exception? failure = null;
+        var thread = new Thread(
+            () =>
+            {
+                try
+                {
+                    action();
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
+                }
+            },
+            stackSize);
+        thread.Start();
+        thread.Join();
+        return failure;
     }
 }
 

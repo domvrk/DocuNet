@@ -89,6 +89,19 @@ public sealed class CodecConversionTests
         Assert.Throws<ArgumentNullException>(() => codec.Decode(null!, options));
     }
 
+    [Theory]
+    [MemberData(nameof(SingleImageCodecs))]
+    public void Single_Image_Encoders_Write_Only_The_First_Page_Of_A_Multi_Page_Document(string name)
+    {
+        IFormatCodec codec = SingleImageCodec(name);
+        RasterImage first = Pattern(12, 7, PixelFormat.Rgb24);
+        RasterImage second = Pattern(30, 40, PixelFormat.Rgb24);
+        using var document = new Document([DocumentPage.FromRaster(first), DocumentPage.FromRaster(second)]);
+
+        RasterImage decoded = DecodeSingle(codec, Encode(codec, document));
+        Assert.Equal((first.Width, first.Height), (decoded.Width, decoded.Height));
+    }
+
     [Fact]
     public void RegisterDefaultImageCodecs_Registers_All_Four()
     {
@@ -107,50 +120,67 @@ public sealed class CodecConversionTests
         Assert.Equal(DocumentFormat.Png, _registry.DetectFormat(Encode(new PngCodec(), Pattern(1, 1, PixelFormat.Gray8))));
     }
 
-    [Fact]
-    public void Png_To_Jpeg()
+    public static TheoryData<DocumentFormat, DocumentFormat, PixelFormat> LosslessConversions()
     {
-        RasterImage source = Smooth(40, 30, PixelFormat.Rgba32, 150, 150);
-        byte[] jpeg = Convert(Encode(new PngCodec(), source), DocumentFormat.Jpeg);
-
-        RasterImage result = DecodeSingle(new JpegCodec(), jpeg);
-        Assert.Equal(150.0, result.DpiX);
-        Assert.True(MeanAbsoluteError(source, result) < 4, $"MAE {MeanAbsoluteError(source, result)}");
-    }
-
-    [Fact]
-    public void Png_To_Tiff_Is_Lossless()
-    {
-        RasterImage source = Pattern(33, 21, PixelFormat.Rgba32, 300, 300);
-        byte[] tiff = Convert(Encode(new PngCodec(), source), DocumentFormat.Tiff);
-
-        AssertSameImage(source, DecodeSingle(new TiffCodec(), tiff));
-    }
-
-    [Fact]
-    public void Png_To_Bmp_To_Png_Is_Lossless_For_Every_Format()
-    {
-        foreach (PixelFormat format in new[] { PixelFormat.Rgba32, PixelFormat.Rgb24, PixelFormat.Gray8, PixelFormat.Mono1 })
+        var data = new TheoryData<DocumentFormat, DocumentFormat, PixelFormat>();
+        DocumentFormat[] lossless = [DocumentFormat.Png, DocumentFormat.Bmp, DocumentFormat.Tiff];
+        foreach (DocumentFormat target in lossless)
         {
-            RasterImage source = Pattern(29, 13, format, 96, 96);
-            byte[] bmp = Convert(Encode(new PngCodec(), source), DocumentFormat.Bmp);
-            Assert.Equal(DocumentFormat.Bmp, _registry.DetectFormat(bmp));
-            AssertSameImage(source, DecodeSingle(new BmpCodec(), bmp));
+            foreach (PixelFormat format in new[] { PixelFormat.Rgba32, PixelFormat.Rgb24, PixelFormat.Gray8, PixelFormat.Mono1 })
+            {
+                foreach (DocumentFormat source in lossless.Where(source => source != target))
+                {
+                    data.Add(source, target, format);
+                }
+            }
 
-            byte[] png = Convert(bmp, DocumentFormat.Png);
-            AssertSameImage(source, DecodeSingle(new PngCodec(), png));
+            data.Add(DocumentFormat.Jpeg, target, PixelFormat.Rgb24);
+            data.Add(DocumentFormat.Jpeg, target, PixelFormat.Gray8);
         }
+
+        return data;
     }
 
-    [Fact]
-    public void Bmp_To_Tiff_And_Jpeg()
+    /// <summary>
+    /// Format, pixels and DPI survive source → target → source. A JPEG source is compared with what the JPEG decoder makes
+    /// of it, and is not converted back.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(LosslessConversions))]
+    public void Conversion_To_A_Lossless_Format_Keeps_Every_Pixel(DocumentFormat source, DocumentFormat target, PixelFormat format)
     {
-        RasterImage source = Smooth(40, 30, PixelFormat.Rgb24, 150, 150);
-        byte[] bmp = Encode(new BmpCodec(), source);
+        RasterImage image = source == DocumentFormat.Jpeg ? Smooth(40, 30, format, 300, 150) : Pattern(29, 13, format, 300, 150);
+        byte[] input = Encode(Codec(source), image);
+        RasterImage expected = DecodeSingle(Codec(source), input);
 
-        AssertSameImage(source, DecodeSingle(new TiffCodec(), Convert(bmp, DocumentFormat.Tiff)));
-        RasterImage jpeg = DecodeSingle(new JpegCodec(), Convert(bmp, DocumentFormat.Jpeg));
-        Assert.True(MeanAbsoluteError(source, jpeg) < 4, $"MAE {MeanAbsoluteError(source, jpeg)}");
+        byte[] converted = Convert(input, target);
+        Assert.Equal(target, _registry.DetectFormat(converted));
+        AssertSameImage(expected, DecodeSingle(Codec(target), converted));
+
+        if (source != DocumentFormat.Jpeg)
+        {
+            AssertSameImage(image, expected);
+            AssertSameImage(image, DecodeSingle(Codec(source), Convert(converted, source)));
+        }
+
+        // The codec gets the whole file from a non-seekable input, whose sniffed header is replayed, and from a seekable
+        // one that does not start at position 0.
+        using var nonSeekable = new NonSeekableStream(input);
+        AssertSameImage(expected, Assert.Single(_registry.Decode(nonSeekable).Pages).RenderToRaster());
+        using var offset = new MemoryStream([.. "junk"u8, .. input]) { Position = 4 };
+        AssertSameImage(expected, Assert.Single(_registry.Decode(offset).Pages).RenderToRaster());
+    }
+
+    [Theory]
+    [InlineData(DocumentFormat.Png, PixelFormat.Rgba32)]
+    [InlineData(DocumentFormat.Bmp, PixelFormat.Rgb24)]
+    public void Conversion_To_Jpeg_Stays_Close_To_The_Source(DocumentFormat source, PixelFormat format)
+    {
+        RasterImage image = Smooth(40, 30, format, 150, 150);
+        RasterImage result = DecodeSingle(new JpegCodec(), Convert(Encode(Codec(source), image), DocumentFormat.Jpeg));
+
+        Assert.Equal(150.0, result.DpiX);
+        Assert.True(MeanAbsoluteError(image, result) < 4, $"MAE {MeanAbsoluteError(image, result)}");
     }
 
     [Fact]
@@ -194,24 +224,6 @@ public sealed class CodecConversionTests
     }
 
     [Fact]
-    public void Jpeg_To_Png_Is_Pixel_Exact_With_The_Jpeg_Decoder()
-    {
-        byte[] jpeg = Encode(new JpegCodec(), Smooth(24, 24, PixelFormat.Rgb24));
-        byte[] png = Convert(jpeg, DocumentFormat.Png);
-
-        AssertSameImage(DecodeSingle(new JpegCodec(), jpeg), DecodeSingle(new PngCodec(), png));
-    }
-
-    [Fact]
-    public void Jpeg_To_Tiff_Is_Pixel_Exact_With_The_Jpeg_Decoder()
-    {
-        byte[] jpeg = Encode(new JpegCodec(), Smooth(24, 24, PixelFormat.Gray8, 300, 300));
-        byte[] tiff = Convert(jpeg, DocumentFormat.Tiff);
-
-        AssertSameImage(DecodeSingle(new JpegCodec(), jpeg), DecodeSingle(new TiffCodec(), tiff));
-    }
-
-    [Fact]
     public void Oversized_NonSeekable_Stream_Is_Rejected_By_MaxInputBytes_Without_Buffering_It()
     {
         const long ClaimedLength = 512L * 1024 * 1024; // far more than the registry may ever buffer
@@ -226,27 +238,10 @@ public sealed class CodecConversionTests
         Assert.Equal(0, output.Length);
     }
 
-    [Fact]
-    public void NonSeekable_Decode_Replays_The_Sniffed_Header_Bytes()
+    private IFormatCodec Codec(DocumentFormat format)
     {
-        // Inputs shorter than, equal to and longer than the 16-byte sniff window all reach the codec intact.
-        byte[] png = Encode(new PngCodec(), Pattern(3, 2, PixelFormat.Gray8));
-        using var input = new NonSeekableStream(png);
-
-        Document document = _registry.Decode(input);
-
-        AssertSameImage(Pattern(3, 2, PixelFormat.Gray8), Assert.Single(document.Pages).RenderToRaster());
-        Assert.Throws<NotSupportedException>(() => _registry.Decode(new NonSeekableStream([1, 2, 3])));
-    }
-
-    [Fact]
-    public void Seekable_Decode_Starts_Where_The_Stream_Was()
-    {
-        byte[] png = Encode(new PngCodec(), Pattern(3, 2, PixelFormat.Rgb24));
-        using var input = new MemoryStream([.. "junk"u8, .. png]);
-        input.Position = 4;
-
-        AssertSameImage(Pattern(3, 2, PixelFormat.Rgb24), Assert.Single(_registry.Decode(input).Pages).RenderToRaster());
+        Assert.True(_registry.TryGetCodec(format, out IFormatCodec codec));
+        return codec;
     }
 
     private byte[] Convert(byte[] input, DocumentFormat target, DecodeOptions? decodeOptions = null)

@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Text;
 using DocuNet.Pdf.Html;
 using Xunit;
 using static DocuNet.Pdf.Tests.HtmlTestHelpers;
@@ -7,6 +9,12 @@ namespace DocuNet.Pdf.Tests;
 /// <summary>Tests for the lenient HTML parser and entity decoding.</summary>
 public sealed class HtmlParserTests
 {
+    /// <summary>
+    /// A hang guard for parsing steps that no work budget covers, so only elapsed time can reveal quadratic behavior. They take
+    /// milliseconds; the limit is deliberately far above that.
+    /// </summary>
+    private static readonly TimeSpan Fast = TimeSpan.FromSeconds(10);
+
     private static HtmlElement Body(HtmlDocument document) => Assert.Single(ChildElements(document.Root), e => e.Name == "body");
 
     [Fact]
@@ -135,6 +143,33 @@ public sealed class HtmlParserTests
         Assert.Equal("1", ById(Parse("<p id=p title=1 title=2>"), "p").GetAttribute("title"));
     }
 
+    [Trait("Category", "Timing")] // GC- or scheduling-sensitive; filter with --filter "Category!=Timing" on noisy machines
+    [Fact]
+    public void An_Element_With_Many_Attributes_Parses_In_Linear_Time_First_Wins()
+    {
+        const int Count = 60_000;
+        var html = new StringBuilder("<p id=t");
+        for (int i = 0; i < Count; i++)
+        {
+            html.Append(" a").Append(i).Append("=v").Append(i);
+        }
+
+        html.Append(" a0=dup a59999=dup>x");
+        var watch = Stopwatch.StartNew();
+        HtmlDocument document = HtmlParser.Parse(html.ToString(), 256, 1_000_000);
+        watch.Stop();
+
+        HtmlElement p = ById(document, "t");
+        Assert.Equal(Count + 1, p.Attributes.Count);
+        Assert.Equal("id", p.Attributes[0].Key);
+        Assert.Equal("a1", p.Attributes[2].Key);
+        Assert.Equal("v0", p.GetAttribute("a0"));
+        Assert.Equal("v59999", p.GetAttribute("a59999"));
+        Assert.Equal("v31234", p.GetAttribute("a31234"));
+        Assert.Null(p.GetAttribute("a60000"));
+        Assert.True(watch.Elapsed < Fast, $"took {watch.Elapsed}");
+    }
+
     [Fact]
     public void Self_Closing_Syntax_Creates_Empty_Elements()
     {
@@ -185,6 +220,19 @@ public sealed class HtmlParserTests
         Assert.Equal("deep", TextOf(ok.Root));
     }
 
+    [Theory]
+    [InlineData("<img>")]
+    [InlineData("<style></style>")]
+    [InlineData("<span/>")]
+    public void Leaf_Elements_Are_Held_To_MaxDomDepth(string leaf)
+    {
+        // body is depth 1, the div depth 2: a leaf inside the div is depth 3.
+        HtmlParser.Parse(leaf, maxDepth: 2, maxNodes: 1_000);
+        HtmlParser.Parse("<div>" + leaf + "</div>", maxDepth: 3, maxNodes: 1_000);
+        HtmlToPdfException ex = Assert.Throws<HtmlToPdfException>(() => HtmlParser.Parse("<div>" + leaf + "</div>", maxDepth: 2, maxNodes: 1_000));
+        Assert.Contains("MaxDomDepth", ex.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void Hostile_Nesting_Fails_Fast_Without_Stack_Overflow()
     {
@@ -202,12 +250,41 @@ public sealed class HtmlParserTests
     }
 
     [Fact]
+    public void Attributes_Count_Against_MaxDomNodes()
+    {
+        string attributes = string.Concat(Enumerable.Range(0, 200).Select(i => $" a{i}=1"));
+        HtmlToPdfException ex = Assert.Throws<HtmlToPdfException>(() => HtmlParser.Parse("<p" + attributes + ">x", 256, 100));
+        Assert.Contains("MaxDomNodes", ex.Message, StringComparison.Ordinal);
+        HtmlParser.Parse("<p" + attributes + ">x", 256, 300);
+    }
+
+    [Fact]
+    public void Parsing_Observes_Cancellation()
+    {
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        Assert.Throws<OperationCanceledException>(() => HtmlParser.Parse("<p>x", 256, 100, cts.Token));
+    }
+
+    [Fact]
     public void Head_Content_Stays_In_Head_And_Body_Text_Goes_To_Body()
     {
         HtmlDocument document = Parse("<html><head><meta charset=utf-8><link rel=stylesheet href=x.css></head>Text</html>");
         HtmlElement head = Assert.Single(ChildElements(document.Root), e => e.Name == "head");
         Assert.Equal(["meta", "link"], ChildElements(head).Select(e => e.Name));
         Assert.Equal("Text", TextOf(Body(document)));
+    }
+
+    [Fact]
+    public void Template_End_Tags_And_Body_Tags_Inside_A_Template_Do_Not_Escape_It()
+    {
+        HtmlDocument parsed = Parse("<head><template><p>a</head></body><body class=x><br></br><title>T</title></template></head><body>B</body>");
+        HtmlElement template = Find(parsed.Root, e => e.Name == "template")!;
+        Assert.Equal("head", template.Parent!.Name);
+        Assert.Null(parsed.Title);
+        HtmlElement body = Find(parsed.Root, e => e.Name == "body")!;
+        Assert.Null(body.GetAttribute("class"));
+        Assert.Equal("B", TextOf(body));
     }
 
     [Fact]

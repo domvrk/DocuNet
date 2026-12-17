@@ -44,6 +44,7 @@ public sealed class TiffForwardOnlyEncoderTests
         using var output = new StrictForwardOnlyStream();
         codec.Encode(source, output);
         byte[] tiff = output.ToArray();
+        Assert.Equal(Encode(codec, source), tiff); // a seekable output gets the same bytes
 
         int[] stripsPerPage = AssertValidLayout(tiff, source.PageCount);
         if (compression == TiffCompression.CcittGroup4)
@@ -68,19 +69,6 @@ public sealed class TiffForwardOnlyEncoderTests
 
             AssertSameImage(expected, decoded.Pages[i].RenderToRaster());
         }
-    }
-
-    [Theory]
-    [MemberData(nameof(AllCompressions))]
-    public void Seekable_And_Non_Seekable_Outputs_Get_The_Same_Bytes(TiffCompression compression)
-    {
-        var codec = new TiffCodec(compression: compression);
-        Document source = MultiPageDocument();
-
-        using var forwardOnly = new StrictForwardOnlyStream();
-        codec.Encode(source, forwardOnly);
-
-        Assert.Equal(Encode(codec, source), forwardOnly.ToArray());
     }
 
     [Trait("Category", "Timing")] // GC- or scheduling-sensitive; filter with --filter "Category!=Timing" on noisy machines

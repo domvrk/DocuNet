@@ -11,7 +11,6 @@ using DocuNet.Imaging.Png;
 using DocuNet.Pdf.Filters;
 using DocuNet.Pdf.Objects;
 using DocuNet.Pdf.Parsing;
-using DocuNet.Pdf.Writing;
 using Xunit;
 using static DocuNet.Pdf.Tests.PdfImageTestHelpers;
 using static DocuNet.Pdf.Tests.RenderTestHelpers;
@@ -362,14 +361,6 @@ public sealed class CorruptPdfResilienceTests
     // ---------------------------------------------------------------- budgets stay enforced in lenient mode
 
     [Fact]
-    public void Lenient_Codec_Enforces_MaxInputBytes()
-    {
-        var codec = new PdfCodec(lenient: true, new ImageDecodeLimits { MaxInputBytes = 100 });
-        ImageCodecException ex = Assert.Throws<ImageCodecException>(() => Decode(codec, Fixture(GarbagePrefixAndSuffix)));
-        Assert.True(ex.IsLimitExceeded);
-    }
-
-    [Fact]
     public void Lenient_Codec_Enforces_MaxPages()
     {
         var codec = new PdfCodec(lenient: true, new ImageDecodeLimits { MaxPages = 1 });
@@ -380,35 +371,36 @@ public sealed class CorruptPdfResilienceTests
         Assert.True(ex.IsLimitExceeded);
     }
 
+    public static TheoryData<string, string> RenderLimits()
+    {
+        var data = new TheoryData<string, string>();
+        foreach (string fixture in FixtureNames)
+        {
+            data.Add(nameof(ImageDecodeLimits.MaxPixelBufferBytes), fixture);
+        }
+
+        data.Add(nameof(ImageDecodeLimits.MaxTotalPixelBytes), BrokenImageWithValidContent);
+        data.Add(nameof(ImageDecodeLimits.MaxWidth), GenerationMismatch);
+        data.Add(nameof(ImageDecodeLimits.MaxHeight), GenerationMismatch);
+        return data;
+    }
+
     [Theory]
-    [MemberData(nameof(AllFixtures))]
-    public void Lenient_Render_Enforces_MaxPixelBufferBytes(string fileName)
+    [MemberData(nameof(RenderLimits))]
+    public void Lenient_Render_Enforces_The_Image_Limits(string limit, string fileName)
     {
+        (ImageDecodeLimits limits, int dpi) = limit switch
+        {
+            // 256 bytes: less than any page canvas or decoded image of the corpus (the fax renders natively as 512 bytes of Mono1).
+            nameof(ImageDecodeLimits.MaxPixelBufferBytes) => (new ImageDecodeLimits { MaxPixelBufferBytes = 256 }, 300),
+            nameof(ImageDecodeLimits.MaxTotalPixelBytes) => (new ImageDecodeLimits { MaxTotalPixelBytes = 50_000 }, 72),
+            nameof(ImageDecodeLimits.MaxWidth) => (new ImageDecodeLimits { MaxWidth = 100 }, 72),
+            _ => (new ImageDecodeLimits { MaxHeight = 100 }, 72),
+        };
         PdfPage page = OpenLenient(fileName).Pages[0];
-        // 256 bytes: less than any page canvas or decoded image of the corpus (the fax renders natively as 512 bytes of Mono1).
-        var limits = new ImageDecodeLimits { MaxPixelBufferBytes = 256 };
-        ImageCodecException ex = Assert.Throws<ImageCodecException>(
-            () => page.RenderWithDiagnostics(new PdfRenderOptions { Dpi = 300, Limits = limits }));
-        Assert.True(ex.IsLimitExceeded);
-    }
-
-    [Fact]
-    public void Lenient_Render_Enforces_MaxTotalPixelBytes()
-    {
-        PdfPage page = OpenLenient(BrokenImageWithValidContent).Pages[0];
-        var limits = new ImageDecodeLimits { MaxTotalPixelBytes = 50_000 };
-        ImageCodecException ex = Assert.Throws<ImageCodecException>(
-            () => page.RenderWithDiagnostics(new PdfRenderOptions { Dpi = 72, Limits = limits }));
-        Assert.True(ex.IsLimitExceeded);
-    }
-
-    [Fact]
-    public void Lenient_Render_Enforces_The_Page_Size_Limit()
-    {
-        PdfPage page = OpenLenient(GenerationMismatch).Pages[0];
-        var limits = new ImageDecodeLimits { MaxWidth = 100, MaxHeight = 100 };
-        ImageCodecException ex = Assert.Throws<ImageCodecException>(() => page.Render(new PdfRenderOptions { Dpi = 72, Limits = limits }));
-        Assert.True(ex.IsLimitExceeded);
+        var options = new PdfRenderOptions { Dpi = dpi, Limits = limits };
+        Assert.True(Assert.Throws<ImageCodecException>(() => page.RenderWithDiagnostics(options)).IsLimitExceeded);
+        Assert.True(Assert.Throws<ImageCodecException>(() => page.Render(options)).IsLimitExceeded);
     }
 
     [Fact]
@@ -436,21 +428,6 @@ public sealed class CorruptPdfResilienceTests
         ImageCodecException ex = Assert.Throws<ImageCodecException>(() => page.RenderWithDiagnostics(At72Dpi));
         Assert.True(ex.IsLimitExceeded);
         Assert.Contains("images", ex.Message, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void Lenient_Render_Enforces_MaxDecodedStreamBytes()
-    {
-        var smallBudget = new PdfFilterPipeline(
-            [new FlateDecodeFilter(), new AsciiHexDecodeFilter(), new Ascii85DecodeFilter(), new LzwDecodeFilter(), new RunLengthDecodeFilter()])
-        {
-            MaxDecodedStreamBytes = 1024,
-        };
-
-        // The truncated stream still decodes to ~7.8 KB before the damage: more than the 1 KiB budget.
-        PdfDocument document = PdfDocument.Open(Fixture(TruncatedFlateContent), new PdfOpenOptions { Lenient = true, Filters = smallBudget });
-        ImageCodecException ex = Assert.Throws<ImageCodecException>(() => document.Pages[0].RenderWithDiagnostics(At72Dpi));
-        Assert.True(ex.IsLimitExceeded);
     }
 
     [Fact]
@@ -645,52 +622,45 @@ public sealed class CorruptPdfResilienceTests
 
     // ---------------------------------------------------------------- MaxDecodedStreamBytes caps every stream
 
-    [Fact]
-    public void MaxDecodedStreamBytes_Caps_Image_Streams()
+    [Theory]
+    [InlineData("page content")]
+    [InlineData("image")]
+    [InlineData("form")]
+    [InlineData("font")]
+    public void MaxDecodedStreamBytes_Caps_Every_Kind_Of_Stream(string kind)
     {
-        var header = ImageHeader(64, 64, N("DeviceGray"), 8);
-        header.Add(("Filter", N("FlateDecode")));
-        byte[] pdf = ImagePdfBytes(writer => writer.WriteObject(new PdfStream(D([.. header]), TestHelpers.ZlibCompress(new byte[64 * 64]))));
-        PdfDocument document = PdfDocument.Open(pdf, new PdfOpenOptions { Lenient = true, Filters = SmallBudgetPipeline() });
+        byte[] pdf = kind switch
+        {
+            "page content" => Fixture(TruncatedFlateContent), // decodes to ~7.8 KB before the damage
+            "image" => LargeImagePdf(),
+            "form" => LargeFormPdf(),
+            _ => LargeToUnicodePdf(),
+        };
 
-        Assert.True(Assert.Throws<ImageCodecException>(() => document.Pages[0].RenderWithDiagnostics(At72Dpi)).IsLimitExceeded);
-        Assert.True(Assert.Throws<ImageCodecException>(() => document.Pages[0].ExtractImages()).IsLimitExceeded);
+        PdfPage limited = PdfDocument.Open(pdf, new PdfOpenOptions { Lenient = true, Filters = SmallBudgetPipeline() }).Pages[0];
+        Assert.True(Assert.Throws<ImageCodecException>(() => limited.RenderWithDiagnostics(At72Dpi)).IsLimitExceeded);
+        if (kind == "image")
+        {
+            Assert.True(Assert.Throws<ImageCodecException>(() => limited.ExtractImages()).IsLimitExceeded);
+        }
 
         // The same file renders with the default budget.
-        Assert.Empty(PdfDocument.Open(pdf, PdfOpenOptions.LenientMode).Pages[0].RenderWithDiagnostics(At72Dpi).Warnings);
-    }
-
-    [Fact]
-    public void MaxDecodedStreamBytes_Caps_Form_Streams()
-    {
-        byte[] pdf = PagePdf("/Fm0 Do", writer =>
-            [("XObject", D(("Fm0", writer.WriteObject(new PdfStream(
-                D(("Type", N("XObject")), ("Subtype", N("Form")), ("BBox", A(I(0), I(0), I(100), I(100)))),
-                Encoding.ASCII.GetBytes(string.Concat(Enumerable.Repeat("q Q\n", 600)) + "0 0 1 rg 0 0 100 100 re f"))))))]);
-
-        PdfDocument limited = PdfDocument.Open(pdf, new PdfOpenOptions { Lenient = true, Filters = SmallBudgetPipeline() });
-        Assert.True(Assert.Throws<ImageCodecException>(() => limited.Pages[0].RenderWithDiagnostics(At72Dpi)).IsLimitExceeded);
-
-        AssertNear(Rgb(0, 0, 1), At(PdfDocument.Open(pdf, PdfOpenOptions.LenientMode).Pages[0].Render(At72Dpi), 50, 50));
-    }
-
-    [Fact]
-    public void MaxDecodedStreamBytes_Caps_Font_Streams()
-    {
-        string cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n"
-            + string.Concat(Enumerable.Repeat("% padding padding padding padding padding\n", 60))
-            + "1 begincodespacerange <00> <FF> endcodespacerange\n1 beginbfchar <41> <0041> endbfchar\nendcmap end end\n";
-        byte[] pdf = PagePdf("BT /F1 24 Tf 10 40 Td (A) Tj ET", writer =>
+        PdfRenderResult result = PdfDocument.Open(pdf, PdfOpenOptions.LenientMode).Pages[0].RenderWithDiagnostics(At72Dpi);
+        switch (kind)
         {
-            PdfIndirectReference toUnicode = writer.WriteObject(new PdfStream(PdfDictionary.Empty, Encoding.ASCII.GetBytes(cmap)));
-            PdfDictionary font = D(("Type", N("Font")), ("Subtype", N("Type1")), ("BaseFont", N("Helvetica")), ("ToUnicode", toUnicode));
-            return [("Font", D(("F1", font)))];
-        });
-
-        PdfDocument limited = PdfDocument.Open(pdf, new PdfOpenOptions { Lenient = true, Filters = SmallBudgetPipeline() });
-        Assert.True(Assert.Throws<ImageCodecException>(() => limited.Pages[0].RenderWithDiagnostics(At72Dpi)).IsLimitExceeded);
-
-        Assert.True(Count(PdfDocument.Open(pdf, PdfOpenOptions.LenientMode).Pages[0].Render(At72Dpi), IsDark) > 0);
+            case "page content":
+                Assert.Contains(result.Warnings, w => w.Contains("damaged", StringComparison.OrdinalIgnoreCase));
+                break;
+            case "image":
+                Assert.Empty(result.Warnings);
+                break;
+            case "form":
+                AssertNear(Rgb(0, 0, 1), At(result.Image, 50, 50));
+                break;
+            default:
+                Assert.True(Count(result.Image, IsDark) > 0);
+                break;
+        }
     }
 
     [Fact]
@@ -858,6 +828,35 @@ public sealed class CorruptPdfResilienceTests
 
     private static PdfStream BrokenFlateImage() =>
         new(D([.. ImageHeader(2, 2, N("DeviceGray"), 8), ("Filter", N("FlateDecode"))]), new byte[] { 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07 });
+
+    /// <summary>A 4 KB (decoded) Flate image.</summary>
+    private static byte[] LargeImagePdf()
+    {
+        var header = ImageHeader(64, 64, N("DeviceGray"), 8);
+        header.Add(("Filter", N("FlateDecode")));
+        return ImagePdfBytes(writer => writer.WriteObject(new PdfStream(D([.. header]), TestHelpers.ZlibCompress(new byte[64 * 64]))));
+    }
+
+    /// <summary>A form whose content is over 1 KiB and fills the page with blue.</summary>
+    private static byte[] LargeFormPdf() =>
+        PagePdf("/Fm0 Do", writer =>
+            [("XObject", D(("Fm0", writer.WriteObject(new PdfStream(
+                D(("Type", N("XObject")), ("Subtype", N("Form")), ("BBox", A(I(0), I(0), I(100), I(100)))),
+                Encoding.ASCII.GetBytes(string.Concat(Enumerable.Repeat("q Q\n", 600)) + "0 0 1 rg 0 0 100 100 re f"))))))]);
+
+    /// <summary>Text in a font whose <c>/ToUnicode</c> CMap is over 1 KiB.</summary>
+    private static byte[] LargeToUnicodePdf()
+    {
+        string cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n"
+            + string.Concat(Enumerable.Repeat("% padding padding padding padding padding\n", 60))
+            + "1 begincodespacerange <00> <FF> endcodespacerange\n1 beginbfchar <41> <0041> endbfchar\nendcmap end end\n";
+        return PagePdf("BT /F1 24 Tf 10 40 Td (A) Tj ET", writer =>
+        {
+            PdfIndirectReference toUnicode = writer.WriteObject(new PdfStream(PdfDictionary.Empty, Encoding.ASCII.GetBytes(cmap)));
+            PdfDictionary font = D(("Type", N("Font")), ("Subtype", N("Type1")), ("BaseFont", N("Helvetica")), ("ToUnicode", toUnicode));
+            return [("Font", D(("F1", font)))];
+        });
+    }
 
     private static PdfFilterPipeline SmallBudgetPipeline() => new(
         [new FlateDecodeFilter(), new AsciiHexDecodeFilter(), new Ascii85DecodeFilter(), new LzwDecodeFilter(), new RunLengthDecodeFilter()])

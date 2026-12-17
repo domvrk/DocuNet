@@ -8,8 +8,11 @@ using static DocuNet.Imaging.Tests.TestImages;
 
 namespace DocuNet.Imaging.Tests;
 
-/// <summary>TIFF <c>Compression</c> 2 (CCITT Modified Huffman RLE) and 3 (CCITT Group 3, T.4 1D and 2D).</summary>
-public sealed class TiffCcittGroup3Tests
+/// <summary>
+/// TIFF <c>Compression</c> 2 (CCITT Modified Huffman RLE), 3 (CCITT Group 3, T.4 1D and 2D) and 4 (CCITT Group 4, T.6).
+/// Further Group 4 files (a GDI+ sample, corrupt strips, a fax round trip) are covered by <see cref="TiffCodecTests"/>.
+/// </summary>
+public sealed class TiffCcittTests
 {
     private const ushort Short = 3;
     private const ushort Long = 4;
@@ -24,6 +27,10 @@ public sealed class TiffCcittGroup3Tests
     [InlineData(TiffCompression.CcittRle, PixelFormat.Mono1)]
     [InlineData(TiffCompression.CcittRle, PixelFormat.Gray8)]
     [InlineData(TiffCompression.CcittRle, PixelFormat.Rgb24)]
+    [InlineData(TiffCompression.CcittGroup4, PixelFormat.Mono1)]
+    [InlineData(TiffCompression.CcittGroup4, PixelFormat.Gray8)]
+    [InlineData(TiffCompression.CcittGroup4, PixelFormat.Rgb24)]
+    [InlineData(TiffCompression.CcittGroup4, PixelFormat.Rgba32)]
     public void Encoder_Writes_WhiteIsZero_Fax_Pages_That_Decode_Back(TiffCompression compression, PixelFormat format)
     {
         RasterImage source = Pattern(45, 23, format, 300, 200);
@@ -33,7 +40,7 @@ public sealed class TiffCcittGroup3Tests
         Assert.Equal(0u, ReadTag(tiff, 262)); // WhiteIsZero
         Assert.Equal(1u, ReadTag(tiff, 258));
         Assert.Equal(compression == TiffCompression.CcittGroup3 ? 0u : null, ReadTag(tiff, 292)); // T4Options
-        Assert.Null(ReadTag(tiff, 293));
+        Assert.Equal(compression == TiffCompression.CcittGroup4 ? 0u : null, ReadTag(tiff, 293)); // T6Options
 
         RasterImage decoded = DecodeSingle(_codec, tiff);
         AssertSameImage(source.ConvertTo(PixelFormat.Mono1), decoded);
@@ -63,28 +70,20 @@ public sealed class TiffCcittGroup3Tests
     [InlineData(3, 1, 0, 1, 30)] // T.4 2D
     [InlineData(3, 5, 1, 2, 7)] // T.4 2D with fill bits, BlackIsZero, FillOrder 2
     [InlineData(3, 1, 1, 1, 4)] // T.4 2D, several strips
-    public void Decodes_Independently_Written_Group3_Files(int compression, int t4Options, int photometric, int fillOrder, int rowsPerStrip)
+    [InlineData(4, 0, 0, 1, 30)] // T.6 (Group 4), WhiteIsZero
+    [InlineData(4, 0, 1, 1, 30)] // T.6, BlackIsZero
+    [InlineData(4, 0, 0, 2, 30)] // T.6, FillOrder 2
+    [InlineData(4, 0, 1, 2, 7)] // T.6, BlackIsZero, FillOrder 2, several strips
+    [InlineData(4, 0, 0, 1, 5)] // T.6, several strips, each an independent stream
+    [InlineData(4, 0, 0, 1, 1)] // T.6, one-row strips
+    [InlineData(4, 0, 1, 1, 1)]
+    [InlineData(4, 0, 0, 2, 1)]
+    public void Decodes_Independently_Written_Ccitt_Files(int compression, int t4Options, int photometric, int fillOrder, int rowsPerStrip)
     {
         const int Width = 61;
         const int Height = 30;
         RasterImage image = Pattern(Width, Height, PixelFormat.Mono1);
         int stride = image.Stride;
-
-        CcittGroup3Mode mode = (compression, t4Options & 1) switch
-        {
-            (2, _) => CcittGroup3Mode.ModifiedHuffman,
-            (_, 1) => CcittGroup3Mode.TwoDimensional,
-            _ => CcittGroup3Mode.OneDimensional,
-        };
-
-        var options = new CcittGroup3Options
-        {
-            Mode = mode,
-            K = 3,
-            FillBitsBeforeEol = (t4Options & 4) != 0,
-            BlackIs1 = true, // raw TIFF samples: the code's white is sample 0
-            ReverseBitOrder = fillOrder == 2,
-        };
 
         var strips = new List<byte[]>();
         for (int first = 0; first < Height; first += rowsPerStrip)
@@ -96,7 +95,7 @@ public sealed class TiffCcittGroup3Tests
                 samples = [.. samples.Select(b => (byte)~b)]; // WhiteIsZero: sample 0 displays white
             }
 
-            strips.Add(CcittGroup3.Encode(samples, Width, rows, options));
+            strips.Add(EncodeStrip(samples, Width, rows, compression, t4Options, fillOrder));
         }
 
         var page = new TiffTestPage { Strips = strips }
@@ -105,6 +104,10 @@ public sealed class TiffCcittGroup3Tests
         if (compression == 3)
         {
             page.Field(292, Long, (uint)t4Options);
+        }
+        else if (compression == 4)
+        {
+            page.Field(293, Long, 0);
         }
 
         foreach (bool bigEndian in new[] { false, true })
@@ -241,29 +244,30 @@ public sealed class TiffCcittGroup3Tests
     }
 
     [Theory]
-    [InlineData(0, 1, 0)] // WhiteIsZero: the missing rows are 0 samples
-    [InlineData(1, 1, 0)] // BlackIsZero: the missing rows are 1 samples
-    [InlineData(0, 2, 1)] // FillOrder 2, 2D
-    [InlineData(1, 2, 5)] // 2D with fill bits
-    public void A_Group3_Strip_Ending_With_An_Early_Rtc_Is_Filled_With_White(int photometric, int fillOrder, int t4Options)
+    [InlineData(3, 0, 1, 0)] // WhiteIsZero: the missing rows are 0 samples
+    [InlineData(3, 1, 1, 0)] // BlackIsZero: the missing rows are 1 samples
+    [InlineData(3, 0, 2, 1)] // FillOrder 2, 2D
+    [InlineData(3, 1, 2, 5)] // 2D with fill bits
+    [InlineData(4, 0, 1, 0)] // Group 4: EOFB instead of RTC
+    [InlineData(4, 1, 1, 0)]
+    [InlineData(4, 0, 2, 0)]
+    [InlineData(4, 1, 2, 0)]
+    public void A_Ccitt_Strip_Ending_With_An_Early_End_Of_Block_Is_Filled_With_White(int compression, int photometric, int fillOrder, int t4Options)
     {
         const int Width = 21;
         RasterImage top = Pattern(Width, 2, PixelFormat.Mono1);
         RasterImage bottom = Pattern(Width, 5, PixelFormat.Mono1);
-        var options = new CcittGroup3Options
-        {
-            Mode = (t4Options & 1) != 0 ? CcittGroup3Mode.TwoDimensional : CcittGroup3Mode.OneDimensional,
-            FillBitsBeforeEol = (t4Options & 4) != 0,
-            BlackIs1 = true,
-            ReverseBitOrder = fillOrder == 2,
-        };
 
-        // Two 5-row strips; the first holds only two coded rows and then RTC, the second is complete.
-        byte[] shortStrip = CcittGroup3.Encode(Samples(top, photometric), Width, 2, options);
-        byte[] fullStrip = CcittGroup3.Encode(Samples(bottom, photometric), Width, 5, options);
+        // Two 5-row strips; the first holds only two coded rows and then RTC or EOFB, the second is complete.
+        byte[] shortStrip = EncodeStrip(Samples(top, photometric), Width, 2, compression, t4Options, fillOrder);
+        byte[] fullStrip = EncodeStrip(Samples(bottom, photometric), Width, 5, compression, t4Options, fillOrder);
         var page = new TiffTestPage { Strips = [shortStrip, fullStrip] }
-            .Field(256, Long, Width).Field(257, Long, 10).Field(258, Short, 1).Field(259, Short, 3)
-            .Field(262, Short, (uint)photometric).Field(266, Short, (uint)fillOrder).Field(278, Long, 5).Field(292, Long, (uint)t4Options);
+            .Field(256, Long, Width).Field(257, Long, 10).Field(258, Short, 1).Field(259, Short, (uint)compression)
+            .Field(262, Short, (uint)photometric).Field(266, Short, (uint)fillOrder).Field(278, Long, 5);
+        if (compression == 3)
+        {
+            page.Field(292, Long, (uint)t4Options);
+        }
 
         RasterImage decoded = DecodeSingle(_codec, TiffTestWriter.Write(false, page));
         for (int y = 0; y < 10; y++)
@@ -338,6 +342,29 @@ public sealed class TiffCcittGroup3Tests
         }
 
         return (byte)result;
+    }
+
+    /// <summary>Encodes raw TIFF samples (the code's white is sample 0) as one strip of <c>Compression</c> 2, 3 or 4.</summary>
+    private static byte[] EncodeStrip(byte[] samples, int width, int rows, int compression, int t4Options, int fillOrder)
+    {
+        if (compression == 4)
+        {
+            return CcittGroup4.Encode(samples, width, rows, new CcittGroup4Options { BlackIs1 = true, ReverseBitOrder = fillOrder == 2 });
+        }
+
+        return CcittGroup3.Encode(samples, width, rows, new CcittGroup3Options
+        {
+            Mode = (compression, t4Options & 1) switch
+            {
+                (2, _) => CcittGroup3Mode.ModifiedHuffman,
+                (_, 1) => CcittGroup3Mode.TwoDimensional,
+                _ => CcittGroup3Mode.OneDimensional,
+            },
+            K = 3,
+            FillBitsBeforeEol = (t4Options & 4) != 0,
+            BlackIs1 = true,
+            ReverseBitOrder = fillOrder == 2,
+        });
     }
 
     /// <summary>The TIFF samples of a Mono1 image: inverted for WhiteIsZero (photometric 0), as-is for BlackIsZero.</summary>

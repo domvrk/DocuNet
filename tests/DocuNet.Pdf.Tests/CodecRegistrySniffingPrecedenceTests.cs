@@ -17,32 +17,27 @@ public sealed class CodecRegistrySniffingPrecedenceTests
 {
     private static readonly uint[] CrcTable = BuildCrcTable();
 
-    [Fact]
-    public void Png_With_Pdf_Marker_In_Text_Chunk_Is_Detected_As_Png_When_Pdf_Is_Registered_First()
+    [Theory]
+    [InlineData(DocumentFormat.Png, false)]
+    [InlineData(DocumentFormat.Png, true)]
+    [InlineData(DocumentFormat.Jpeg, false)]
+    [InlineData(DocumentFormat.Jpeg, true)]
+    public async Task An_Image_With_A_Pdf_Marker_In_Its_Header_Is_Not_Taken_For_A_Pdf_When_Pdf_Is_Registered_First(DocumentFormat format, bool asynchronous)
     {
-        byte[] png = BuildPngWithPdfMarker();
-        CodecRegistry registry = PdfFirstRegistry();
+        bool png = format == DocumentFormat.Png;
+        byte[] data = png ? BuildPngWithPdfMarker() : BuildJpegWithEarlyPdfMarker();
+        CodecRegistry registry = new CodecRegistry().Register(new PdfCodec()).Register(png ? new PngCodec() : new JpegCodec());
 
-        Assert.Equal(DocumentFormat.Png, registry.DetectFormat(png));
+        Assert.Equal(format, registry.DetectFormat(data));
 
-        using Document document = registry.Decode(new MemoryStream(png));
-        Assert.Equal(DocumentFormat.Png, document.SourceFormat);
+        using Document document = asynchronous ? await registry.DecodeAsync(new MemoryStream(data)) : Decode(registry, data);
+        Assert.Equal(format, document.SourceFormat);
         RasterImage decoded = Assert.Single(document.Pages).RenderToRaster();
-        Assert.Equal(new RgbaColor(10, 200, 30, 255), decoded.GetPixel(1, 2));
+        if (png)
+        {
+            Assert.Equal(new RgbaColor(10, 200, 30, 255), decoded.GetPixel(1, 2));
+        }
     }
-
-    [Fact]
-    public async Task Png_With_Pdf_Marker_In_Text_Chunk_Decodes_Async_As_Png_When_Pdf_Is_Registered_First()
-    {
-        byte[] png = BuildPngWithPdfMarker();
-
-        using Document document = await PdfFirstRegistry().DecodeAsync(new MemoryStream(png));
-        Assert.Equal(DocumentFormat.Png, document.SourceFormat);
-        RasterImage decoded = Assert.Single(document.Pages).RenderToRaster();
-        Assert.Equal(new RgbaColor(10, 200, 30, 255), decoded.GetPixel(1, 2));
-    }
-
-    private static CodecRegistry PdfFirstRegistry() => new CodecRegistry().Register(new PdfCodec()).Register(new PngCodec());
 
     /// <summary>A valid PNG whose <c>tEXt</c> chunk carries <c>%PDF-1.7</c> well inside the 1 KiB sniffed header.</summary>
     private static byte[] BuildPngWithPdfMarker()
@@ -55,30 +50,6 @@ public sealed class CodecRegistrySniffingPrecedenceTests
         // Precondition: on its own, the PDF codec would claim this header.
         Assert.True(new PdfCodec().CanDecode(png.AsSpan(0, Math.Min(1024, png.Length))));
         return png;
-    }
-
-    [Fact]
-    public void Jpeg_With_Pdf_Marker_In_First_16_Bytes_Is_Detected_As_Jpeg_When_Pdf_Is_Registered_First()
-    {
-        byte[] jpeg = BuildJpegWithEarlyPdfMarker();
-        CodecRegistry registry = new CodecRegistry().Register(new PdfCodec()).Register(new JpegCodec());
-
-        Assert.Equal(DocumentFormat.Jpeg, registry.DetectFormat(jpeg));
-
-        using Document document = registry.Decode(new MemoryStream(jpeg));
-        Assert.Equal(DocumentFormat.Jpeg, document.SourceFormat);
-        Assert.Single(document.Pages).RenderToRaster();
-    }
-
-    [Fact]
-    public async Task Jpeg_With_Pdf_Marker_In_First_16_Bytes_Decodes_Async_As_Jpeg_When_Pdf_Is_Registered_First()
-    {
-        byte[] jpeg = BuildJpegWithEarlyPdfMarker();
-        CodecRegistry registry = new CodecRegistry().Register(new PdfCodec()).Register(new JpegCodec());
-
-        using Document document = await registry.DecodeAsync(new MemoryStream(jpeg));
-        Assert.Equal(DocumentFormat.Jpeg, document.SourceFormat);
-        Assert.Single(document.Pages).RenderToRaster();
     }
 
     /// <summary>A valid JPEG whose COM segment places <c>%PDF-1.7</c> at byte 6 (inside the first 16 bytes).</summary>
@@ -103,6 +74,8 @@ public sealed class CodecRegistrySniffingPrecedenceTests
         Assert.True(new PdfCodec().CanDecode(jpeg.AsSpan(0, 16)));
         return jpeg;
     }
+
+    private static Document Decode(CodecRegistry registry, byte[] data) => registry.Decode(new MemoryStream(data));
 
     private static byte[] Encode(RasterImage image)
     {

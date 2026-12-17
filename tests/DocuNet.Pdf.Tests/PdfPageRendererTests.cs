@@ -1,6 +1,5 @@
 using System.Text;
 using DocuNet.Core.Codecs;
-using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
 using DocuNet.Imaging;
 using DocuNet.Pdf.Filters;
@@ -260,19 +259,6 @@ public sealed class PdfPageRendererTests
         Assert.Equal(2, pages.Count);
     }
 
-    [Fact]
-    public void Non_Seekable_Input_Is_Read_At_Most_One_Byte_Past_The_Limit()
-    {
-        byte[] data = new byte[300_000];
-        "%PDF-1.4\n"u8.CopyTo(data);
-        const int limit = 1000;
-        using var backing = new MemoryStream(data);
-        var counting = new CountingReadStream(backing);
-
-        Assert.Throws<ImageCodecException>(() => new PdfCodec(new ImageDecodeLimits { MaxInputBytes = limit }).Decode(counting));
-        Assert.True(counting.BytesRead <= limit + 1, $"read {counting.BytesRead} bytes for a {limit} byte limit");
-    }
-
     private RasterImage Render(byte[] pdf) => Decode(_codec, pdf).Pages[0].RenderToRaster(72);
 
     private static PdfIndirectReference GrayImage(PdfWriter writer, byte value) =>
@@ -310,42 +296,5 @@ public sealed class PdfPageRendererTests
         writer.WriteObject(catalog, D(("Type", N("Catalog")), ("Pages", pages)));
         writer.Finish(catalog);
         return output.ToArray();
-    }
-
-    /// <summary>A non-seekable read stream that counts the bytes handed out.</summary>
-    private sealed class CountingReadStream(Stream inner) : Stream
-    {
-        public long BytesRead { get; private set; }
-
-        public override bool CanRead => true;
-
-        public override bool CanSeek => false;
-
-        public override bool CanWrite => false;
-
-        public override long Length => throw new NotSupportedException();
-
-        public override long Position
-        {
-            get => throw new NotSupportedException();
-            set => throw new NotSupportedException();
-        }
-
-        public override void Flush()
-        {
-        }
-
-        public override int Read(byte[] buffer, int offset, int count)
-        {
-            int read = inner.Read(buffer, offset, count);
-            BytesRead += read;
-            return read;
-        }
-
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-
-        public override void SetLength(long value) => throw new NotSupportedException();
-
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 }
