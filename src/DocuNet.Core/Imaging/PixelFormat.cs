@@ -45,7 +45,7 @@ public static class PixelFormatExtensions
             PixelFormat.Rgba32 => checked(width * 4),
             PixelFormat.Rgb24 => checked(width * 3),
             PixelFormat.Gray8 => width,
-            PixelFormat.Mono1 => (width + 7) / 8,
+            PixelFormat.Mono1 => ((width - 1) / 8) + 1, // ceil(width / 8) without overflowing near int.MaxValue
             _ => throw new ArgumentOutOfRangeException(nameof(format), format, "Unsupported pixel format.")
         };
     }

@@ -6,7 +6,7 @@ namespace DocuNet.Core.Imaging;
 /// Canonical in-memory raster image buffer shared across all DocuNet codecs and renderers.
 /// Origin (0, 0) is the top-left pixel. Rows are stored contiguously in <see cref="Data"/>.
 /// </summary>
-public sealed class RasterImage
+public sealed partial class RasterImage
 {
     private readonly byte[] _pixels;
 
@@ -287,7 +287,7 @@ public sealed class RasterImage
         return result;
     }
 
-    private static void ConvertScanline(
+    internal static void ConvertScanline(
         ReadOnlySpan<byte> src,
         PixelFormat srcFormat,
         Span<byte> dst,

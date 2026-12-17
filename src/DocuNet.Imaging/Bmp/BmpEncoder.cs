@@ -6,7 +6,7 @@ namespace DocuNet.Imaging.Bmp;
 /// <summary>
 /// Writes one raster as a bottom-up Windows bitmap: a 40-byte <c>BITMAPINFOHEADER</c> for opaque formats, and for
 /// <c>Rgba32</c> a 108-byte <c>BITMAPV4HEADER</c> with <c>BI_BITFIELDS</c> BGRA masks and the sRGB color space, so
-/// that every standard reader (including GDI+) keeps the alpha channel, fully transparent pixels included.
+/// that standard readers keep the alpha channel, fully transparent pixels included.
 /// </summary>
 internal static class BmpEncoder
 {

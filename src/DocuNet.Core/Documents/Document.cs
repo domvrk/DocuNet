@@ -109,6 +109,62 @@ public sealed class Document : IDisposable
         return new Document(pages, SourceFormat, backingResource: null);
     }
 
+    /// <summary>
+    /// Returns a new document in which every page's image is passed through <paramref name="transform"/>, such as
+    /// <c>document.Transform(image =&gt; image.Trim().Resize(0.5))</c>.
+    /// </summary>
+    /// <remarks>
+    /// Pages are transformed with <see cref="DocumentPage.Transform"/>: raster pages are transformed now, lazily
+    /// decoded pages stay lazy and are transformed one at a time as they are rendered (for example while the result is
+    /// encoded). The result keeps <see cref="SourceFormat"/> but does not take over this document's backing resource:
+    /// when this document owns one (a lazily decoded PDF or TIFF), keep this document undisposed for as long as the
+    /// transformed document's lazy pages are rendered. Disposing the transformed document does not release it.
+    /// </remarks>
+    /// <param name="transform">The image transform; must not return null.</param>
+    /// <returns>The transformed document.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="transform"/> is null.</exception>
+    /// <exception cref="InvalidOperationException"><paramref name="transform"/> returned null for a raster page.</exception>
+    public Document Transform(Func<RasterImage, RasterImage> transform)
+    {
+        ArgumentNullException.ThrowIfNull(transform);
+
+        var pages = new List<DocumentPage>(_pages.Count);
+        foreach (DocumentPage page in _pages)
+        {
+            pages.Add(page.Transform(transform));
+        }
+
+        return new Document(pages, SourceFormat, backingResource: null);
+    }
+
+    /// <summary>
+    /// Returns a new document in which only the page at <paramref name="pageIndex"/> is passed through
+    /// <paramref name="transform"/>.
+    /// </summary>
+    /// <remarks>
+    /// The other pages are kept as they are (the same <see cref="DocumentPage"/> instances). The transformed page
+    /// follows <see cref="DocumentPage.Transform"/>. The result keeps <see cref="SourceFormat"/> but does not take over
+    /// this document's backing resource: when this document owns one (a lazily decoded PDF or TIFF), keep this document
+    /// undisposed for as long as the new document's lazy pages are rendered. Disposing the new document does not
+    /// release it.
+    /// </remarks>
+    /// <param name="pageIndex">The 0-based index of the page to transform.</param>
+    /// <param name="transform">The image transform; must not return null.</param>
+    /// <returns>The new document.</returns>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="pageIndex"/> is outside <c>0 .. PageCount - 1</c>.</exception>
+    /// <exception cref="ArgumentNullException"><paramref name="transform"/> is null.</exception>
+    /// <exception cref="InvalidOperationException"><paramref name="transform"/> returned null for a raster page.</exception>
+    public Document TransformPage(int pageIndex, Func<RasterImage, RasterImage> transform)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(pageIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(pageIndex, _pages.Count);
+        ArgumentNullException.ThrowIfNull(transform);
+
+        var pages = new List<DocumentPage>(_pages);
+        pages[pageIndex] = _pages[pageIndex].Transform(transform);
+        return new Document(pages, SourceFormat, backingResource: null);
+    }
+
     /// <summary>Releases the owned backing resource, if any. Safe to call more than once and from several threads.</summary>
     /// <remarks>
     /// Concurrent callers are serialised: every call returns only once the resource has been released (which may wait

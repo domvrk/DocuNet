@@ -123,6 +123,40 @@ await registry.RotatePageAsync(request.Body, response.Body, pageIndex: 2, Rotati
 The output is encoded by the codec registered for the input's format, so register e.g.
 `new TiffCodec(compression: TiffCompression.CcittGroup4)` to keep fax TIFFs bilevel-compressed.
 
+### Resize, Crop, Trim & Transform Images
+
+`RasterImage` has operations that each return a new image (keeping format, DPI and ICC profile
+unless the operation changes them), so they chain:
+
+```csharp
+using DocuNet.Core.Imaging;
+
+RasterImage thumbnail = scan
+    .Trim(fuzzPercent: 5)                          // remove the uniform border within 5% color tolerance
+    .Crop(0, 0, 1200, 900)                         // extract a 1200x900 region from (0, 0)
+    .ResizeToFit(400, 400, ResizeFilter.Lanczos3)  // fit inside 400x400 (aspect kept, no upscaling by default)
+    .Resample(150)                                 // rescale pixels to 150 DPI, keeping ~same physical size
+    .Strip();                                      // drop embedded metadata and ICC profile
+
+RasterImage half = photo.Resize(0.5, ResizeFilter.Bicubic);  // or Resize(width, height, filter)
+RasterImage tagged = photo.WithResolution(300);              // set 300 DPI metadata only, pixels untouched
+RasterImage fax = photo.ConvertTo(PixelFormat.Mono1, DitherMode.FloydSteinberg);
+```
+
+Filters are `NearestNeighbor`, `Bilinear`, `Bicubic` (Catmull-Rom), `Lanczos3` (default) and `Box` (area averaging);
+downscaling is anti-aliased and `Rgba32` is resampled in premultiplied alpha, so transparent edges do not halo.
+
+`Document.Transform` applies any image pipeline to every page (`TransformPage` to one). Lazily decoded PDF and TIFF
+pages stay lazy and are transformed one page at a time as they are encoded:
+
+```csharp
+using Document doc = registry.Decode(File.OpenRead("scans.tif"));
+using Document small = doc.Transform(page => page.Trim().ResizeToFit(1700, 2200).ConvertTo(PixelFormat.Mono1, DitherMode.FloydSteinberg));
+
+using var output = File.Create("scans-small.tif");
+registry.Encode(small, DocumentFormat.Tiff, output); // keep `doc` undisposed until the transformed pages are encoded
+```
+
 ### Render Pages & Extract Images from a PDF
 
 ```csharp
