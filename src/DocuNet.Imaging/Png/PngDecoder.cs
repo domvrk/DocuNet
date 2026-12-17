@@ -22,7 +22,7 @@ namespace DocuNet.Imaging.Png;
 /// sub-images one after another, each filtered independently.
 /// </para>
 /// <para>
-/// Like libpng, the decoder is strict about everything needed to reconstruct the pixels and tolerant of damaged
+/// The decoder is strict about everything needed to reconstruct the pixels and tolerant of damaged
 /// optional data: a CRC mismatch in a critical chunk (<c>IHDR</c>, <c>PLTE</c>, <c>IDAT</c>, <c>IEND</c>) rejects the
 /// file, while an ancillary chunk (lowercase first letter, e.g. <c>tRNS</c>, <c>pHYs</c>, <c>iCCP</c>, <c>tEXt</c>)
 /// with a bad CRC is discarded as if absent. A <c>tRNS</c> chunk in a gray+alpha or RGBA image (color types 4 and 6,
@@ -102,7 +102,7 @@ internal static class PngDecoder
             {
                 if (IsAncillary(typeBytes))
                 {
-                    continue; // damaged optional data (PNG §13.2, libpng's default): discard the chunk as if absent
+                    continue; // damaged optional data (PNG §13.2): discard the chunk as if absent
                 }
 
                 throw new ImageCodecException(
@@ -121,7 +121,7 @@ internal static class PngDecoder
                 case ChunkTrns:
                     if (state.Header!.Value.ColorType is 4 or 6)
                     {
-                        break; // prohibited with a full alpha channel (PNG §11.3.2.1); ignored as libpng does
+                        break; // prohibited with a full alpha channel (PNG §11.3.2.1); ignored
                     }
 
                     if (state.Palette is null && state.Header.Value.ColorType == 3)

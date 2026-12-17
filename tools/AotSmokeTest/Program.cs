@@ -79,6 +79,59 @@ Check("CCITT Group 3 fax TIFF, page-by-page PNG conversion and in-format rotatio
     Require(turned.PageCount == 2 && first.ReadOnlyData.SequenceEqual(mono.Rotate(RotationAngle.Clockwise90).ReadOnlyData), "rotated TIFF pixels differ");
 });
 
+Check("resize, crop, trim, density, strip, dither and lazy document transforms", () =>
+{
+    foreach (ResizeFilter filter in new[] { ResizeFilter.NearestNeighbor, ResizeFilter.Bilinear, ResizeFilter.Bicubic, ResizeFilter.Lanczos3, ResizeFilter.Box })
+    {
+        RasterImage resized = rgba.Resize(80, 15, filter);
+        Require(resized.Width == 80 && resized.Height == 15 && resized.Format == PixelFormat.Rgba32, $"{filter} resize gave {resized.Width}x{resized.Height}");
+    }
+
+    RasterImage fit = rgb.ResizeToFit(32, 32);
+    Require(fit.Width == 32 && fit.Height == 24, $"ResizeToFit gave {fit.Width}x{fit.Height}");
+    Require(rgb.Resize(0.5).Width == 32, "scale resize");
+
+    RasterImage framed = rgb.Crop(8, 8, 40, 30);
+    Require(framed.GetPixel(0, 0) == rgb.GetPixel(8, 8), "crop moved pixels");
+    RasterImage mono = rgb.ConvertTo(PixelFormat.Mono1).Crop(3, 1, 21, 9);
+    Require(mono.Width == 21 && (mono.GetReadOnlyRowSpan(0)[^1] & 0x07) == 0, "Mono1 crop padding");
+
+    var bordered = new RasterImage(50, 40, PixelFormat.Rgb24);
+    bordered.Data.Fill(255);
+    bordered.SetPixel(10, 5, RgbaColor.Black);
+    bordered.SetPixel(30, 25, RgbaColor.Black);
+    RasterImage trimmed = bordered.Trim(fuzzPercent: 5);
+    Require(trimmed.Width == 21 && trimmed.Height == 21, $"trim gave {trimmed.Width}x{trimmed.Height}");
+
+    RasterImage dense = rgb.WithResolution(300);
+    Require(Math.Abs(dense.DpiX - 300) < 1e-9 && dense.ReadOnlyData.SequenceEqual(rgb.ReadOnlyData), "WithResolution changed pixels");
+    RasterImage resampled = rgb.Resample(48, ResizeFilter.Bicubic);
+    Require(resampled.Width == 32 && resampled.Height == 24 && Math.Abs(resampled.DpiX - 48) < 1e-9, $"resample gave {resampled.Width}x{resampled.Height}");
+    Require(!rgb.WithIccProfile([1, 2, 3]).Strip().HasIccProfile, "strip kept the ICC profile");
+
+    var gray = new RasterImage(32, 32, PixelFormat.Gray8);
+    gray.Data.Fill(128);
+    RasterImage dithered = gray.ConvertTo(PixelFormat.Mono1, DitherMode.FloydSteinberg);
+    int white = 0;
+    for (int y = 0; y < 32; y++)
+    {
+        for (int x = 0; x < 32; x++)
+        {
+            white += dithered.GetPixel(x, y) == RgbaColor.White ? 1 : 0;
+        }
+    }
+
+    Require(white is > 480 and < 544, $"dither gave {white} white pixels of 1024");
+
+    int rendered = 0;
+    using var lazy = new Document([DocumentPage.FromRaster(rgb), DocumentPage.FromVector(64, 48, _ => { rendered++; return rgba; })]);
+    using Document transformed = lazy.Transform(image => image.Trim().ResizeToFit(20, 20).Strip());
+    Require(rendered == 0, "lazy page rendered early");
+    Require(transformed.Pages[0].RenderToRaster().Width == 20 && transformed.Pages[1].RenderToRaster().Width == 20 && rendered == 1, "Document.Transform");
+    using Document onePage = lazy.TransformPage(0, image => image.Crop(0, 0, 4, 4));
+    Require(onePage.Pages[0].RenderToRaster().Width == 4 && onePage.Pages[1] == lazy.Pages[1], "Document.TransformPage");
+});
+
 byte[] generated = [];
 Check("PdfDocumentBuilder text, vector and image pages", () =>
 {

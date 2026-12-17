@@ -461,7 +461,7 @@ public static class PdfStandardFontMetrics
         short[] widths = new short[LastCode - FirstCode + 1];
         ascii.CopyTo(widths, 0);
 
-        // 0x7F is unused in WinAnsiEncoding (but Acrobat shows it as a bullet): use the bullet width.
+        // 0x7F is unused in WinAnsiEncoding (commonly rendered as a bullet): use the bullet width.
         widths[0x7F - FirstCode] = high[0x95 - 0x80];
         high.CopyTo(widths, 0x80 - FirstCode);
 

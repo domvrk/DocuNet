@@ -112,4 +112,53 @@ public sealed class DocumentPage
             _rasterizer,
             _pendingRotation.Then(angle));
     }
+
+    /// <summary>
+    /// Returns a page whose image is this page's image passed through <paramref name="transform"/> (for example
+    /// <c>page.Transform(image =&gt; image.Trim().ResizeToFit(1024, 1024))</c>).
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A raster-backed page invokes <paramref name="transform"/> now and returns a raster-backed page over its result,
+    /// whose <see cref="WidthPoints"/> and <see cref="HeightPoints"/> come from that result.
+    /// </para>
+    /// <para>
+    /// A vector page stays lazy: nothing is rendered now, and every <see cref="RenderToRaster"/> call renders this page
+    /// (including any pending <see cref="Rotate(RotationAngle)"/>, which is applied first) and then invokes
+    /// <paramref name="transform"/> on the result, so a multi-page document is still processed one page at a time.
+    /// Rotations and transforms applied afterwards run after this one, in call order. Because the transformed size is
+    /// only known once rendered, the lazy page keeps this page's <see cref="WidthPoints"/> and
+    /// <see cref="HeightPoints"/>. The rasterizer is shared, so whatever it depends on (such as the decoded document's
+    /// backing resource) must stay alive while the transformed page is rendered.
+    /// </para>
+    /// <para>
+    /// <paramref name="transform"/> should return a new image rather than modify its argument, which may be shared
+    /// (a raster page's own image, or an image cached by the rasterizer).
+    /// </para>
+    /// </remarks>
+    /// <param name="transform">The image transform; must not return null.</param>
+    /// <returns>The transformed page.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="transform"/> is null.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// <paramref name="transform"/> returned null (thrown now for a raster page, and on rendering for a vector page).
+    /// </exception>
+    public DocumentPage Transform(Func<RasterImage, RasterImage> transform)
+    {
+        ArgumentNullException.ThrowIfNull(transform);
+
+        if (_rasterImage is not null)
+        {
+            return FromRaster(ApplyTransform(transform, _rasterImage));
+        }
+
+        // RenderToRaster applies the pending rotation before the transform; the new page then starts unrotated.
+        return new DocumentPage(
+            WidthPoints,
+            HeightPoints,
+            rasterImage: null,
+            dpi => ApplyTransform(transform, RenderToRaster(dpi)));
+    }
+
+    private static RasterImage ApplyTransform(Func<RasterImage, RasterImage> transform, RasterImage image) =>
+        transform(image) ?? throw new InvalidOperationException("The page transform returned null.");
 }
