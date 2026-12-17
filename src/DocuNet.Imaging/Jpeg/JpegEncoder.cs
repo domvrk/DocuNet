@@ -4,8 +4,11 @@ using DocuNet.Imaging.Internal;
 
 namespace DocuNet.Imaging.Jpeg;
 
-/// <summary>Writes baseline (SOF0) JFIF JPEG files with the standard Annex K Huffman tables.</summary>
-internal sealed class JpegEncoder
+/// <summary>
+/// Writes baseline (SOF0) JFIF JPEG files with the standard Annex K Huffman tables, or progressive (SOF2) ones with
+/// optimized tables.
+/// </summary>
+internal sealed partial class JpegEncoder
 {
     /// <summary>The largest ICC profile chunk per APP2 segment: 65533 bytes of payload minus the 14-byte chunk header.</summary>
     internal const int MaxIccChunkBytes = 65533 - 14;
@@ -43,13 +46,23 @@ internal sealed class JpegEncoder
         byte[] lumaQuant = JpegTables.ScaleQuantTable(JpegTables.StandardLuminanceQuant, quality);
         byte[] chromaQuant = JpegTables.ScaleQuantTable(JpegTables.StandardChrominanceQuant, quality);
 
-        encoder.WriteHeaders(image, gray, h, v, lumaQuant, chromaQuant, options.RestartInterval);
+        encoder.WriteHeaders(image, gray, h, v, lumaQuant, chromaQuant, options);
         Plane[] planes = gray ? [Plane.FromGray(image)] : Plane.FromColor(image, h, v);
-        encoder.WriteScan(image, planes, h, v, lumaQuant, chromaQuant, options.RestartInterval);
+        int mcusX = (image.Width + (8 * h) - 1) / (8 * h);
+        int mcusY = (image.Height + (8 * v) - 1) / (8 * v);
+        if (options.Progressive)
+        {
+            encoder.WriteProgressiveScans(planes, mcusX, mcusY, h, v, lumaQuant, chromaQuant, options.RestartInterval);
+        }
+        else
+        {
+            encoder.WriteScan(planes, mcusX, mcusY, h, v, lumaQuant, chromaQuant, options.RestartInterval);
+        }
+
         output.Write([0xFF, 0xD9]); // EOI
     }
 
-    private void WriteHeaders(RasterImage image, bool gray, int h, int v, byte[] lumaQuant, byte[] chromaQuant, int restartInterval)
+    private void WriteHeaders(RasterImage image, bool gray, int h, int v, byte[] lumaQuant, byte[] chromaQuant, JpegEncoderOptions options)
     {
         _output.Write([0xFF, 0xD8]); // SOI
 
@@ -70,7 +83,7 @@ internal sealed class JpegEncoder
             WriteQuantTable(1, chromaQuant);
         }
 
-        // SOF0: precision, height, width, then (id, sampling factors, quant table) per component.
+        // SOF0 / SOF2: precision, height, width, then (id, sampling factors, quant table) per component.
         int components = gray ? 1 : 3;
         Span<byte> sof = stackalloc byte[6 + (components * 3)];
         sof[0] = 8;
@@ -84,8 +97,22 @@ internal sealed class JpegEncoder
             sof[8 + (i * 3)] = i == 0 ? (byte)0 : (byte)1;
         }
 
-        WriteSegment(0xC0, sof);
+        WriteSegment(options.Progressive ? (byte)0xC2 : (byte)0xC0, sof);
+        if (!options.Progressive)
+        {
+            WriteStandardHuffmanTables(gray);
+        }
 
+        if (options.RestartInterval > 0)
+        {
+            Span<byte> dri = stackalloc byte[2];
+            BinaryPrimitives.WriteUInt16BigEndian(dri, (ushort)options.RestartInterval);
+            WriteSegment(0xDD, dri);
+        }
+    }
+
+    private void WriteStandardHuffmanTables(bool gray)
+    {
         WriteHuffmanTable(0x00, JpegTables.DcLuminanceBits, JpegTables.DcLuminanceValues);
         WriteHuffmanTable(0x10, JpegTables.AcLuminanceBits, JpegTables.AcLuminanceValues);
         if (!gray)
@@ -93,14 +120,10 @@ internal sealed class JpegEncoder
             WriteHuffmanTable(0x01, JpegTables.DcChrominanceBits, JpegTables.DcChrominanceValues);
             WriteHuffmanTable(0x11, JpegTables.AcChrominanceBits, JpegTables.AcChrominanceValues);
         }
+    }
 
-        if (restartInterval > 0)
-        {
-            Span<byte> dri = stackalloc byte[2];
-            BinaryPrimitives.WriteUInt16BigEndian(dri, (ushort)restartInterval);
-            WriteSegment(0xDD, dri);
-        }
-
+    private void WriteSequentialScanHeader(int components)
+    {
         // SOS: component selectors with (DC table << 4 | AC table), then Ss=0, Se=63, Ah/Al=0.
         Span<byte> sos = stackalloc byte[4 + (components * 2)];
         sos[0] = (byte)components;
@@ -180,15 +203,14 @@ internal sealed class JpegEncoder
         _output.Write(payload);
     }
 
-    private void WriteScan(RasterImage image, Plane[] planes, int h, int v, byte[] lumaQuant, byte[] chromaQuant, int restartInterval)
+    private void WriteScan(Plane[] planes, int mcusX, int mcusY, int h, int v, byte[] lumaQuant, byte[] chromaQuant, int restartInterval)
     {
+        WriteSequentialScanHeader(planes.Length);
         var lumaDc = HuffmanCode.Build(JpegTables.DcLuminanceBits, JpegTables.DcLuminanceValues);
         var lumaAc = HuffmanCode.Build(JpegTables.AcLuminanceBits, JpegTables.AcLuminanceValues);
         var chromaDc = HuffmanCode.Build(JpegTables.DcChrominanceBits, JpegTables.DcChrominanceValues);
         var chromaAc = HuffmanCode.Build(JpegTables.AcChrominanceBits, JpegTables.AcChrominanceValues);
 
-        int mcusX = (image.Width + (8 * h) - 1) / (8 * h);
-        int mcusY = (image.Height + (8 * v) - 1) / (8 * v);
         int[] predictors = new int[planes.Length];
         Span<float> samples = stackalloc float[64];
         Span<float> coefficients = stackalloc float[64];
@@ -229,14 +251,8 @@ internal sealed class JpegEncoder
     private void EncodeBlock(ReadOnlySpan<float> coefficients, byte[] quant, ref int predictor, HuffmanCode dc, HuffmanCode ac)
     {
         Span<int> zz = stackalloc int[64];
-        for (int k = 0; k < 64; k++)
-        {
-            int natural = JpegTables.ZigzagToNatural[k];
-            zz[k] = (int)MathF.Round(coefficients[natural] / quant[natural]);
-        }
-
-        // DC coefficient magnitudes fit in 11 bits and AC in 10 for 8-bit samples.
-        int dcValue = Math.Clamp(zz[0], -2047, 2047);
+        Quantize(coefficients, quant, zz);
+        int dcValue = zz[0];
         int diff = dcValue - predictor;
         predictor = dcValue;
         int size = BitSize(diff);
@@ -246,7 +262,7 @@ internal sealed class JpegEncoder
         int run = 0;
         for (int k = 1; k < 64; k++)
         {
-            int value = Math.Clamp(zz[k], -1023, 1023);
+            int value = zz[k];
             if (value == 0)
             {
                 run++;
@@ -268,6 +284,20 @@ internal sealed class JpegEncoder
         if (run > 0)
         {
             ac.Write(this, 0x00); // EOB
+        }
+    }
+
+    /// <summary>
+    /// Quantizes natural-order coefficients into zigzag order, clamped to what 8-bit samples can produce: DC magnitudes
+    /// fit in 11 bits and AC magnitudes in 10.
+    /// </summary>
+    private static void Quantize(ReadOnlySpan<float> coefficients, byte[] quant, Span<int> zigzag)
+    {
+        for (int k = 0; k < 64; k++)
+        {
+            int natural = JpegTables.ZigzagToNatural[k];
+            int limit = k == 0 ? 2047 : 1023;
+            zigzag[k] = Math.Clamp((int)MathF.Round(coefficients[natural] / quant[natural]), -limit, limit);
         }
     }
 
@@ -348,6 +378,10 @@ internal sealed class JpegEncoder
     /// <summary>A component sample plane (Y, Cb or Cr), read with edge replication beyond its size.</summary>
     private sealed class Plane(byte[] samples, int width, int height)
     {
+        public int Width => width;
+
+        public int Height => height;
+
         public static Plane FromGray(RasterImage image)
         {
             byte[] samples = new byte[image.Width * image.Height];

@@ -97,7 +97,8 @@ public sealed class CodecConversionTests
             c => Assert.IsType<PngCodec>(c),
             c => Assert.IsType<JpegCodec>(c),
             c => Assert.IsType<TiffCodec>(c),
-            c => Assert.IsType<BmpCodec>(c));
+            c => Assert.IsType<BmpCodec>(c),
+            c => Assert.IsType<Gif.GifCodec>(c));
         Assert.True(_registry.TryGetCodecByExtension("photo.BMP", out IFormatCodec bmp));
         Assert.Equal(DocumentFormat.Bmp, bmp.Format);
         Assert.True(_registry.TryGetCodecByExtension("scan.TIFF", out IFormatCodec tiff));

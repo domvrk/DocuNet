@@ -126,4 +126,31 @@ public sealed class TiffCodec : IFormatCodec
         options ??= EncodeOptions.Default;
         return TiffEncoder.EncodeAsync(document, output, options.RenderDpi, _compression, cancellationToken);
     }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// Walks the IFD chain to count the pages and reads the tags of the first one; strips are neither read nor validated.
+    /// A seekable <paramref name="input"/> is read in place. The directories may be anywhere in the file, so a non-seekable
+    /// one is copied first (to memory, then to a temporary file, as by <see cref="Decode"/>), and the copy released before
+    /// returning. The dimension, page count and input size limits apply; the pixel buffer limits do not.
+    /// </remarks>
+    /// <exception cref="ImageCodecException">The headers are not those of a supported TIFF, or exceed the decode limits.</exception>
+    public DocumentInfo Identify(Stream input)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        return TiffDecoder.Identify(input, _limits);
+    }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// Like <see cref="Identify"/>, but reads only a <see cref="MemoryStream"/> or <see cref="FileStream"/> in place; any
+    /// other input is copied first with asynchronous reads only, as by <see cref="DecodeAsync"/>.
+    /// </remarks>
+    /// <exception cref="ImageCodecException">The headers are not those of a supported TIFF, or exceed the decode limits.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public ValueTask<DocumentInfo> IdentifyAsync(Stream input, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        return TiffDecoder.IdentifyAsync(input, _limits, cancellationToken);
+    }
 }

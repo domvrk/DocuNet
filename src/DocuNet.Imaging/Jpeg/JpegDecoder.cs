@@ -1,18 +1,19 @@
 using System.Buffers.Binary;
 using DocuNet.Core.Imaging;
+using DocuNet.Imaging.Color;
 using DocuNet.Imaging.Internal;
 
 namespace DocuNet.Imaging.Jpeg;
 
-/// <summary>Decodes baseline (SOF0) and extended sequential (SOF1, 8-bit) Huffman JPEGs.</summary>
+/// <summary>Decodes baseline (SOF0), extended sequential (SOF1) and progressive (SOF2) 8-bit Huffman JPEGs.</summary>
 /// <remarks>
 /// <para>A JPEG file is a sequence of marker segments (<c>FF xx</c>, mostly followed by a 2-byte length):</para>
 /// <code>
 /// SOI  FFD8                 start of image
-/// APP0 FFE0 "JFIF"          density (DPI); APP14 "Adobe" tells RGB from YCbCr
+/// APP0 FFE0 "JFIF"          density (DPI); APP14 "Adobe" tells RGB from YCbCr, and CMYK from YCCK
 /// APP2 FFE2 "ICC_PROFILE"   embedded ICC profile, split over numbered chunks
 /// DQT  FFDB                 quantization tables (zigzag order, 8 or 16 bit)
-/// SOF0 FFC0 / SOF1 FFC1     frame: size, components with sampling factors and table ids
+/// SOF0 FFC0 / SOF1 FFC1     frame: size, components with sampling factors and table ids (SOF2 FFC2: progressive)
 /// DHT  FFC4                 Huffman tables
 /// DRI  FFDD                 restart interval (MCUs between RSTn markers)
 /// SOS  FFDA                 scan header, followed directly by entropy-coded data
@@ -25,8 +26,20 @@ namespace DocuNet.Imaging.Jpeg;
 /// previous block), dequantized, inverse-DCT'd and stored in a per-component sample plane; planes are then
 /// upsampled and converted to RGB.
 /// </para>
+/// <para>
+/// A progressive (SOF2) frame codes every block's coefficients over many scans; those scans accumulate into
+/// per-component coefficient buffers, which are dequantized and inverse-DCT'd once the last scan has been read (see
+/// <see cref="ProgressiveScanDecoder"/>).
+/// </para>
+/// <para>
+/// Four-component files are CMYK, or YCCK (CMY stored as YCbCr of its complement, K as is) when an Adobe <c>APP14</c>
+/// marker with a non-zero transform says so. Adobe applications store the inks of such files inverted (0 = full ink),
+/// so <see cref="Decode(byte[], ImageDecodeLimits)"/> takes the samples as inverted when there is an <c>APP14</c>
+/// marker and as plain ink amounts when there is none, and converts to <c>Rgb24</c>. The PDF library instead takes the
+/// samples as stored (<see cref="DecodeForPdf"/>), because a PDF states the inversion in its <c>/Decode</c> array.
+/// </para>
 /// </remarks>
-internal sealed class JpegDecoder
+internal sealed partial class JpegDecoder
 {
     private const string Fmt = "JPEG";
 
@@ -49,6 +62,8 @@ internal sealed class JpegDecoder
     private readonly bool _lenient;
     private readonly JpegIccChunks _icc;
     private string? _recovery;
+    private bool _keepCmyk;
+    private byte[]? _cmykSamples;
 
     private JpegDecoder(byte[] data, ImageDecodeLimits limits, int? colorTransform, bool lenient)
     {
@@ -63,37 +78,50 @@ internal sealed class JpegDecoder
         new JpegDecoder(data, limits, colorTransform: null, lenient: false).Run();
 
     /// <summary>
-    /// Decodes with an external color-transform hint for 3-component images (PDF <c>/DCTDecode /ColorTransform</c>):
-    /// 0 keeps the samples as RGB, any other value converts YCbCr to RGB. An Adobe <c>APP14</c> marker in the data
-    /// takes precedence over the hint; without either, the component ids decide (as in <see cref="Decode(byte[], ImageDecodeLimits)"/>).
+    /// Decodes with an external color-transform hint for 3- and 4-component images (PDF <c>/DCTDecode /ColorTransform</c>):
+    /// 0 keeps the samples as RGB (or CMYK), any other value converts YCbCr to RGB (or YCCK to CMYK). An Adobe
+    /// <c>APP14</c> marker in the data takes precedence over the hint; without either, the component ids decide for three
+    /// components (as in <see cref="Decode(byte[], ImageDecodeLimits)"/>) and four components are CMYK.
     /// </summary>
     internal static RasterImage Decode(byte[] data, ImageDecodeLimits limits, int? colorTransform) =>
         new JpegDecoder(data, limits, colorTransform, lenient: false).Run();
 
     /// <summary>
-    /// Decodes like <see cref="Decode(byte[], ImageDecodeLimits, int?)"/>; with <paramref name="lenient"/> set, damaged
-    /// entropy-coded data (a truncated scan, a missing or out-of-sequence restart marker, a missing <c>EOI</c>, an
-    /// invalid Huffman code) no longer fails the image: every MCU decoded before the damage is kept and the remaining
-    /// blocks stay neutral gray.
+    /// Decodes a PDF <c>/DCTDecode</c> image like <see cref="Decode(byte[], ImageDecodeLimits, int?)"/>, with two
+    /// differences. A four-component file yields its interleaved CMYK samples instead of an RGB image. And with
+    /// <paramref name="lenient"/> set, damaged entropy-coded data (a truncated scan, a missing or out-of-sequence restart
+    /// marker, a missing <c>EOI</c>, an invalid Huffman code) no longer fails the image: every MCU decoded before the
+    /// damage is kept, the remaining blocks stay neutral gray or, in a progressive file, at the precision of the scans
+    /// before it.
     /// </summary>
     /// <remarks>
-    /// Leniency covers only the entropy-coded data. The headers (SOF, DQT, DHT, SOS) are validated as strictly as
-    /// ever, and every <see cref="ImageDecodeLimits"/> budget is enforced before anything is allocated.
+    /// <para>
+    /// The CMYK samples are what the <c>DCTDecode</c> filter outputs: YCCK is converted to CMYK, but no Adobe ink inversion
+    /// is undone, since PDF expresses that with the image's <c>/Decode</c> array.
+    /// </para>
+    /// <para>
+    /// Leniency covers only the entropy-coded data and a file that ends between two scans. The headers (SOF, DQT, DHT, SOS)
+    /// are validated as strictly as ever, and every <see cref="ImageDecodeLimits"/> budget is enforced before anything is
+    /// allocated.
+    /// </para>
     /// </remarks>
     /// <param name="data">The complete JPEG file.</param>
     /// <param name="limits">Decode budgets.</param>
-    /// <param name="colorTransform">An explicit Adobe color transform (0 or 1) overriding the file's, or null.</param>
-    /// <param name="lenient">True to keep the MCUs decoded before damaged entropy-coded data.</param>
+    /// <param name="colorTransform">The PDF <c>/ColorTransform</c>, used when the file has no Adobe marker, or null.</param>
+    /// <param name="lenient">True to keep what was decoded before damaged entropy-coded data.</param>
     /// <param name="recovery">Describes what was recovered from, or null when the data was intact.</param>
-    internal static RasterImage Decode(byte[] data, ImageDecodeLimits limits, int? colorTransform, bool lenient, out string? recovery)
+    internal static JpegPdfImage DecodeForPdf(byte[] data, ImageDecodeLimits limits, int? colorTransform, bool lenient, out string? recovery)
     {
-        var decoder = new JpegDecoder(data, limits, colorTransform, lenient);
-        RasterImage image = decoder.Run();
+        var decoder = new JpegDecoder(data, limits, colorTransform, lenient) { _keepCmyk = true };
+        RasterImage? image = decoder.DecodeFile();
         recovery = decoder._recovery;
-        return image;
+        return new JpegPdfImage(decoder._frame!.Width, decoder._frame.Height, image, decoder._cmykSamples);
     }
 
-    private RasterImage Run()
+    private RasterImage Run() => DecodeFile()!;
+
+    /// <summary>Decodes the file; null only when CMYK samples were asked for and kept (<see cref="_cmykSamples"/>).</summary>
+    private RasterImage? DecodeFile()
     {
         if (_data.Length < 4 || _data[0] != 0xFF || _data[1] != 0xD8)
         {
@@ -115,20 +143,14 @@ internal sealed class JpegDecoder
                 continue; // TEM: standalone marker without a length
             }
 
-            if (marker is 0xD8 or (>= 0xD0 and <= 0xD7))
+            if (IsMisplacedStandalone(marker))
             {
                 throw new ImageCodecException($"JPEG: unexpected marker FF{marker:X2} outside its allowed position");
             }
 
-            if (pos + 2 > _data.Length)
+            if (!TryReadSegmentLength(pos, marker, out int length))
             {
-                throw new ImageCodecException("JPEG: truncated marker segment");
-            }
-
-            int length = BinaryPrimitives.ReadUInt16BigEndian(_data.AsSpan(pos));
-            if (length < 2 || pos + length > _data.Length)
-            {
-                throw new ImageCodecException($"JPEG: marker FF{marker:X2} has invalid length {length}");
+                break; // lenient: cut off between two scans; those read so far stand
             }
 
             ReadOnlySpan<byte> segment = _data.AsSpan(pos + 2, length - 2);
@@ -154,7 +176,48 @@ internal sealed class JpegDecoder
             }
         }
 
+        if (_frame.Progressive)
+        {
+            ReconstructPlanes(_frame);
+        }
+
+        if (_frame.Components.Length == 4)
+        {
+            if (_keepCmyk)
+            {
+                _cmykSamples = BuildCmykSamples(_frame);
+                return null;
+            }
+
+            // An embedded profile describes the CMYK samples, so it is never attached to the converted RGB pixels.
+            return IccColorConverter.AttachSourceProfile(BuildRgbFromCmyk(_frame), _icc.Assemble(), IccColorSpace.Cmyk);
+        }
+
         return ImageIO.AttachIccProfile(BuildImage(_frame), _icc.Assemble());
+    }
+
+    /// <summary>
+    /// Reads and checks the 2-byte length of the marker segment at <paramref name="pos"/>. A segment running past the end
+    /// of the file is an error, except in lenient mode after a decoded scan, where it returns false.
+    /// </summary>
+    private bool TryReadSegmentLength(int pos, byte marker, out int length)
+    {
+        length = pos + 2 > _data.Length ? -1 : BinaryPrimitives.ReadUInt16BigEndian(_data.AsSpan(pos));
+        if (length >= 2 && pos + length <= _data.Length)
+        {
+            return true;
+        }
+
+        string message = length < 0
+            ? "JPEG: truncated marker segment"
+            : $"JPEG: marker FF{marker:X2} has invalid length {length}";
+        if (!_decodedScan || length is 0 or 1)
+        {
+            throw new ImageCodecException(message);
+        }
+
+        Recover(message);
+        return false;
     }
 
     /// <summary>Strict mode: throws <paramref name="message"/>. Lenient mode: records it (the first one) and carries on.</summary>
@@ -187,12 +250,15 @@ internal sealed class JpegDecoder
         return false;
     }
 
+    /// <summary>True for SOI and RSTn, which may not appear between marker segments.</summary>
+    private static bool IsMisplacedStandalone(byte marker) => marker is 0xD8 or (>= 0xD0 and <= 0xD7);
+
     private int HandleSegment(byte marker, ReadOnlySpan<byte> segment, int pos)
     {
         switch (marker)
         {
-            case 0xC0 or 0xC1:
-                ReadFrame(segment, baseline: marker == 0xC0);
+            case 0xC0 or 0xC1 or 0xC2:
+                ReadFrame(marker, segment);
                 break;
             case 0xC4:
                 ReadHuffmanTables(segment);
@@ -223,9 +289,8 @@ internal sealed class JpegDecoder
                 }
 
                 break;
-            case >= 0xC2 and <= 0xCF when marker is not (0xC4 or 0xC8 or 0xCC):
-                throw new ImageCodecException(
-                    $"JPEG: unsupported coding process (SOF{marker - 0xC0}); only baseline and extended sequential Huffman JPEGs are supported");
+            case >= 0xC3 and <= 0xCF when marker is not (0xC4 or 0xC8 or 0xCC):
+                throw UnsupportedProcess(marker);
             default:
                 break; // APPn, COM and other segments carry nothing we need
         }
@@ -289,7 +354,10 @@ internal sealed class JpegDecoder
         return chunks.Assemble();
     }
 
-    private void ReadJfif(ReadOnlySpan<byte> segment)
+    private void ReadJfif(ReadOnlySpan<byte> segment) => ReadJfif(segment, ref _dpiX, ref _dpiY);
+
+    /// <summary>Reads the density of a JFIF <c>APP0</c> segment; leaves the resolution alone when it has none.</summary>
+    private static void ReadJfif(ReadOnlySpan<byte> segment, ref double dpiX, ref double dpiY)
     {
         // "JFIF\0", version (2), units (1), Xdensity (2), Ydensity (2), thumbnail size (2) ...
         if (segment.Length < 12 || !segment.StartsWith("JFIF\0"u8))
@@ -307,13 +375,13 @@ internal sealed class JpegDecoder
 
         if (units == 1)
         {
-            _dpiX = densityX;
-            _dpiY = densityY;
+            dpiX = densityX;
+            dpiY = densityY;
         }
         else if (units == 2)
         {
-            _dpiX = ImageIO.SanitizeDpi(densityX * 2.54);
-            _dpiY = ImageIO.SanitizeDpi(densityY * 2.54);
+            dpiX = ImageIO.SanitizeDpi(densityX * 2.54);
+            dpiY = ImageIO.SanitizeDpi(densityY * 2.54);
         }
     }
 
@@ -382,13 +450,30 @@ internal sealed class JpegDecoder
         }
     }
 
-    private void ReadFrame(ReadOnlySpan<byte> segment, bool baseline)
+    private static ImageCodecException UnsupportedProcess(byte marker) => new(
+        $"JPEG: unsupported coding process (SOF{marker - 0xC0}); only baseline, extended sequential and progressive Huffman JPEGs are supported");
+
+    private void ReadFrame(byte marker, ReadOnlySpan<byte> segment)
     {
         if (_frame is not null)
         {
             throw new ImageCodecException("JPEG: more than one frame header");
         }
 
+        (int width, int height, Component[] components) = ParseFrameHeader(segment, _limits);
+        if (marker == 0xC2)
+        {
+            int outputSamples = components.Length == 4 && !_keepCmyk ? 3 : components.Length; // bytes per output pixel
+            _frame = new Frame(width, height, components, baseline: false, outputSamples, _limits, neutralFill: _lenient);
+            return;
+        }
+
+        _frame = new Frame(width, height, components, baseline: marker == 0xC0, progressiveOutputSamples: null, _limits, neutralFill: _lenient);
+    }
+
+    /// <summary>Parses and validates a SOF0, SOF1 or SOF2 segment; allocates nothing that depends on the image size.</summary>
+    private static (int Width, int Height, Component[] Components) ParseFrameHeader(ReadOnlySpan<byte> segment, ImageDecodeLimits limits)
+    {
         if (segment.Length < 6)
         {
             throw new ImageCodecException("JPEG: truncated SOF segment");
@@ -407,10 +492,15 @@ internal sealed class JpegDecoder
             throw new ImageCodecException("JPEG: images whose height is set by a DNL marker are not supported");
         }
 
-        ImageIO.CheckDimensions(width, height, _limits, Fmt);
-        if (count is not (1 or 3) || segment.Length < 6 + (count * 3))
+        ImageIO.CheckDimensions(width, height, limits, Fmt);
+        if (count is not (1 or 3 or 4))
         {
-            throw new ImageCodecException($"JPEG: unsupported component count {count} (expected 1 or 3)");
+            throw new ImageCodecException($"JPEG: unsupported component count {count} (expected 1, 3 or 4)");
+        }
+
+        if (segment.Length < 6 + (count * 3))
+        {
+            throw new ImageCodecException("JPEG: truncated SOF segment");
         }
 
         var components = new Component[count];
@@ -435,7 +525,7 @@ internal sealed class JpegDecoder
             components[i] = new Component(c[0], h, v, c[2]);
         }
 
-        _frame = new Frame(width, height, components, baseline, _limits, neutralFill: _lenient);
+        return (width, height, components);
     }
 
     private int ReadScan(ReadOnlySpan<byte> segment, int pos)
@@ -445,6 +535,11 @@ internal sealed class JpegDecoder
         if (count is < 1 or > 4 || segment.Length < 4 + (count * 2))
         {
             throw new ImageCodecException("JPEG: invalid SOS segment");
+        }
+
+        if (frame.Progressive)
+        {
+            return ReadProgressiveScan(frame, segment, count, pos);
         }
 
         var scan = new Component[count];
@@ -469,7 +564,7 @@ internal sealed class JpegDecoder
 
             component.Dc = _dcTables[dcId] ?? throw new ImageCodecException("JPEG: scan uses an undefined DC Huffman table");
             component.Ac = _acTables[acId] ?? throw new ImageCodecException("JPEG: scan uses an undefined AC Huffman table");
-            component.Quant = _quantTables[component.QuantId] ?? throw new ImageCodecException("JPEG: component uses an undefined quantization table");
+            component.Quant = QuantTableFor(component);
             if (frame.Baseline && _quantIs16Bit[component.QuantId])
             {
                 throw new ImageCodecException("JPEG: baseline (SOF0) frames may not use 16-bit quantization tables");
@@ -490,10 +585,22 @@ internal sealed class JpegDecoder
             throw new ImageCodecException("JPEG: an MCU may hold at most 10 blocks");
         }
 
+        return DecodeEntropyData(frame, () => new ScanDecoder(frame, scan, _restartInterval, _data, pos).Run());
+    }
+
+    private ushort[] QuantTableFor(Component component) =>
+        _quantTables[component.QuantId] ?? throw new ImageCodecException("JPEG: component uses an undefined quantization table");
+
+    /// <summary>
+    /// Runs the entropy decoder of one scan and returns the position after it; in lenient mode, damage keeps what was
+    /// decoded so far and ends the file.
+    /// </summary>
+    private int DecodeEntropyData(Frame frame, Func<int> decodeScan)
+    {
         int end;
         try
         {
-            end = new ScanDecoder(frame, scan, _restartInterval, _data, pos).Run();
+            end = decodeScan();
         }
         catch (ImageCodecException ex) when (_lenient && !ex.IsLimitExceeded)
         {
@@ -504,8 +611,8 @@ internal sealed class JpegDecoder
                 throw new ImageCodecException($"{ex.Message}; no complete MCU could be decoded", ex);
             }
 
-            // Damaged entropy data: keep the MCUs decoded so far (the rest stay neutral) and stop reading the file,
-            // since the position of any later marker is unknown.
+            // Damaged entropy data: keep the MCUs (and, in a progressive file, the earlier scans) decoded so far and
+            // stop reading the file, since the position of any later marker is unknown.
             Recover($"{ex.Message}; the image was decoded up to the damage");
             end = _data.Length;
         }
@@ -537,16 +644,7 @@ internal sealed class JpegDecoder
             ? _adobeTransform == 0 || (comps[0].Id == 'R' && comps[1].Id == 'G' && comps[2].Id == 'B')
             : _colorTransform == 0;
 
-        // Nearest-sample upsampling: pixel x maps to component sample x * H / Hmax.
-        int[][] columns = new int[3][];
-        for (int i = 0; i < 3; i++)
-        {
-            columns[i] = new int[width];
-            for (int x = 0; x < width; x++)
-            {
-                columns[i][x] = x * comps[i].H / frame.MaxH;
-            }
-        }
+        int[][] columns = SampleColumns(frame);
 
         for (int y = 0; y < height; y++)
         {
@@ -575,6 +673,97 @@ internal sealed class JpegDecoder
         return new RasterImage(width, height, PixelFormat.Rgb24, rgb, _dpiX, _dpiY);
     }
 
+    /// <summary>Nearest-sample upsampling: pixel x maps to component sample x * H / Hmax, per component.</summary>
+    private static int[][] SampleColumns(Frame frame)
+    {
+        int[][] columns = new int[frame.Components.Length][];
+        for (int i = 0; i < columns.Length; i++)
+        {
+            columns[i] = new int[frame.Width];
+            for (int x = 0; x < frame.Width; x++)
+            {
+                columns[i][x] = x * frame.Components[i].H / frame.MaxH;
+            }
+        }
+
+        return columns;
+    }
+
+    /// <summary>The interleaved CMYK samples of a four-component frame, as stored (an Adobe inversion is kept).</summary>
+    private byte[] BuildCmykSamples(Frame frame)
+    {
+        long rowBytes = frame.Width * 4L;
+        byte[] samples = new byte[ImageIO.CheckBuffer(rowBytes * frame.Height, _limits, Fmt, "CMYK samples")];
+        int[][] columns = SampleColumns(frame);
+        for (int y = 0; y < frame.Height; y++)
+        {
+            ReadCmykRow(frame, columns, y, samples.AsSpan((int)(y * rowBytes), (int)rowBytes));
+        }
+
+        return samples;
+    }
+
+    /// <summary>
+    /// Converts a four-component frame to RGB with the same device-independent formula as the PDF library,
+    /// <c>R = (255 - C)(255 - K) / 255</c>, after undoing the ink inversion of files with an Adobe marker.
+    /// </summary>
+    private RasterImage BuildRgbFromCmyk(Frame frame)
+    {
+        int width = frame.Width;
+        byte[] rgb = new byte[ImageIO.CheckPixelBuffer(width, frame.Height, PixelFormat.Rgb24, _limits, Fmt)];
+        int[][] columns = SampleColumns(frame);
+        byte[] cmyk = new byte[width * 4];
+
+        // 255 - ink is the stored sample itself when the inks are inverted, and its complement otherwise.
+        int complement = _adobeTransform >= 0 ? 0 : 0xFF;
+        for (int y = 0; y < frame.Height; y++)
+        {
+            ReadCmykRow(frame, columns, y, cmyk);
+            Span<byte> output = rgb.AsSpan(y * width * 3, width * 3);
+            for (int x = 0; x < width; x++)
+            {
+                int k = cmyk[(x * 4) + 3] ^ complement;
+                for (int c = 0; c < 3; c++)
+                {
+                    output[(x * 3) + c] = (byte)((((cmyk[(x * 4) + c] ^ complement) * k) + 127) / 255);
+                }
+            }
+        }
+
+        return new RasterImage(width, frame.Height, PixelFormat.Rgb24, rgb, _dpiX, _dpiY);
+    }
+
+    /// <summary>Upsamples one row of a four-component frame, converting YCCK to CMYK (<c>C = 255 - R</c> and so on; K as is).</summary>
+    private void ReadCmykRow(Frame frame, int[][] columns, int y, Span<byte> output)
+    {
+        for (int i = 0; i < 4; i++)
+        {
+            Component component = frame.Components[i];
+            ReadOnlySpan<byte> row = component.PlaneRow(y * component.V / frame.MaxV);
+            int[] column = columns[i];
+            for (int x = 0; x < column.Length; x++)
+            {
+                output[(x * 4) + i] = row[column[x]];
+            }
+        }
+
+        // An Adobe marker states the transform (0 = CMYK, 2 = YCCK) and wins over the caller's hint; the default is CMYK.
+        bool ycck = _adobeTransform >= 0 ? _adobeTransform != 0 : _colorTransform is not (null or 0);
+        if (!ycck)
+        {
+            return;
+        }
+
+        for (int x = 0; x < frame.Width; x++)
+        {
+            Span<byte> pixel = output.Slice(x * 4, 3);
+            YCbCrToRgb(pixel[0], pixel[1], pixel[2], pixel);
+            pixel[0] = (byte)(255 - pixel[0]);
+            pixel[1] = (byte)(255 - pixel[1]);
+            pixel[2] = (byte)(255 - pixel[2]);
+        }
+    }
+
     /// <summary>JFIF YCbCr to RGB (ITU-R BT.601, full range), in 16.16 fixed point.</summary>
     private static void YCbCrToRgb(int y, int cb, int cr, Span<byte> rgb)
     {
@@ -591,9 +780,18 @@ internal sealed class JpegDecoder
     /// <summary>The SOF header: image size, components and MCU geometry.</summary>
     private sealed class Frame
     {
-        public Frame(int width, int height, Component[] components, bool baseline, ImageDecodeLimits limits, bool neutralFill)
+        /// <summary>Lays out the frame and allocates its sample planes or, for a progressive frame, its coefficient buffers.</summary>
+        /// <param name="width">Image width in pixels.</param>
+        /// <param name="height">Image height in pixels.</param>
+        /// <param name="components">The components of the frame header.</param>
+        /// <param name="baseline">True for SOF0.</param>
+        /// <param name="progressiveOutputSamples">For SOF2, the bytes per pixel of the final output buffer; null otherwise.</param>
+        /// <param name="limits">Decode budgets, checked before anything is allocated.</param>
+        /// <param name="neutralFill">Fills the sample planes with mid-gray.</param>
+        public Frame(int width, int height, Component[] components, bool baseline, int? progressiveOutputSamples, ImageDecodeLimits limits, bool neutralFill)
         {
             Baseline = baseline;
+            Progressive = progressiveOutputSamples is not null;
             Width = width;
             Height = height;
             Components = components;
@@ -616,6 +814,13 @@ internal sealed class JpegDecoder
                 ImageIO.CheckBuffer(total, limits, Fmt, "component sample planes");
             }
 
+            if (progressiveOutputSamples is { } outputSamples)
+            {
+                // The sample planes follow once every scan has been read (see ReconstructPlanes).
+                AllocateCoefficients(components, (long)width * height * outputSamples, limits);
+                return;
+            }
+
             foreach (Component c in components)
             {
                 c.Plane = new byte[c.PlaneWidth * c.BlocksY * 8];
@@ -627,11 +832,70 @@ internal sealed class JpegDecoder
             }
         }
 
-        /// <summary>True for SOF0 (baseline), false for SOF1 (extended sequential).</summary>
+        /// <summary>
+        /// Allocates the coefficient buffers of a progressive frame: 64 16-bit coefficients per block of every component.
+        /// Each buffer must fit <see cref="ImageDecodeLimits.MaxPixelBufferBytes"/>, and the most that is ever alive at
+        /// once until the image is built must fit <see cref="ImageDecodeLimits.MaxTotalPixelBytes"/>; both are checked
+        /// before anything is allocated.
+        /// </summary>
+        private static void AllocateCoefficients(Component[] components, long outputBytes, ImageDecodeLimits limits)
+        {
+            foreach (Component c in components)
+            {
+                ImageIO.CheckBuffer(CoefficientBytes(c), limits, Fmt, "progressive coefficient buffer");
+            }
+
+            long peak = PeakProgressiveBytes(components, outputBytes);
+            if (peak > limits.MaxTotalPixelBytes)
+            {
+                throw ImageCodecException.PixelLimitExceeded(
+                    $"JPEG: the progressive coefficient buffers, sample planes and output of {peak} bytes exceed the {limits.MaxTotalPixelBytes} byte total limit");
+            }
+
+            foreach (Component c in components)
+            {
+                c.Coefficients = new short[c.BlocksX * c.BlocksY * 64];
+                c.CoefficientBits = new sbyte[64];
+                Array.Fill(c.CoefficientBits, (sbyte)-1);
+            }
+        }
+
+        private static long PlaneBytes(Component c) => (long)c.BlocksX * c.BlocksY * 64;
+
+        private static long CoefficientBytes(Component c) => PlaneBytes(c) * sizeof(short);
+
+        /// <summary>
+        /// The most buffer bytes alive at once while a progressive frame is decoded. <see cref="ReconstructPlanes"/>
+        /// allocates each component's plane next to the coefficients not yet released, and the output is then built next
+        /// to all the planes.
+        /// </summary>
+        private static long PeakProgressiveBytes(Component[] components, long outputBytes)
+        {
+            long live = 0;
+            foreach (Component c in components)
+            {
+                live += CoefficientBytes(c);
+            }
+
+            long peak = live;
+            foreach (Component c in components)
+            {
+                live += PlaneBytes(c);
+                peak = Math.Max(peak, live);
+                live -= CoefficientBytes(c);
+            }
+
+            return Math.Max(peak, live + outputBytes);
+        }
+
+        /// <summary>True for SOF0 (baseline), false for SOF1 (extended sequential) and SOF2 (progressive).</summary>
         public bool Baseline { get; }
 
-        /// <summary>MCUs (or, in a non-interleaved scan, blocks) fully decoded and committed to the planes, over all scans.</summary>
-        public int CompletedMcus { get; set; }
+        /// <summary>True for SOF2 (progressive DCT).</summary>
+        public bool Progressive { get; }
+
+        /// <summary>MCUs (or, in a non-interleaved scan, blocks) fully decoded and committed, over all scans.</summary>
+        public long CompletedMcus { get; set; }
         public int Width { get; }
         public int Height { get; }
         public Component[] Components { get; }
@@ -669,6 +933,17 @@ internal sealed class JpegDecoder
         public int DcPredictor { get; set; }
         public bool Decoded { get; set; }
 
+        /// <summary>Progressive frames: the quantized coefficients, 64 per block in zigzag order, blocks in raster order.</summary>
+        public short[] Coefficients { get; set; } = [];
+
+        /// <summary>Progressive frames: the bit position each coefficient was last coded down to, or -1 before its first scan.</summary>
+        public sbyte[] CoefficientBits { get; set; } = [];
+
+        /// <summary>The blocks a non-interleaved scan of this component codes: its own area, without the MCU padding.</summary>
+        public (int X, int Y) UnpaddedBlocks(Frame frame) => (
+            ((((frame.Width * H) + frame.MaxH - 1) / frame.MaxH) + 7) / 8,
+            ((((frame.Height * V) + frame.MaxV - 1) / frame.MaxV) + 7) / 8);
+
         public ReadOnlySpan<byte> PlaneRow(int y) => Plane.AsSpan(y * PlaneWidth, PlaneWidth);
     }
 
@@ -704,8 +979,7 @@ internal sealed class JpegDecoder
             {
                 // Non-interleaved: one block per MCU, covering only the component's own (unpadded) area.
                 Component c = _scan[0];
-                int blocksX = (((_frame.Width * c.H) + _frame.MaxH - 1) / _frame.MaxH + 7) / 8;
-                int blocksY = (((_frame.Height * c.V) + _frame.MaxV - 1) / _frame.MaxV + 7) / 8;
+                (int blocksX, int blocksY) = c.UnpaddedBlocks(_frame);
                 int total = blocksX * blocksY;
                 for (int n = 0; n < total; n++)
                 {
@@ -843,12 +1117,19 @@ internal sealed class JpegDecoder
 
             JpegDct.Inverse(block, output, stride);
         }
-
-        /// <summary>Multiplies in 64-bit and clamps to well past any valid 8-bit coefficient, so nothing overflows.</summary>
-        private static int Dequantize(long coefficient, ushort quant) =>
-            (int)Math.Clamp(coefficient * quant, -65536L, 65536L);
     }
+
+    /// <summary>Multiplies in 64-bit and clamps to well past any valid 8-bit coefficient, so nothing overflows.</summary>
+    private static int Dequantize(long coefficient, ushort quant) =>
+        (int)Math.Clamp(coefficient * quant, -65536L, 65536L);
 }
+
+/// <summary>A JPEG decoded for a PDF image: a gray or RGB image, or the raw CMYK samples of a four-component file.</summary>
+/// <param name="Width">Width in pixels.</param>
+/// <param name="Height">Height in pixels.</param>
+/// <param name="Image">The decoded image of a one- or three-component file; null for four components.</param>
+/// <param name="CmykSamples">The interleaved CMYK samples of a four-component file, as stored; null otherwise.</param>
+internal readonly record struct JpegPdfImage(int Width, int Height, RasterImage? Image, byte[]? CmykSamples);
 
 /// <summary>
 /// Reassembles an ICC profile from <c>APP2</c> chunks: <c>"ICC_PROFILE\0"</c>, a 1-based sequence number, the chunk

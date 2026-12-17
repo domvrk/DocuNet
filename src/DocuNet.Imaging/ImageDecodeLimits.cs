@@ -61,6 +61,8 @@ public sealed record ImageDecodeLimits
     /// Because multi-page TIFF and PDF pages are decoded lazily one at a time and released after use, this budget is
     /// enforced per page rather than summed across every page in a document, so large multi-page scans stream with
     /// memory bounded by one page. Total page count is bounded separately by <see cref="MaxPages"/>.
+    /// The frames of a GIF build on each other and are all decoded at once, so for a GIF the budget covers the pixel
+    /// buffers of all returned pages together (use <see cref="Core.Codecs.DecodeOptions.PageCount"/> to decode fewer).
     /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">The value is zero or negative.</exception>
     public long MaxTotalPixelBytes
@@ -75,7 +77,7 @@ public sealed record ImageDecodeLimits
 
     /// <summary>
     /// Largest accepted encoded input, in bytes (zero accepts only empty inputs). Inputs that are buffered whole (PNG,
-    /// JPEG, BMP) are further limited to <see cref="Array.MaxLength"/> bytes.
+    /// JPEG, BMP, GIF) are further limited to <see cref="Array.MaxLength"/> bytes.
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">The value is negative.</exception>
     public long MaxInputBytes
@@ -88,7 +90,7 @@ public sealed record ImageDecodeLimits
         }
     }
 
-    /// <summary>Largest number of pages (TIFF IFDs, PDF pages) followed in one file.</summary>
+    /// <summary>Largest number of pages (TIFF IFDs, GIF frames, PDF pages) followed in one file.</summary>
     /// <exception cref="ArgumentOutOfRangeException">The value is zero or negative.</exception>
     public int MaxPages
     {

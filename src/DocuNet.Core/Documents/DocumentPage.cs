@@ -25,12 +25,19 @@ public sealed class DocumentPage
     /// <summary>True when the page already holds an in-memory raster image.</summary>
     public bool IsRaster => _rasterImage is not null;
 
+    /// <summary>
+    /// Timing and disposal of this page as an animation frame, or null for a page that is not one. Pages derived from
+    /// this one (<see cref="Rotate(RotationAngle)"/>, <see cref="Transform"/>) keep it.
+    /// </summary>
+    public AnimationFrameMetadata? FrameMetadata { get; }
+
     private DocumentPage(
         double widthPoints,
         double heightPoints,
         RasterImage? rasterImage,
         Func<double, RasterImage>? rasterizer,
-        RotationAngle pendingRotation = RotationAngle.None)
+        RotationAngle pendingRotation = RotationAngle.None,
+        AnimationFrameMetadata? frameMetadata = null)
     {
         Guard.ThrowIfNotFinitePositive(widthPoints);
         Guard.ThrowIfNotFinitePositive(heightPoints);
@@ -40,13 +47,20 @@ public sealed class DocumentPage
         _rasterImage = rasterImage;
         _rasterizer = rasterizer;
         _pendingRotation = pendingRotation;
+        FrameMetadata = frameMetadata;
     }
 
     /// <summary>Creates a page backed directly by an existing <see cref="RasterImage"/>.</summary>
-    public static DocumentPage FromRaster(RasterImage image)
+    public static DocumentPage FromRaster(RasterImage image) => FromRaster(image, frameMetadata: null);
+
+    /// <summary>Creates a page backed directly by an existing <see cref="RasterImage"/>, as a frame of an animation.</summary>
+    /// <param name="image">The complete image to show for this frame.</param>
+    /// <param name="frameMetadata">The timing and disposal of the frame, or null for a page that is not an animation frame.</param>
+    /// <returns>The page.</returns>
+    public static DocumentPage FromRaster(RasterImage image, AnimationFrameMetadata? frameMetadata)
     {
         ArgumentNullException.ThrowIfNull(image);
-        return new DocumentPage(image.WidthPoints, image.HeightPoints, image, rasterizer: null);
+        return new DocumentPage(image.WidthPoints, image.HeightPoints, image, rasterizer: null, frameMetadata: frameMetadata);
     }
 
     /// <summary>Creates a vector/lazy page (such as a PDF page) that renders to a raster at a caller-chosen DPI.</summary>
@@ -55,6 +69,15 @@ public sealed class DocumentPage
         ArgumentNullException.ThrowIfNull(rasterizer);
         return new DocumentPage(widthPoints, heightPoints, rasterImage: null, rasterizer);
     }
+
+    /// <summary>
+    /// Returns this page with <paramref name="frameMetadata"/> as its <see cref="FrameMetadata"/>. The image (or, for a
+    /// vector page, the rasterizer) is shared, not copied, and nothing is rendered.
+    /// </summary>
+    /// <param name="frameMetadata">The timing and disposal of the frame, or null to remove them.</param>
+    /// <returns>The new page.</returns>
+    public DocumentPage WithFrameMetadata(AnimationFrameMetadata? frameMetadata) =>
+        new(WidthPoints, HeightPoints, _rasterImage, _rasterizer, _pendingRotation, frameMetadata);
 
     /// <summary>
     /// Returns the page as a <see cref="RasterImage"/>.
@@ -101,7 +124,7 @@ public sealed class DocumentPage
 
         if (_rasterImage is not null)
         {
-            return FromRaster(_rasterImage.Rotate(angle));
+            return FromRaster(_rasterImage.Rotate(angle), FrameMetadata);
         }
 
         bool swap = angle.SwapsAxes();
@@ -110,7 +133,8 @@ public sealed class DocumentPage
             swap ? WidthPoints : HeightPoints,
             rasterImage: null,
             _rasterizer,
-            _pendingRotation.Then(angle));
+            _pendingRotation.Then(angle),
+            FrameMetadata);
     }
 
     /// <summary>
@@ -148,7 +172,7 @@ public sealed class DocumentPage
 
         if (_rasterImage is not null)
         {
-            return FromRaster(ApplyTransform(transform, _rasterImage));
+            return FromRaster(ApplyTransform(transform, _rasterImage), FrameMetadata);
         }
 
         // RenderToRaster applies the pending rotation before the transform; the new page then starts unrotated.
@@ -156,7 +180,8 @@ public sealed class DocumentPage
             WidthPoints,
             HeightPoints,
             rasterImage: null,
-            dpi => ApplyTransform(transform, RenderToRaster(dpi)));
+            dpi => ApplyTransform(transform, RenderToRaster(dpi)),
+            frameMetadata: FrameMetadata);
     }
 
     private static RasterImage ApplyTransform(Func<RasterImage, RasterImage> transform, RasterImage image) =>

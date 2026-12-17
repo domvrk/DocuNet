@@ -22,7 +22,7 @@ namespace DocuNet.Pdf.Html;
 ///   <c>max-width</c>/<c>height</c>, <c>box-sizing</c> and <c>margin: auto</c> centring; inline layout with mixed fonts,
 ///   word wrapping, <c>text-align</c> (including <c>justify</c>), <c>white-space</c>, decorations, sub/superscripts and
 ///   inline images and inline-blocks; lists; tables with <c>colspan</c>/<c>rowspan</c>, automatic column widths and
-///   repeated header rows; <c>data:</c> URI images (PNG, JPEG, BMP, TIFF).</item>
+///   repeated header rows; <c>data:</c> URI images (PNG, JPEG, BMP, TIFF, GIF).</item>
 ///   <item>Pagination with automatic breaks between lines, rows and images, and <c>page-break-before</c>/<c>-after</c>/
 ///   <c>-inside</c> (and <c>break-*</c>).</item>
 /// </list>

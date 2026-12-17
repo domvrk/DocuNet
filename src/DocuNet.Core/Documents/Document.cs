@@ -5,7 +5,7 @@ namespace DocuNet.Core.Documents;
 /// <summary>
 /// A format-agnostic, multi-page document container.
 /// Single-frame formats (PNG, JPEG) are represented as a 1-page document;
-/// multi-page formats (PDF, TIFF) hold 1 or more pages.
+/// multi-page formats (PDF, TIFF) and animations (GIF, one page per frame) hold 1 or more pages.
 /// </summary>
 /// <remarks>
 /// A document may own a backing resource that its lazily decoded pages read from (for example the TIFF or PDF
@@ -28,6 +28,12 @@ public sealed class Document : IDisposable
     /// <summary>The number of pages.</summary>
     public int PageCount => _pages.Count;
 
+    /// <summary>
+    /// Settings of the animation the pages are the frames of, or null for a document that is not animated or states none
+    /// (such as a GIF without a loop extension, which plays once). Documents derived from this one keep it.
+    /// </summary>
+    public AnimationMetadata? Animation { get; }
+
     /// <summary>Creates a document from <paramref name="pages"/>, without a backing resource.</summary>
     /// <param name="pages">The pages.</param>
     /// <param name="sourceFormat">The format the document was decoded from.</param>
@@ -41,11 +47,22 @@ public sealed class Document : IDisposable
     /// <param name="sourceFormat">The format the document was decoded from.</param>
     /// <param name="backingResource">A resource disposed with the document (once), or null.</param>
     public Document(IEnumerable<DocumentPage> pages, DocumentFormat sourceFormat, IDisposable? backingResource)
+        : this(pages, sourceFormat, backingResource, animation: null)
+    {
+    }
+
+    /// <summary>Creates a document whose pages are the frames of an animation.</summary>
+    /// <param name="pages">The pages; see <see cref="DocumentPage.FrameMetadata"/> for the timing of each.</param>
+    /// <param name="sourceFormat">The format the document was decoded from.</param>
+    /// <param name="backingResource">A resource disposed with the document (once), or null.</param>
+    /// <param name="animation">The animation settings, or null for a document that is not animated.</param>
+    public Document(IEnumerable<DocumentPage> pages, DocumentFormat sourceFormat, IDisposable? backingResource, AnimationMetadata? animation)
     {
         ArgumentNullException.ThrowIfNull(pages);
         _pages = [.. pages];
         SourceFormat = sourceFormat;
         _backingResource = backingResource;
+        Animation = animation;
     }
 
     /// <summary>Creates a one-page document from <paramref name="image"/>.</summary>
@@ -62,7 +79,7 @@ public sealed class Document : IDisposable
     /// <summary>Returns a new document with every page rotated clockwise by <paramref name="angle"/>.</summary>
     /// <remarks>
     /// Pages are rotated with <see cref="DocumentPage.Rotate(RotationAngle)"/>: raster pages are rotated now, lazily
-    /// decoded pages stay lazy and are rotated when rendered. The result keeps <see cref="SourceFormat"/> but does not
+    /// decoded pages stay lazy and are rotated when rendered. The result keeps <see cref="SourceFormat"/> and <see cref="Animation"/> but does not
     /// take over this document's backing resource: when this document owns one (a lazily decoded PDF or TIFF), keep
     /// this document undisposed for as long as the rotated document's lazy pages are rendered. Disposing the rotated
     /// document does not release it.
@@ -80,13 +97,13 @@ public sealed class Document : IDisposable
             pages.Add(page.Rotate(angle));
         }
 
-        return new Document(pages, SourceFormat, backingResource: null);
+        return new Document(pages, SourceFormat, backingResource: null, Animation);
     }
 
     /// <summary>Returns a new document in which only the page at <paramref name="pageIndex"/> is rotated clockwise by <paramref name="angle"/>.</summary>
     /// <remarks>
     /// The other pages are kept as they are (the same <see cref="DocumentPage"/> instances). The rotated page follows
-    /// <see cref="DocumentPage.Rotate(RotationAngle)"/>. The result keeps <see cref="SourceFormat"/> but does not take
+    /// <see cref="DocumentPage.Rotate(RotationAngle)"/>. The result keeps <see cref="SourceFormat"/> and <see cref="Animation"/> but does not take
     /// over this document's backing resource: when this document owns one (a lazily decoded PDF or TIFF), keep this
     /// document undisposed for as long as the new document's lazy pages are rendered. Disposing the new document does
     /// not release it.
@@ -106,7 +123,7 @@ public sealed class Document : IDisposable
 
         var pages = new List<DocumentPage>(_pages);
         pages[pageIndex] = _pages[pageIndex].Rotate(angle);
-        return new Document(pages, SourceFormat, backingResource: null);
+        return new Document(pages, SourceFormat, backingResource: null, Animation);
     }
 
     /// <summary>
@@ -116,7 +133,7 @@ public sealed class Document : IDisposable
     /// <remarks>
     /// Pages are transformed with <see cref="DocumentPage.Transform"/>: raster pages are transformed now, lazily
     /// decoded pages stay lazy and are transformed one at a time as they are rendered (for example while the result is
-    /// encoded). The result keeps <see cref="SourceFormat"/> but does not take over this document's backing resource:
+    /// encoded). The result keeps <see cref="SourceFormat"/> and <see cref="Animation"/> but does not take over this document's backing resource:
     /// when this document owns one (a lazily decoded PDF or TIFF), keep this document undisposed for as long as the
     /// transformed document's lazy pages are rendered. Disposing the transformed document does not release it.
     /// </remarks>
@@ -134,7 +151,7 @@ public sealed class Document : IDisposable
             pages.Add(page.Transform(transform));
         }
 
-        return new Document(pages, SourceFormat, backingResource: null);
+        return new Document(pages, SourceFormat, backingResource: null, Animation);
     }
 
     /// <summary>
@@ -143,7 +160,7 @@ public sealed class Document : IDisposable
     /// </summary>
     /// <remarks>
     /// The other pages are kept as they are (the same <see cref="DocumentPage"/> instances). The transformed page
-    /// follows <see cref="DocumentPage.Transform"/>. The result keeps <see cref="SourceFormat"/> but does not take over
+    /// follows <see cref="DocumentPage.Transform"/>. The result keeps <see cref="SourceFormat"/> and <see cref="Animation"/> but does not take over
     /// this document's backing resource: when this document owns one (a lazily decoded PDF or TIFF), keep this document
     /// undisposed for as long as the new document's lazy pages are rendered. Disposing the new document does not
     /// release it.
@@ -162,7 +179,7 @@ public sealed class Document : IDisposable
 
         var pages = new List<DocumentPage>(_pages);
         pages[pageIndex] = _pages[pageIndex].Transform(transform);
-        return new Document(pages, SourceFormat, backingResource: null);
+        return new Document(pages, SourceFormat, backingResource: null, Animation);
     }
 
     /// <summary>Releases the owned backing resource, if any. Safe to call more than once and from several threads.</summary>

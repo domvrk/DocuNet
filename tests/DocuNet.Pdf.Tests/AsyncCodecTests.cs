@@ -3,6 +3,7 @@ using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
 using DocuNet.Imaging;
 using DocuNet.Imaging.Bmp;
+using DocuNet.Imaging.Gif;
 using DocuNet.Imaging.Jpeg;
 using DocuNet.Imaging.Png;
 using DocuNet.Imaging.Tiff;
@@ -71,6 +72,9 @@ public sealed class AsyncCodecTests
         { DocumentFormat.Pdf, DocumentFormat.Bmp },
         { DocumentFormat.Png, DocumentFormat.Tiff },
         { DocumentFormat.Bmp, DocumentFormat.Jpeg },
+        { DocumentFormat.Gif, DocumentFormat.Pdf },
+        { DocumentFormat.Pdf, DocumentFormat.Gif },
+        { DocumentFormat.Tiff, DocumentFormat.Gif },
     };
 
     [Theory]
@@ -90,7 +94,7 @@ public sealed class AsyncCodecTests
     public async Task Codec_DecodeAsync_And_EncodeAsync_Never_Use_Synchronous_IO()
     {
         RasterImage image = Pattern(23, 19, PixelFormat.Rgb24, 96, 96);
-        IFormatCodec[] codecs = [new PngCodec(), new JpegCodec(), new BmpCodec(), new TiffCodec(), new PdfCodec()];
+        IFormatCodec[] codecs = [new PngCodec(), new JpegCodec(), new BmpCodec(), new TiffCodec(), new GifCodec(), new PdfCodec()];
         foreach (IFormatCodec codec in codecs)
         {
             await using AsyncOnlyStream output = AsyncOnlyStream.ForWriting();
@@ -629,6 +633,7 @@ public sealed class AsyncCodecTests
             DocumentFormat.Png => Encode(new PngCodec(), Document.FromRaster(image)),
             DocumentFormat.Jpeg => Encode(new JpegCodec(), Document.FromRaster(image)),
             DocumentFormat.Bmp => Encode(new BmpCodec(), Document.FromRaster(image)),
+            DocumentFormat.Gif => Encode(new GifCodec(), Document.FromRaster(image)),
             DocumentFormat.Pdf => new PdfDocumentBuilder().AddImagePage(image).ToArray(),
             _ => throw new ArgumentOutOfRangeException(nameof(format)),
         };

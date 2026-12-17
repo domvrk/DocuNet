@@ -162,12 +162,8 @@ public sealed class PdfCodec : IFormatCodec, ILeadingSignatureCodec
     /// <summary>Wraps the requested pages of <paramref name="pdf"/> in a document that owns (and disposes) it.</summary>
     private Document CreateDocument(PdfDocument pdf, int start, int? requestedCount)
     {
-        // The whole document must fit MaxPages, whatever range is requested; the page tree walk stops at the limit.
-        if (!pdf.TryGetPages(_limits.MaxPages, out IReadOnlyList<PdfPage> allPages))
-        {
-            throw ImageCodecException.LimitExceeded($"PDF: the document has more than {_limits.MaxPages} pages (the page limit)");
-        }
-
+        // The whole document must fit MaxPages, whatever range is requested.
+        IReadOnlyList<PdfPage> allPages = LoadPages(pdf);
         int pageTotal = allPages.Count;
 
         // StartPage 0 of an empty document is an empty range; any later start is out of range, pages or not.
@@ -238,12 +234,73 @@ public sealed class PdfCodec : IFormatCodec, ILeadingSignatureCodec
         return new ValueTask(new PdfDocumentBuilder().StreamImagePagesAsync(output, document.Pages, options.RenderDpi, imageOptions, cancellationToken));
     }
 
-    private DocumentPage CreatePage(PdfDocument pdf, PdfPage page)
+    /// <inheritdoc />
+    /// <remarks>
+    /// Reads the cross-reference data and walks the page tree to count the pages; no page content is read or rendered. The
+    /// size is the first page's visible size in points, also reported in pixels at 72 DPI, and there is no pixel format. A
+    /// seekable <paramref name="input"/> is read in place; a non-seekable one is copied first, as by <see cref="Decode"/>,
+    /// and the copy released before returning.
+    /// </remarks>
+    /// <exception cref="ImageCodecException">The input exceeds <see cref="ImageDecodeLimits.MaxInputBytes"/> or <see cref="ImageDecodeLimits.MaxPages"/>.</exception>
+    /// <exception cref="PdfParseException">The input is not a readable PDF, or has no pages.</exception>
+    /// <exception cref="NotSupportedException">The input is an encrypted PDF (in strict and lenient mode alike).</exception>
+    public DocumentInfo Identify(Stream input)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        using PdfDocument pdf = PdfDocument.OpenStreaming(input, _openOptions, _limits.MaxInputBytes);
+        return Describe(pdf);
+    }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// Like <see cref="Identify"/>, but reads only a <see cref="MemoryStream"/> or <see cref="FileStream"/> in place; any
+    /// other input is copied first with asynchronous reads only, as by <see cref="DecodeAsync"/>.
+    /// </remarks>
+    /// <exception cref="ImageCodecException">The input exceeds <see cref="ImageDecodeLimits.MaxInputBytes"/> or <see cref="ImageDecodeLimits.MaxPages"/>.</exception>
+    /// <exception cref="PdfParseException">The input is not a readable PDF, or has no pages.</exception>
+    /// <exception cref="NotSupportedException">The input is an encrypted PDF (in strict and lenient mode alike).</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public ValueTask<DocumentInfo> IdentifyAsync(Stream input, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        return IdentifyCoreAsync(input, cancellationToken);
+    }
+
+    private async ValueTask<DocumentInfo> IdentifyCoreAsync(Stream input, CancellationToken cancellationToken)
+    {
+        using PdfDocument pdf = await PdfDocument.OpenStreamingAsync(input, _openOptions, _limits.MaxInputBytes, cancellationToken).ConfigureAwait(false);
+        return Describe(pdf, cancellationToken);
+    }
+
+    private DocumentInfo Describe(PdfDocument pdf, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        IReadOnlyList<PdfPage> pages = LoadPages(pdf, cancellationToken);
+        if (pages.Count == 0)
+        {
+            throw new PdfParseException("The PDF has no pages to identify.");
+        }
+
+        (double width, double height) = VisibleSize(pages[0]);
+        return DocumentInfo.FromVector(DocumentFormat.Pdf, width, height, pages.Count);
+    }
+
+    /// <summary>All pages; a document over <see cref="ImageDecodeLimits.MaxPages"/> is rejected, the page tree walk stopping at the limit.</summary>
+    private IReadOnlyList<PdfPage> LoadPages(PdfDocument pdf, CancellationToken cancellationToken = default) =>
+        pdf.TryGetPages(_limits.MaxPages, out IReadOnlyList<PdfPage> pages, cancellationToken)
+            ? pages
+            : throw ImageCodecException.LimitExceeded($"PDF: the document has more than {_limits.MaxPages} pages (the page limit)");
+
+    /// <summary>The page's visible size in points, as rotated by its <c>/Rotate</c> entry.</summary>
+    private static (double Width, double Height) VisibleSize(PdfPage page)
     {
         PdfRectangle box = PdfPageRenderer.VisibleBox(page);
-        bool swap = page.Rotation is 90 or 270;
-        double width = swap ? box.Height : box.Width;
-        double height = swap ? box.Width : box.Height;
+        return page.Rotation is 90 or 270 ? (box.Height, box.Width) : (box.Width, box.Height);
+    }
+
+    private DocumentPage CreatePage(PdfDocument pdf, PdfPage page)
+    {
+        (double width, double height) = VisibleSize(page);
         ImageDecodeLimits limits = _limits;
         return DocumentPage.FromVector(width, height, dpi =>
         {

@@ -32,12 +32,30 @@ public interface IFormatCodec
     /// <summary>Encodes <paramref name="document"/> to <paramref name="output"/>.</summary>
     /// <remarks>
     /// Single-image formats (PNG, JPEG, BMP) write only the first page of a multi-page document; multi-page formats
-    /// (PDF, TIFF) write every page.
+    /// (PDF, TIFF, and GIF as an animation) write every page.
     /// </remarks>
     /// <param name="document">The document to encode.</param>
     /// <param name="output">The output stream, written from its current position.</param>
     /// <param name="options">Render DPI for vector pages and lossy quality (default <see cref="EncodeOptions.Default"/>).</param>
     void Encode(Document document, Stream output, EncodeOptions? options = null);
+
+    /// <summary>
+    /// Reads the format, page count and first page's size, resolution and pixel format from <paramref name="input"/>,
+    /// starting at its current position.
+    /// </summary>
+    /// <remarks>
+    /// The default implementation, kept for codecs written before this method was added, decodes the whole document with
+    /// <see cref="Decode"/> and describes the result. The built-in codecs override it to read only the headers, without
+    /// decompressing any pixel data; a file they identify may therefore still fail to decode. Where a seekable
+    /// <paramref name="input"/> is left is unspecified (<see cref="CodecRegistry.Identify"/> rewinds it).
+    /// </remarks>
+    /// <param name="input">The encoded input.</param>
+    /// <returns>The document's description.</returns>
+    DocumentInfo Identify(Stream input)
+    {
+        using Document document = Decode(input);
+        return DocumentInfo.FromDocument(document, Format);
+    }
 
     /// <summary>
     /// Asynchronously decodes a document from <paramref name="input"/>, observing <paramref name="cancellationToken"/>.
@@ -64,6 +82,25 @@ public interface IFormatCodec
         {
             return ValueTask.FromException<Document>(ex);
         }
+    }
+
+    /// <summary>
+    /// Asynchronously reads the format, page count and first page's size, resolution and pixel format from
+    /// <paramref name="input"/>, observing <paramref name="cancellationToken"/>.
+    /// </summary>
+    /// <remarks>
+    /// The default implementation, kept for codecs written before this method was added, decodes the whole document with
+    /// <see cref="DecodeAsync"/> and describes the result. The built-in codecs override it to read only the headers, with
+    /// <see cref="Stream.ReadAsync(Memory{byte}, CancellationToken)"/> only (see <see cref="Identify"/>).
+    /// </remarks>
+    /// <param name="input">The encoded input.</param>
+    /// <param name="cancellationToken">Cancels the operation.</param>
+    /// <returns>The document's description.</returns>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    async ValueTask<DocumentInfo> IdentifyAsync(Stream input, CancellationToken cancellationToken = default)
+    {
+        using Document document = await DecodeAsync(input, options: null, cancellationToken).ConfigureAwait(false);
+        return DocumentInfo.FromDocument(document, Format);
     }
 
     /// <summary>

@@ -1,7 +1,7 @@
 namespace DocuNet.Imaging;
 
 /// <summary>
-/// Thrown when an image file (PNG, JPEG, TIFF) is malformed, truncated, corrupt, unsupported,
+/// Thrown when an image file (PNG, JPEG, TIFF, BMP, GIF) is malformed, truncated, corrupt, unsupported,
 /// or exceeds the configured <see cref="ImageDecodeLimits"/>.
 /// </summary>
 /// <remarks>
@@ -36,4 +36,15 @@ public class ImageCodecException : Exception
 
     /// <summary>Creates an exception for a resource budget violation (<see cref="IsLimitExceeded"/> is true).</summary>
     public static ImageCodecException LimitExceeded(string message) => new(message) { IsLimitExceeded = true };
+
+    /// <summary>
+    /// True when the exceeded budget is one for decoded pixels (<see cref="ImageDecodeLimits.MaxPixelBufferBytes"/> or
+    /// <see cref="ImageDecodeLimits.MaxTotalPixelBytes"/>), false for any other limit (dimensions, pages, input size).
+    /// </summary>
+    internal bool IsPixelLimitExceeded { get; private init; }
+
+    /// <summary>
+    /// Creates an exception for a violated pixel budget (<see cref="IsLimitExceeded"/> and <see cref="IsPixelLimitExceeded"/> are true).
+    /// </summary>
+    internal static ImageCodecException PixelLimitExceeded(string message) => new(message) { IsLimitExceeded = true, IsPixelLimitExceeded = true };
 }

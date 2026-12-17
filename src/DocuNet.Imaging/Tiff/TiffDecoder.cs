@@ -101,7 +101,45 @@ internal sealed class TiffDecoder : IDisposable
     /// <summary>Reads the structure of the TIFF in <paramref name="source"/>, which the returned document owns (or which is disposed on failure).</summary>
     private static Document Decode(TiffByteSource source, DecodeOptions options, ImageDecodeLimits limits)
     {
-        TiffDecoder? decoder = null;
+        TiffDecoder decoder = Open(source, limits);
+        try
+        {
+            List<DocumentPage> pages = decoder.ReadPages(options);
+            return new Document(pages, DocumentFormat.Tiff, decoder);
+        }
+        catch
+        {
+            decoder.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Reads the IFD chain and the first page's IFD of <paramref name="input"/>; no strip table or strip is read or
+    /// validated. Streams are accessed as by <see cref="Decode(Stream, DecodeOptions, ImageDecodeLimits)"/>.
+    /// </summary>
+    public static DocumentInfo Identify(Stream input, ImageDecodeLimits limits, CancellationToken cancellationToken = default) =>
+        Identify(TiffByteSource.Open(input, limits), limits, cancellationToken);
+
+    /// <summary>Asynchronous counterpart of <see cref="Identify(Stream, ImageDecodeLimits, CancellationToken)"/>, accessing streams as <see cref="DecodeAsync"/> does.</summary>
+    public static async ValueTask<DocumentInfo> IdentifyAsync(Stream input, ImageDecodeLimits limits, CancellationToken cancellationToken) =>
+        Identify(await TiffByteSource.OpenAsync(input, limits, cancellationToken).ConfigureAwait(false), limits, cancellationToken);
+
+    private static DocumentInfo Identify(TiffByteSource source, ImageDecodeLimits limits, CancellationToken cancellationToken)
+    {
+        using TiffDecoder decoder = Open(source, limits);
+        List<long> ifdOffsets = decoder.ReadIfdChain(decoder.ReadFirstIfdOffset(), cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        Dictionary<ushort, Entry> ifd = decoder.ReadPageIfd(ifdOffsets[0]);
+        PageLayout layout = PageLayout.Read(decoder, ifd);
+        CheckCompression(layout.Compression);
+        (double dpiX, double dpiY) = decoder.ReadResolution(ifd);
+        return new DocumentInfo(DocumentFormat.Tiff, layout.Width, layout.Height, dpiX, dpiY, ifdOffsets.Count, layout.OutputFormat);
+    }
+
+    /// <summary>Checks the byte-order mark and creates a decoder owning <paramref name="source"/>, which is disposed on failure.</summary>
+    private static TiffDecoder Open(TiffByteSource source, ImageDecodeLimits limits)
+    {
         try
         {
             Span<byte> header = stackalloc byte[8];
@@ -116,21 +154,11 @@ internal sealed class TiffDecoder : IDisposable
                 throw new ImageCodecException("TIFF: missing byte-order mark");
             }
 
-            decoder = new TiffDecoder(source, header[0] == (byte)'M', limits);
-            List<DocumentPage> pages = decoder.ReadPages(options);
-            return new Document(pages, DocumentFormat.Tiff, decoder);
+            return new TiffDecoder(source, header[0] == (byte)'M', limits);
         }
         catch
         {
-            if (decoder is not null)
-            {
-                decoder.Dispose();
-            }
-            else
-            {
-                source.Dispose();
-            }
-
+            source.Dispose();
             throw;
         }
     }
@@ -153,7 +181,8 @@ internal sealed class TiffDecoder : IDisposable
         }
     }
 
-    private List<DocumentPage> ReadPages(DecodeOptions options)
+    /// <summary>Checks the magic number and returns the offset of the first IFD.</summary>
+    private long ReadFirstIfdOffset()
     {
         ushort magic = ReadUInt16(2);
         if (magic == 43)
@@ -166,7 +195,19 @@ internal sealed class TiffDecoder : IDisposable
             throw new ImageCodecException($"TIFF: invalid magic number {magic}");
         }
 
-        List<long> ifdOffsets = ReadIfdChain(ReadUInt32(4));
+        return ReadUInt32(4);
+    }
+
+    /// <summary>Reads a page's IFD, rejecting tiled images.</summary>
+    private Dictionary<ushort, Entry> ReadPageIfd(long offset)
+    {
+        Dictionary<ushort, Entry> ifd = ReadIfd(offset);
+        return ifd.ContainsKey(TiffTags.TileWidth) ? throw new ImageCodecException("TIFF: tiled images are not supported") : ifd;
+    }
+
+    private List<DocumentPage> ReadPages(DecodeOptions options)
+    {
+        List<long> ifdOffsets = ReadIfdChain(ReadFirstIfdOffset());
 
         int start = options.StartPage ?? 0;
         if (start < 0 || options.PageCount < 0)
@@ -184,12 +225,7 @@ internal sealed class TiffDecoder : IDisposable
         var pages = new List<DocumentPage>(count);
         for (int i = start; i < start + count; i++)
         {
-            Dictionary<ushort, Entry> ifd = ReadIfd(ifdOffsets[i]);
-            if (ifd.ContainsKey(TiffTags.TileWidth))
-            {
-                throw new ImageCodecException("TIFF: tiled images are not supported");
-            }
-
+            Dictionary<ushort, Entry> ifd = ReadPageIfd(ifdOffsets[i]);
             PageLayout layout = PageLayout.Read(this, ifd);
 
             // Check each page's pixel buffer against the per-page limits before anything is allocated or decoded.
@@ -198,7 +234,7 @@ internal sealed class TiffDecoder : IDisposable
             int pixelBytes = ImageIO.CheckPixelBuffer(layout.Width, layout.Height, layout.OutputFormat, _limits, Fmt);
             if (pixelBytes > _limits.MaxTotalPixelBytes)
             {
-                throw ImageCodecException.LimitExceeded($"TIFF: page pixel buffer of {pixelBytes} bytes exceeds the {_limits.MaxTotalPixelBytes} byte per-page pixel limit");
+                throw ImageCodecException.PixelLimitExceeded($"TIFF: page pixel buffer of {pixelBytes} bytes exceeds the {_limits.MaxTotalPixelBytes} byte per-page pixel limit");
             }
 
             PageInfo info = ReadPageInfo(ifd, layout, pixelBytes);
@@ -351,12 +387,13 @@ internal sealed class TiffDecoder : IDisposable
         }
     }
 
-    private List<long> ReadIfdChain(long offset)
+    private List<long> ReadIfdChain(long offset, CancellationToken cancellationToken = default)
     {
         var offsets = new List<long>();
         var seen = new HashSet<long>();
         while (offset != 0 && seen.Add(offset)) // a repeated offset is a loop: stop there
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (offsets.Count >= _limits.MaxPages)
             {
                 throw ImageCodecException.LimitExceeded($"TIFF: more than {_limits.MaxPages} pages");

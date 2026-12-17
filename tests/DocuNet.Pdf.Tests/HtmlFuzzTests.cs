@@ -1698,7 +1698,7 @@ internal static class HtmlFuzz
             TestImage(1, PixelFormat.Rgba32),
         ];
 
-        DocuNet.Core.Codecs.IFormatCodec[] codecs = [new PngCodec(), new JpegCodec(), new BmpCodec(), new TiffCodec()];
+        DocuNet.Core.Codecs.IFormatCodec[] codecs = [new PngCodec(), new JpegCodec(), new BmpCodec(), new TiffCodec(), new DocuNet.Imaging.Gif.GifCodec()];
         foreach (RasterImage raster in rasters)
         {
             foreach (DocuNet.Core.Codecs.IFormatCodec codec in codecs)

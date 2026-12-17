@@ -156,13 +156,22 @@ public sealed class JpegCodecTests
     }
 
     [Fact]
-    public void Rejects_Progressive_And_Malformed_Files()
+    public void Rejects_Unsupported_Processes_And_Malformed_Files()
     {
         byte[] jpeg = Encode(_codec, Smooth(16, 16, PixelFormat.Rgb24));
 
+        // Lossless, hierarchical, arithmetic-coded and progressive arithmetic-coded frames.
+        foreach (byte marker in new byte[] { 0xC3, 0xC5, 0xC9, 0xCA })
+        {
+            byte[] unsupported = (byte[])jpeg.Clone();
+            unsupported[FindMarker(unsupported, 0xC0) + 1] = marker;
+            Assert.Contains("unsupported", Assert.Throws<ImageCodecException>(() => Decode(_codec, unsupported)).Message);
+        }
+
+        // A progressive frame whose scan is a sequential one.
         byte[] progressive = (byte[])jpeg.Clone();
         progressive[FindMarker(progressive, 0xC0) + 1] = 0xC2;
-        Assert.Contains("unsupported", Assert.Throws<ImageCodecException>(() => Decode(_codec, progressive)).Message);
+        Assert.Contains("spectral selection", Assert.Throws<ImageCodecException>(() => Decode(_codec, progressive)).Message);
 
         Assert.Throws<ImageCodecException>(() => Decode(_codec, jpeg[..(FindMarker(jpeg, 0xDA) - 1)])); // no scan
         Assert.Throws<ImageCodecException>(() => Decode(_codec, [0xFF, 0xD8, 0xFF]));

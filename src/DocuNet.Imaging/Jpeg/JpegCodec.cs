@@ -9,22 +9,33 @@ namespace DocuNet.Imaging.Jpeg;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Decoding supports two Huffman-coded sequential processes, both with 8-bit samples only:
-/// 8-bit baseline (<c>SOF0</c>, 8-bit quantization tables) and 8-bit extended sequential (<c>SOF1</c>, which may
-/// also use 16-bit quantization tables and up to four Huffman tables per class). Files have 1 (grayscale →
-/// <c>Gray8</c>) or 3 (YCbCr, or Adobe RGB → <c>Rgb24</c>) components, any sampling factors (4:4:4, 4:2:2,
-/// 4:2:0, ...), restart markers and JFIF density. 12-bit <c>SOF1</c> files, progressive, lossless,
-/// arithmetic-coded and CMYK files are rejected with an <see cref="ImageCodecException"/>.
+/// Decoding supports the Huffman-coded DCT processes with 8-bit samples: baseline (<c>SOF0</c>, 8-bit quantization
+/// tables), extended sequential (<c>SOF1</c>, which may also use 16-bit quantization tables and up to four Huffman
+/// tables per class) and progressive (<c>SOF2</c>, spectral selection and successive approximation). Files have 1
+/// (grayscale → <c>Gray8</c>), 3 (YCbCr, or Adobe RGB → <c>Rgb24</c>) or 4 (CMYK, or Adobe YCCK → <c>Rgb24</c>)
+/// components, any sampling factors (4:4:4, 4:2:2, 4:2:0, ...), restart markers and JFIF density. 12-bit, lossless,
+/// hierarchical and arithmetic-coded files are rejected with an <see cref="ImageCodecException"/>.
+/// </para>
+/// <para>
+/// CMYK is converted to RGB with a simple device-independent formula, <c>R = (1 - C)(1 - K)</c>; an embedded CMYK ICC
+/// profile is neither applied nor attached. Files with an Adobe <c>APP14</c> marker store the inks inverted, as Adobe
+/// applications write them; files without one store plain ink amounts.
+/// </para>
+/// <para>
+/// A progressive file needs its quantized coefficients in memory while it is read: 2 bytes per sample, where each
+/// component's buffer must fit <see cref="ImageDecodeLimits.MaxPixelBufferBytes"/>, and the most that is in memory at
+/// once (coefficients, then decoded sample planes and the output pixels) <see cref="ImageDecodeLimits.MaxTotalPixelBytes"/>.
 /// </para>
 /// <para>
 /// Decoding is strict: truncated entropy-coded data, a missing <c>EOI</c> marker, wrong or missing restart
-/// markers, components that no scan decodes, zero quantization entries and invalid Huffman tables or
-/// symbols are all rejected rather than decoded as zeros.
+/// markers, components that no scan decodes, out-of-order scans of a progressive file, zero quantization entries
+/// and invalid Huffman tables or symbols are all rejected rather than decoded as zeros.
 /// </para>
 /// <para>
-/// Encoding writes the first page as a baseline JFIF file using the Annex K Huffman tables and IJG quality
-/// scaling of the Annex K quantization tables (<see cref="EncodeOptions.Quality"/>, default 90). <c>Gray8</c> pages become
-/// single-component files; everything else is converted to YCbCr, with alpha composited onto white.
+/// Encoding writes the first page as a baseline JFIF file using the Annex K Huffman tables, or as a progressive one
+/// with optimized tables (<see cref="JpegEncoderOptions.Progressive"/>), with IJG quality scaling of the Annex K
+/// quantization tables (<see cref="EncodeOptions.Quality"/>, default 90). <c>Gray8</c> pages become single-component files;
+/// everything else is converted to YCbCr, with alpha composited onto white.
 /// </para>
 /// </remarks>
 public sealed class JpegCodec : IFormatCodec
@@ -115,5 +126,25 @@ public sealed class JpegCodec : IFormatCodec
         ArgumentNullException.ThrowIfNull(output);
         options ??= EncodeOptions.Default;
         return ImageIO.EncodeBufferedAsync(output, buffer => JpegEncoder.Encode(ImageIO.RenderFirstPage(document, options.RenderDpi, "JPEG"), buffer, options.Quality ?? JpegEncoder.DefaultQuality, _encoderOptions), cancellationToken);
+    }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// Reads the marker segments up to the frame header; the tables and scans after it are neither read nor validated.
+    /// The dimension and input size limits apply; the pixel buffer limits do not, as no pixels are decoded.
+    /// </remarks>
+    /// <exception cref="ImageCodecException">The headers are not those of a supported JPEG, or exceed the decode limits.</exception>
+    public DocumentInfo Identify(Stream input) =>
+        HeaderReader.Run(JpegDecoder.IdentifyAsync(HeaderReader.ForSync(input, _limits, "JPEG"), _limits));
+
+    /// <inheritdoc />
+    /// <remarks>Reads the same headers as <see cref="Identify"/>, with asynchronous reads only.</remarks>
+    /// <exception cref="ImageCodecException">The headers are not those of a supported JPEG, or exceed the decode limits.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public ValueTask<DocumentInfo> IdentifyAsync(Stream input, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        cancellationToken.ThrowIfCancellationRequested();
+        return JpegDecoder.IdentifyAsync(HeaderReader.ForAsync(input, _limits, "JPEG", cancellationToken), _limits);
     }
 }

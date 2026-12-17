@@ -18,6 +18,8 @@
   <ItemGroup>
     <!-- Synthetic ICC profile builder shared with the imaging tests. -->
     <Compile Include="..\DocuNet.Imaging.Tests\IccTestProfiles.cs" Link="IccTestProfiles.cs" />
+    <!-- JPEG files the encoder cannot write (CMYK, YCCK), shared with the imaging tests. -->
+    <Compile Include="..\DocuNet.Imaging.Tests\JpegTestWriter.cs" Link="JpegTestWriter.cs" />
   </ItemGroup>
 
 </Project>

@@ -579,6 +579,64 @@ public sealed class HtmlToPdfConverterTests
     }
 
     [Fact]
+    public void Gif_Data_Uris_Show_Their_First_Frame_Within_The_Pixel_Budget()
+    {
+        using var gif = new MemoryStream();
+        new DocuNet.Imaging.Gif.GifCodec().Encode(
+            new DocuNet.Core.Documents.Document([DocuNet.Core.Documents.DocumentPage.FromRaster(SolidImage(10, 10, Green)), DocuNet.Core.Documents.DocumentPage.FromRaster(SolidImage(10, 10, RgbaColor.Black))]), gif);
+        string html = $"<img src='data:image/gif;base64,{System.Convert.ToBase64String(gif.ToArray())}' width=100 height=100 alt=x>";
+
+        var options = SmallPage(300, 300);
+        options.ImageDecodeLimits = new ImageDecodeLimits { MaxTotalPixelBytes = 10 * 10 * 4 }; // one Rgba32 frame
+        using PdfDocument document = Open(html, options);
+        Assert.Single(document.Pages[0].GetImageXObjects());
+        Assert.True(Near(PixelFromTop(Render(document.Pages[0]), 50, 50), Green));
+
+        options.ImageDecodeLimits = new ImageDecodeLimits { MaxTotalPixelBytes = (10 * 10 * 4) - 1 };
+        Assert.Throws<HtmlToPdfException>(() => HtmlToPdfConverter.Convert(html, options));
+    }
+
+    [Fact]
+    public void Only_An_Exhausted_Pixel_Budget_Aborts_The_Conversion()
+    {
+        static string GifUri(params RasterImage[] frames)
+        {
+            using var gif = new MemoryStream();
+            new DocuNet.Imaging.Gif.GifCodec().Encode(
+                new DocuNet.Core.Documents.Document(frames.Select(f => DocuNet.Core.Documents.DocumentPage.FromRaster(f))), gif);
+            return $"data:image/gif;base64,{System.Convert.ToBase64String(gif.ToArray())}";
+        }
+
+        // After the first image (300 bytes) 1700 are left, less than the limit of a single image.
+        var options = SmallPage(300, 300);
+        options.ImageDecodeLimits = new ImageDecodeLimits { MaxPixelBufferBytes = 2_000, MaxTotalPixelBytes = 2_000, MaxPages = 1, MaxWidth = 50, MaxHeight = 50 };
+        string first = $"<img src='{PngDataUri(SolidImage(10, 10, Red))}'>";
+        string[] rejected =
+        [
+            GifUri(SolidImage(2, 2, Green), SolidImage(2, 2, Red)), // MaxPages
+            PngDataUri(SolidImage(51, 1, Green)), // MaxWidth
+            PngDataUri(SolidImage(1, 51, Green)), // MaxHeight
+        ];
+        foreach (string uri in rejected)
+        {
+            using PdfDocument document = Open($"{first}<img src='{uri}' alt='fallback'>", options);
+            Assert.Single(document.Pages[0].GetImageXObjects());
+            Assert.Equal("fallback", AllText(document.Pages[0]).Trim());
+        }
+
+        // 21 x 21 Rgba32 (1764 bytes) and 24 x 24 Rgb24 (1728 bytes) fit on their own, but not in what is left.
+        foreach (string uri in new[] { GifUri(SolidImage(21, 21, Green)), PngDataUri(SolidImage(24, 24, Green)) })
+        {
+            using (PdfDocument document = Open($"<img src='{uri}' alt='fallback'>", options))
+            {
+                Assert.Single(document.Pages[0].GetImageXObjects());
+            }
+
+            Assert.Throws<HtmlToPdfException>(() => HtmlToPdfConverter.Convert($"{first}<img src='{uri}' alt='fallback'>", options));
+        }
+    }
+
+    [Fact]
     public void Images_Without_A_Resolver_Or_With_Bad_Data_Fall_Back_To_Alt_Text()
     {
         const string Html = "<img src='http://example.com/x.png' alt='remote'><img src='data:image/png;base64,AAAA' alt='broken'>"

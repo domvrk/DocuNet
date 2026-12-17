@@ -97,4 +97,24 @@ public sealed class PngCodec : IFormatCodec
         options ??= EncodeOptions.Default;
         return ImageIO.EncodeBufferedAsync(output, buffer => PngEncoder.Encode(ImageIO.RenderFirstPage(document, options.RenderDpi, "PNG"), buffer), cancellationToken);
     }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// Reads the chunks before the first <c>IDAT</c> chunk, whose image data is neither read nor validated.
+    /// The dimension and input size limits apply; the pixel buffer limits do not, as no pixels are decoded.
+    /// </remarks>
+    /// <exception cref="ImageCodecException">The headers are not those of a supported PNG, or exceed the decode limits.</exception>
+    public DocumentInfo Identify(Stream input) =>
+        HeaderReader.Run(PngDecoder.IdentifyAsync(HeaderReader.ForSync(input, _limits, "PNG"), _limits));
+
+    /// <inheritdoc />
+    /// <remarks>Reads the same headers as <see cref="Identify"/>, with asynchronous reads only.</remarks>
+    /// <exception cref="ImageCodecException">The headers are not those of a supported PNG, or exceed the decode limits.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public ValueTask<DocumentInfo> IdentifyAsync(Stream input, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        cancellationToken.ThrowIfCancellationRequested();
+        return PngDecoder.IdentifyAsync(HeaderReader.ForAsync(input, _limits, "PNG", cancellationToken), _limits);
+    }
 }

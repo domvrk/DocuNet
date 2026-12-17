@@ -6,17 +6,17 @@ namespace DocuNet.Pdf.Writing;
 /// <summary>The header facts of a JPEG file needed to embed it in a PDF without decoding it.</summary>
 /// <param name="Width">Image width in pixels.</param>
 /// <param name="Height">Image height in pixels.</param>
-/// <param name="Components">Number of color components: 1 (gray) or 3 (YCbCr/RGB).</param>
-/// <param name="AdobeTransform">The transform byte of an Adobe <c>APP14</c> segment (0 = RGB, 1 = YCbCr), or null if absent.</param>
+/// <param name="Components">Number of color components: 1 (gray), 3 (YCbCr/RGB) or 4 (CMYK/YCCK).</param>
+/// <param name="AdobeTransform">The transform byte of an Adobe <c>APP14</c> segment (0 = RGB or CMYK, 1 = YCbCr, 2 = YCCK), or null if absent. As in the decoder, the last one anywhere before <c>EOI</c> counts, also between scans.</param>
 /// <param name="DpiX">Horizontal resolution from the JFIF header, if it specifies physical units.</param>
 /// <param name="DpiY">Vertical resolution from the JFIF header, if it specifies physical units.</param>
 internal readonly record struct JpegHeaderInfo(int Width, int Height, int Components, int? AdobeTransform, double? DpiX, double? DpiY)
 {
     /// <summary>
-    /// Walks the JPEG marker segments from <c>SOI</c> through the first <c>SOS</c> and checks that an <c>EOI</c>
-    /// follows the scan data, without decoding the entropy-coded data. Only what <see cref="Imaging.Jpeg.JpegCodec"/>
-    /// can decode again on extraction is accepted: 8-bit baseline (<c>SOF0</c>) or extended sequential
-    /// (<c>SOF1</c>) frames with 1 or 3 components.
+    /// Walks the JPEG marker segments from <c>SOI</c> to <c>EOI</c>, which must be there, without decoding the
+    /// entropy-coded data; after the first <c>SOS</c> only Adobe segments are looked at. Only what <see cref="Imaging.Jpeg.JpegCodec"/>
+    /// can decode again on extraction is accepted: 8-bit baseline (<c>SOF0</c>), extended sequential (<c>SOF1</c>) or
+    /// progressive (<c>SOF2</c>) frames with 1, 3 or 4 components.
     /// </summary>
     /// <exception cref="ImageCodecException">The data is not a JPEG, is truncated, or uses an unsupported frame.</exception>
     public static JpegHeaderInfo Read(ReadOnlySpan<byte> data)
@@ -88,25 +88,25 @@ internal readonly record struct JpegHeaderInfo(int Width, int Height, int Compon
 
                     adobe = segment[11];
                     break;
-                case 0xC0 or 0xC1:
+                case 0xC0 or 0xC1 or 0xC2:
                     if (frame is not null)
                     {
                         throw new ImageCodecException("JPEG: more than one frame header (SOFn)");
                     }
 
-                    frame = ReadFrame(segment);
+                    frame = ReadFrame(segment, progressive: marker == 0xC2);
                     break;
-                case >= 0xC2 and <= 0xCF and not 0xC4 and not 0xC8 and not 0xCC:
+                case >= 0xC3 and <= 0xCF and not 0xC4 and not 0xC8 and not 0xCC:
                     throw new ImageCodecException(
-                        $"JPEG: unsupported coding process (SOF{marker - 0xC0}); only baseline and extended sequential Huffman JPEGs can be embedded");
+                        $"JPEG: unsupported coding process (SOF{marker - 0xC0}); only baseline, extended sequential and progressive Huffman JPEGs can be embedded");
                 case 0xDA:
                     if (frame is not { } f)
                     {
                         throw new ImageCodecException("JPEG: no frame header (SOFn) before the scan data");
                     }
 
-                    ValidateScanHeader(segment, f.Components);
-                    if (!HasValidEoiAfterScan(data, pos))
+                    ValidateScanHeader(segment, f);
+                    if (!TryReadToEoi(data, pos, ref adobe))
                     {
                         throw new ImageCodecException("JPEG: missing EOI marker (the file is truncated)");
                     }
@@ -118,7 +118,7 @@ internal readonly record struct JpegHeaderInfo(int Width, int Height, int Compon
         }
     }
 
-    private static Frame ReadFrame(ReadOnlySpan<byte> segment)
+    private static Frame ReadFrame(ReadOnlySpan<byte> segment, bool progressive)
     {
         if (segment.Length < 6)
         {
@@ -140,9 +140,9 @@ internal readonly record struct JpegHeaderInfo(int Width, int Height, int Compon
             throw new ImageCodecException($"JPEG: invalid frame size {width}x{height}");
         }
 
-        if (components is not (1 or 3))
+        if (components is not (1 or 3 or 4))
         {
-            throw new ImageCodecException($"JPEG: unsupported component count {components} (1 or 3 supported; CMYK JPEGs are not)");
+            throw new ImageCodecException($"JPEG: unsupported component count {components} (1, 3 or 4 supported)");
         }
 
         if (segment.Length < 6 + (3 * components))
@@ -150,10 +150,10 @@ internal readonly record struct JpegHeaderInfo(int Width, int Height, int Compon
             throw new ImageCodecException("JPEG: truncated frame header");
         }
 
-        return new Frame(width, height, components);
+        return new Frame(width, height, components, progressive);
     }
 
-    private static void ValidateScanHeader(ReadOnlySpan<byte> segment, int frameComponents)
+    private static void ValidateScanHeader(ReadOnlySpan<byte> segment, Frame frame)
     {
         if (segment.Length < 4)
         {
@@ -161,20 +161,26 @@ internal readonly record struct JpegHeaderInfo(int Width, int Height, int Compon
         }
 
         int scanComponents = segment[0];
-        if (scanComponents < 1 || scanComponents > frameComponents || segment.Length != 4 + (scanComponents * 2))
+        if (scanComponents < 1 || scanComponents > frame.Components || segment.Length != 4 + (scanComponents * 2))
         {
             throw new ImageCodecException("JPEG: invalid SOS component count or length");
         }
 
-        // Sequential Huffman scans must have Ss=0, Se=63, Ah/Al=0.
-        if (segment[^3] != 0 || segment[^2] != 63 || segment[^1] != 0)
+        // Sequential scans must have Ss=0, Se=63, Ah/Al=0; the first progressive one is a first DC scan (Ss=Se=0, Ah=0, Al<=13).
+        bool valid = frame.Progressive
+            ? segment[^3] == 0 && segment[^2] == 0 && segment[^1] <= 13
+            : segment[^3] == 0 && segment[^2] == 63 && segment[^1] == 0;
+        if (!valid)
         {
-            throw new ImageCodecException("JPEG: unsupported progressive or spectral scan parameters in SOS");
+            throw new ImageCodecException("JPEG: invalid spectral selection or successive approximation in the first SOS");
         }
     }
 
-    /// <summary>Walks entropy data and subsequent markers after SOS to verify a real EOI (FF D9) exists.</summary>
-    private static bool HasValidEoiAfterScan(ReadOnlySpan<byte> data, int pos)
+    /// <summary>
+    /// Walks entropy data and subsequent markers after SOS to verify a real EOI (FF D9) exists, and picks up the
+    /// transform of any Adobe segment between the scans, which the decoder honors as well.
+    /// </summary>
+    private static bool TryReadToEoi(ReadOnlySpan<byte> data, int pos, ref int? adobe)
     {
         while (pos < data.Length)
         {
@@ -217,6 +223,12 @@ internal readonly record struct JpegHeaderInfo(int Width, int Height, int Compon
                 return false;
             }
 
+            ReadOnlySpan<byte> segment = data.Slice(pos + 2, length - 2);
+            if (marker == 0xEE && segment.Length >= 12 && segment.StartsWith("Adobe"u8))
+            {
+                adobe = segment[11];
+            }
+
             pos += length;
         }
 
@@ -247,5 +259,5 @@ internal readonly record struct JpegHeaderInfo(int Width, int Height, int Compon
         }
     }
 
-    private readonly record struct Frame(int Width, int Height, int Components);
+    private readonly record struct Frame(int Width, int Height, int Components, bool Progressive);
 }

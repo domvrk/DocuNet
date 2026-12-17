@@ -3,6 +3,8 @@ using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
 using DocuNet.Imaging;
 using DocuNet.Imaging.Ccitt;
+using DocuNet.Imaging.Gif;
+using DocuNet.Imaging.Jpeg;
 using DocuNet.Imaging.Tiff;
 using DocuNet.Pdf;
 using DocuNet.Pdf.Html;
@@ -13,8 +15,8 @@ using DocuNet.Pdf.Writing;
 var failures = new List<string>();
 CodecRegistry registry = new CodecRegistry().RegisterDefaultImageCodecs().RegisterPdfCodec();
 
-Check("registry has the five built-in codecs", () =>
-    Require(registry.Codecs.Count == 5, $"{registry.Codecs.Count} codecs registered"));
+Check("registry has the six built-in codecs", () =>
+    Require(registry.Codecs.Count == 6, $"{registry.Codecs.Count} codecs registered"));
 
 RasterImage rgb = Gradient(64, 48, PixelFormat.Rgb24);
 RasterImage rgba = Gradient(40, 30, PixelFormat.Rgba32);
@@ -35,6 +37,35 @@ foreach (DocumentFormat format in new[] { DocumentFormat.Png, DocumentFormat.Jpe
     });
 }
 
+Check("progressive JPEG decodes like baseline", () =>
+{
+    foreach (JpegChromaSubsampling subsampling in new[] { JpegChromaSubsampling.Yuv444, JpegChromaSubsampling.Yuv422, JpegChromaSubsampling.Yuv420 })
+    {
+        RasterImage RoundTrip(bool progressive)
+        {
+            using var output = new MemoryStream();
+            new JpegCodec(encoderOptions: new JpegEncoderOptions { Progressive = progressive, ChromaSubsampling = subsampling })
+                .Encode(Document.FromRaster(rgb), output);
+            using Document decoded = registry.Decode(new MemoryStream(output.ToArray()));
+            return decoded.Pages[0].RenderToRaster();
+        }
+
+        Require(RoundTrip(true).ReadOnlyData.SequenceEqual(RoundTrip(false).ReadOnlyData), $"{subsampling} pixels differ");
+    }
+});
+
+Check("identify every format from its headers", () =>
+{
+    foreach (DocumentFormat format in new[] { DocumentFormat.Png, DocumentFormat.Jpeg, DocumentFormat.Tiff, DocumentFormat.Bmp, DocumentFormat.Pdf })
+    {
+        byte[] encoded = Encode(Document.FromRaster(rgb), format);
+        DocumentInfo info = registry.Identify(new MemoryStream(encoded));
+        Require(info.Format == format && info.PageCount == 1, $"{info}");
+        Require(Math.Abs(info.WidthPoints - 48) < 0.1 && Math.Abs(info.HeightPoints - 36) < 0.1, $"{info}");
+        Require(registry.IdentifyAsync(new MemoryStream(encoded)).GetAwaiter().GetResult() == info, $"{format}: the async result differs");
+    }
+});
+
 Check("PNG keeps alpha", () =>
 {
     using Document decoded = registry.Decode(new MemoryStream(Encode(Document.FromRaster(rgba), DocumentFormat.Png)));
@@ -48,6 +79,45 @@ Check("multi-page TIFF", () =>
     using Document decoded = registry.Decode(new MemoryStream(Encode(document, DocumentFormat.Tiff)));
     Require(decoded.PageCount == 3, $"{decoded.PageCount} pages");
     Require(decoded.Pages[1].RenderToRaster().Width == rgba.Width, "page 2 size");
+});
+
+Check("GIF still and animated encode, decode, identify and rotate", () =>
+{
+    RasterImage flat = rgb.ConvertTo(PixelFormat.Mono1).ConvertTo(PixelFormat.Rgba32);
+    flat.SetPixel(3, 4, RgbaColor.Transparent);
+    using (Document still = registry.Decode(new MemoryStream(Encode(Document.FromRaster(flat), DocumentFormat.Gif))))
+    {
+        Require(still.Pages[0].RenderToRaster().ReadOnlyData.SequenceEqual(flat.ReadOnlyData), "palette image differs");
+    }
+
+    var timing = new AnimationFrameMetadata { Delay = TimeSpan.FromMilliseconds(250), DisposalMethod = FrameDisposalMethod.RestoreToBackground };
+    using var animation = new Document(
+        [DocumentPage.FromRaster(flat, timing), DocumentPage.FromRaster(rgb), DocumentPage.FromRaster(rgba)],
+        DocumentFormat.Unknown, backingResource: null, new AnimationMetadata { RepeatCount = 3 });
+    foreach (DitherMode dither in new[] { DitherMode.None, DitherMode.FloydSteinberg })
+    {
+        using var output = new MemoryStream();
+        new GifCodec(encoderOptions: new GifEncoderOptions { Dither = dither }).EncodeAsync(animation, output).AsTask().GetAwaiter().GetResult();
+        byte[] encoded = output.ToArray();
+        Require(registry.DetectFormat(encoded) == DocumentFormat.Gif, "format not detected");
+        DocumentInfo info = registry.Identify(new MemoryStream(encoded));
+        Require(info is { PageCount: 3, Width: 64, Height: 48, PixelFormat: PixelFormat.Rgba32 }, $"{info}");
+        Require(registry.IdentifyAsync(new MemoryStream(encoded)).GetAwaiter().GetResult() == info, "the async result differs");
+
+        using Document decoded = registry.Decode(new MemoryStream(encoded));
+        Require(decoded.PageCount == 3 && decoded.Animation?.RepeatCount == 3, $"{decoded.PageCount} frames, {decoded.Animation}");
+        Require(decoded.Pages[0].FrameMetadata == timing, $"{decoded.Pages[0].FrameMetadata}");
+        RgbaColor source = rgb.GetPixel(30, 20);
+        RgbaColor reduced = decoded.Pages[1].RenderToRaster().GetPixel(30, 20);
+        Require(Math.Abs(source.R - reduced.R) < 48 && Math.Abs(source.G - reduced.G) < 48, $"{source} became {reduced}");
+        using Document second = registry.Decode(new MemoryStream(encoded), new DecodeOptions { StartPage = 1, PageCount = 1 });
+        Require(second.PageCount == 1 && second.Pages[0].RenderToRaster().ReadOnlyData.SequenceEqual(decoded.Pages[1].RenderToRaster().ReadOnlyData), "page range");
+
+        using var rotated = new MemoryStream();
+        registry.Rotate(new MemoryStream(encoded), rotated, RotationAngle.Clockwise90);
+        using Document turned = registry.Decode(new MemoryStream(rotated.ToArray()));
+        Require(turned.Animation?.RepeatCount == 3 && turned.Pages[0].FrameMetadata == timing, "rotation lost the animation metadata");
+    }
 });
 
 Check("CCITT Group 3 fax TIFF, page-by-page PNG conversion and in-format rotation", () =>

@@ -85,7 +85,7 @@ internal static class ImageIO
     /// Rejects a seekable input whose remaining length exceeds <paramref name="maxBytes"/>; returns that length (0 for a
     /// non-seekable input) as the initial buffer size.
     /// </summary>
-    private static int CheckSeekableRemaining(Stream input, long maxBytes, string format)
+    public static int CheckSeekableRemaining(Stream input, long maxBytes, string format)
     {
         if (!input.CanSeek)
         {
@@ -149,7 +149,7 @@ internal static class ImageIO
     {
         if (bytes < 0 || bytes > limits.MaxPixelBufferBytes || bytes > Array.MaxLength)
         {
-            throw ImageCodecException.LimitExceeded($"{format}: {what} of {bytes} bytes exceeds the {limits.MaxPixelBufferBytes} byte limit");
+            throw ImageCodecException.PixelLimitExceeded($"{format}: {what} of {bytes} bytes exceeds the {limits.MaxPixelBufferBytes} byte limit");
         }
 
         return (int)bytes;

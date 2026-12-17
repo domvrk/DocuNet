@@ -620,13 +620,14 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
     /// a huge (or hostile) page tree is rejected without being loaded completely.
     /// </summary>
     /// <returns>False when the document has more than <paramref name="maxPages"/> pages.</returns>
-    internal bool TryGetPages(int maxPages, out IReadOnlyList<PdfPage> pages)
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled during the walk, which a later call starts over.</exception>
+    internal bool TryGetPages(int maxPages, out IReadOnlyList<PdfPage> pages, CancellationToken cancellationToken = default)
     {
         lock (_sync)
         {
             if (_pages is null)
             {
-                List<PdfPage>? loaded = LoadPages(maxPages);
+                List<PdfPage>? loaded = LoadPages(maxPages, cancellationToken);
                 if (loaded is null)
                 {
                     pages = [];
@@ -837,12 +838,12 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
     /// attributes down from <c>/Pages</c> nodes to their <c>/Page</c> leaves.
     /// </summary>
     /// <returns>The pages, or null as soon as more than <paramref name="maxPages"/> pages are found.</returns>
-    private List<PdfPage>? LoadPages(int maxPages)
+    private List<PdfPage>? LoadPages(int maxPages, CancellationToken cancellationToken = default)
     {
         var pages = new List<PdfPage>();
         if (!Catalog.TryGetDictionary("Pages", out PdfDictionary root, this))
         {
-            return IsLenient ? LoadOrphanPages(maxPages) : pages;
+            return IsLenient ? LoadOrphanPages(maxPages, cancellationToken) : pages;
         }
 
         var visited = new HashSet<PdfDictionary>(ReferenceEqualityComparer.Instance); // guards against cyclic /Kids
@@ -851,6 +852,7 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
 
         while (stack.Count > 0)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             (PdfDictionary node, PdfPageInheritance inherited) = stack.Pop();
             if (!visited.Add(node))
             {
@@ -879,6 +881,7 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
             // Push children in reverse so they are popped (and numbered) in document order.
             for (int i = kids.Count - 1; i >= 0; i--)
             {
+                cancellationToken.ThrowIfCancellationRequested(); // each child may have to be read and parsed
                 if (kids.TryGetDictionary(i, out PdfDictionary kid, this))
                 {
                     stack.Push((kid, attributes));
@@ -886,7 +889,7 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
             }
         }
 
-        return pages.Count == 0 && IsLenient ? LoadOrphanPages(maxPages) : pages;
+        return pages.Count == 0 && IsLenient ? LoadOrphanPages(maxPages, cancellationToken) : pages;
     }
 
     /// <summary>
@@ -902,11 +905,12 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
     /// becomes a page, in object-number order, with the attributes it inherits through its <c>/Parent</c> chain.
     /// </summary>
     /// <returns>The pages, or null as soon as more than <paramref name="maxPages"/> pages are found.</returns>
-    private List<PdfPage>? LoadOrphanPages(int maxPages)
+    private List<PdfPage>? LoadOrphanPages(int maxPages, CancellationToken cancellationToken)
     {
         var pages = new List<PdfPage>();
         foreach ((int number, PdfXrefEntry entry) in _xref.Entries.OrderBy(e => e.Key))
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (entry.Type == PdfXrefEntryType.Free)
             {
                 continue;

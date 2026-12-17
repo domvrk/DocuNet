@@ -3,6 +3,7 @@ using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
 using DocuNet.Imaging;
 using DocuNet.Imaging.Bmp;
+using DocuNet.Imaging.Gif;
 using DocuNet.Imaging.Jpeg;
 using DocuNet.Imaging.Png;
 using DocuNet.Imaging.Tiff;
@@ -10,8 +11,8 @@ using DocuNet.Imaging.Tiff;
 namespace DocuNet.Pdf.Html;
 
 /// <summary>
-/// Loads <c>&lt;img&gt;</c> sources: <c>data:</c> URIs (PNG, JPEG, BMP, TIFF; base64) are decoded with the built-in
-/// codecs under <see cref="HtmlToPdfOptions.ImageDecodeLimits"/>; anything else goes to
+/// Loads <c>&lt;img&gt;</c> sources: <c>data:</c> URIs (PNG, JPEG, BMP, TIFF, GIF; base64) are decoded with the
+/// built-in codecs (the first page or frame) under <see cref="HtmlToPdfOptions.ImageDecodeLimits"/>; anything else goes to
 /// <see cref="HtmlToPdfOptions.ImageResolver"/>. Each distinct source is loaded once per conversion.
 /// </summary>
 /// <remarks>
@@ -79,15 +80,16 @@ internal sealed class HtmlImageLoader(HtmlToPdfOptions options, HtmlConversionBu
             return null;
         }
 
-        // Decode under the per-image limits capped to the remaining conversion budget, so a decoder (PNG, JPEG, BMP
-        // or TIFF alike) fails before allocating past it. While the cap is below the per-image buffer limit, a limit
-        // violation means the image does not fit in what is left of the budget.
+        // Decode under the per-image limits capped to the remaining conversion budget, so a decoder (PNG, JPEG, BMP,
+        // TIFF or GIF alike) fails before allocating past it. While the cap is below the per-image buffer limit, a violated
+        // pixel limit means the image does not fit in what is left of the budget. The other limits (dimensions, pages,
+        // input size) are never capped: violating one concerns that image only.
         long remaining = budget.RemainingImageBytes;
-        bool capped = remaining < limits.MaxPixelBufferBytes;
+        bool capped = remaining < limits.MaxPixelBufferBytes || remaining < limits.MaxTotalPixelBytes;
         ImageDecodeLimits decodeLimits = limits with
         {
             MaxPixelBufferBytes = Math.Max(1, Math.Min(limits.MaxPixelBufferBytes, remaining)),
-            MaxTotalPixelBytes = Math.Max(1, remaining),
+            MaxTotalPixelBytes = Math.Max(1, Math.Min(limits.MaxTotalPixelBytes, remaining)),
         };
 
         IFormatCodec? codec = SniffCodec(data, decodeLimits);
@@ -103,7 +105,7 @@ internal sealed class HtmlImageLoader(HtmlToPdfOptions options, HtmlConversionBu
             using Document document = codec.Decode(stream, FirstPage);
             image = document.PageCount == 0 ? null : document.Pages[0].RenderToRaster();
         }
-        catch (ImageCodecException ex) when (ex.IsLimitExceeded && capped)
+        catch (ImageCodecException ex) when (ex.IsPixelLimitExceeded && capped)
         {
             throw budget.ImageBytesExceeded();
         }
@@ -122,7 +124,10 @@ internal sealed class HtmlImageLoader(HtmlToPdfOptions options, HtmlConversionBu
 
     private static IFormatCodec? SniffCodec(byte[] data, ImageDecodeLimits limits)
     {
-        IFormatCodec[] codecs = [new PngCodec(limits), new JpegCodec(limits), new BmpCodec(limits), new TiffCodec(limits)];
+        IFormatCodec[] codecs =
+        [
+            new PngCodec(limits), new JpegCodec(limits), new BmpCodec(limits), new TiffCodec(limits), new GifCodec(limits),
+        ];
         foreach (IFormatCodec codec in codecs)
         {
             if (codec.CanDecode(data))

@@ -24,5 +24,8 @@ public enum DocumentFormat
     Bmp,
 
     /// <summary>WebP (reserved; no built-in codec).</summary>
-    WebP
+    WebP,
+
+    /// <summary>Graphics Interchange Format (GIF87a, GIF89a), possibly animated.</summary>
+    Gif
 }

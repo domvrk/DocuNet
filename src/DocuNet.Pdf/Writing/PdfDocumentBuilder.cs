@@ -203,11 +203,12 @@ public sealed class PdfDocumentBuilder
     /// <remarks>
     /// When the JPEG carries a valid ICC profile in its <c>APP2 "ICC_PROFILE"</c> markers whose color space matches its
     /// components (gray for one, RGB for three), the image's color space is <c>[/ICCBased stream]</c> with that profile
-    /// (embedded once per distinct profile) instead of <c>/DeviceGray</c> or <c>/DeviceRGB</c>. The JPEG data itself is
-    /// never changed.
+    /// (embedded once per distinct profile) instead of <c>/DeviceGray</c> or <c>/DeviceRGB</c>. Four-component files are
+    /// always <c>/DeviceCMYK</c>; when an Adobe <c>APP14</c> marker says that their inks are stored inverted, the image gets
+    /// an inverting <c>/Decode</c> array. The JPEG data itself is never changed.
     /// </remarks>
     /// <param name="jpegBytes">
-    /// A complete baseline or extended sequential JPEG file (8-bit, 1 or 3 components; the formats
+    /// A complete baseline, extended sequential or progressive JPEG file (8-bit; 1, 3 or 4 components; the formats
     /// <see cref="JpegCodec"/> decodes, so the page can be read back by this library).
     /// </param>
     /// <param name="dpiX">Horizontal resolution; defaults to the JFIF density, or 72 DPI.</param>
@@ -221,12 +222,24 @@ public sealed class PdfDocumentBuilder
         ValidateDpi(resolvedX, nameof(dpiX));
         ValidateDpi(resolvedY, nameof(dpiY));
 
-        var entries = ImageHeader(info.Width, info.Height, info.Components == 1 ? "DeviceGray" : "DeviceRGB", bitsPerComponent: 8);
+        string colorSpace = info.Components switch
+        {
+            1 => "DeviceGray",
+            3 => "DeviceRGB",
+            _ => "DeviceCMYK",
+        };
+        var entries = ImageHeader(info.Width, info.Height, colorSpace, bitsPerComponent: 8);
         entries.Add(new("Filter", new PdfName("DCTDecode")));
+        if (info is { Components: 4, AdobeTransform: not null })
+        {
+            PdfObject zero = new PdfInteger(0);
+            PdfObject one = new PdfInteger(1);
+            entries.Add(new("Decode", new PdfArray(one, zero, one, zero, one, zero, one, zero)));
+        }
 
         // The JPEG's own APP2 ICC profile (read without touching the bytes, which are embedded verbatim) becomes the
         // image's /ICCBased color space when it fits the component count.
-        byte[]? profile = JpegDecoder.ReadIccProfile(jpegBytes.Span, MaxJpegIccProfileBytes);
+        byte[]? profile = info.Components == 4 ? null : JpegDecoder.ReadIccProfile(jpegBytes.Span, MaxJpegIccProfileBytes);
         PixelFormat format = info.Components == 1 ? PixelFormat.Gray8 : PixelFormat.Rgb24;
         var entry = new ImageEntry(entries, jpegBytes.ToArray(), SoftMask: null, profile is not null && IccProfile.IsCompatible(profile, format) ? profile : null);
         _pages.Add(new ImagePage(PageSize(info.Width * 72.0 / resolvedX), PageSize(info.Height * 72.0 / resolvedY), entry));

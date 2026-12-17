@@ -1,0 +1,122 @@
+using DocuNet.Core.Imaging;
+using DocuNet.Core.Internal;
+
+namespace DocuNet.Core.Documents;
+
+/// <summary>
+/// What the headers of a file say about a document: its format, page count and the size, resolution and pixel format of
+/// its first page, as returned by <see cref="Codecs.CodecRegistry.Identify"/> without decoding any pixels.
+/// </summary>
+public sealed record DocumentInfo
+{
+    /// <summary>Describes a document whose first page is a raster image.</summary>
+    /// <param name="format">The file format.</param>
+    /// <param name="width">Width of the first page in pixels.</param>
+    /// <param name="height">Height of the first page in pixels.</param>
+    /// <param name="dpiX">Horizontal resolution of the first page in dots per inch.</param>
+    /// <param name="dpiY">Vertical resolution of the first page in dots per inch.</param>
+    /// <param name="pageCount">The number of pages.</param>
+    /// <param name="pixelFormat">The pixel format the first page decodes to, or null when unknown.</param>
+    /// <exception cref="ArgumentOutOfRangeException">A size, resolution or the page count is not positive (and finite).</exception>
+    public DocumentInfo(DocumentFormat format, int width, int height, double dpiX, double dpiY, int pageCount, PixelFormat? pixelFormat)
+        : this(format, width, height, dpiX, dpiY, width * 72.0 / dpiX, height * 72.0 / dpiY, pageCount, pixelFormat)
+    {
+    }
+
+    private DocumentInfo(
+        DocumentFormat format,
+        int width,
+        int height,
+        double dpiX,
+        double dpiY,
+        double widthPoints,
+        double heightPoints,
+        int pageCount,
+        PixelFormat? pixelFormat)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(height);
+        Guard.ThrowIfNotFinitePositive(dpiX);
+        Guard.ThrowIfNotFinitePositive(dpiY);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(pageCount);
+
+        Format = format;
+        Width = width;
+        Height = height;
+        DpiX = dpiX;
+        DpiY = dpiY;
+        WidthPoints = widthPoints;
+        HeightPoints = heightPoints;
+        PageCount = pageCount;
+        PixelFormat = pixelFormat;
+    }
+
+    /// <summary>The file format.</summary>
+    public DocumentFormat Format { get; }
+
+    /// <summary>
+    /// Width of the first page in pixels. A vector page (PDF) has no pixels of its own, so this is its size at 72 DPI:
+    /// <see cref="WidthPoints"/> rounded to a whole number, at least 1.
+    /// </summary>
+    public int Width { get; }
+
+    /// <summary>Height of the first page in pixels (for a vector page at 72 DPI, like <see cref="Width"/>).</summary>
+    public int Height { get; }
+
+    /// <summary>Horizontal resolution of the first page in dots per inch; 72 when the file states none, and for vector pages.</summary>
+    public double DpiX { get; }
+
+    /// <summary>Vertical resolution of the first page in dots per inch; 72 when the file states none, and for vector pages.</summary>
+    public double DpiY { get; }
+
+    /// <summary>Width of the first page in PDF points (1 point = 1/72 inch).</summary>
+    public double WidthPoints { get; }
+
+    /// <summary>Height of the first page in PDF points (1 point = 1/72 inch).</summary>
+    public double HeightPoints { get; }
+
+    /// <summary>The number of pages (1 for single-image formats).</summary>
+    public int PageCount { get; }
+
+    /// <summary>
+    /// The pixel format the first page decodes to, or null for vector pages (PDF) and when it cannot be told without
+    /// decoding the pixels.
+    /// </summary>
+    public PixelFormat? PixelFormat { get; }
+
+    /// <summary>Describes a document whose first page is a vector page of the given size, at a nominal 72 DPI.</summary>
+    /// <param name="format">The file format.</param>
+    /// <param name="widthPoints">Width of the first page in points.</param>
+    /// <param name="heightPoints">Height of the first page in points.</param>
+    /// <param name="pageCount">The number of pages.</param>
+    /// <returns>The description, with no <see cref="PixelFormat"/>.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">A size is not finite and positive, or there are no pages.</exception>
+    public static DocumentInfo FromVector(DocumentFormat format, double widthPoints, double heightPoints, int pageCount)
+    {
+        Guard.ThrowIfNotFinitePositive(widthPoints);
+        Guard.ThrowIfNotFinitePositive(heightPoints);
+        return new DocumentInfo(
+            format, ToPixels(widthPoints), ToPixels(heightPoints), 72.0, 72.0, widthPoints, heightPoints, pageCount, pixelFormat: null);
+    }
+
+    /// <summary>Describes an already decoded document (see <see cref="Codecs.IFormatCodec.Identify"/>'s default implementation).</summary>
+    /// <exception cref="InvalidOperationException">The document has no pages.</exception>
+    internal static DocumentInfo FromDocument(Document document, DocumentFormat format)
+    {
+        if (document.PageCount == 0)
+        {
+            throw new InvalidOperationException("The document has no pages to identify.");
+        }
+
+        DocumentPage page = document.Pages[0];
+        if (!page.IsRaster)
+        {
+            return FromVector(format, page.WidthPoints, page.HeightPoints, document.PageCount);
+        }
+
+        RasterImage image = page.RenderToRaster();
+        return new DocumentInfo(format, image.Width, image.Height, image.DpiX, image.DpiY, document.PageCount, image.Format);
+    }
+
+    private static int ToPixels(double points) => (int)Math.Clamp(Math.Round(points), 1, int.MaxValue);
+}

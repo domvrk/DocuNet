@@ -224,6 +224,103 @@ public sealed class CodecRegistry
     }
 
     /// <summary>
+    /// Reads the format, page count and first page's size, resolution and pixel format of <paramref name="input"/>
+    /// without decoding its pixels.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The format is sniffed as by <see cref="Decode"/>, then the codec's <see cref="IFormatCodec.Identify"/> reads the
+    /// headers. Being cheap, this only checks the headers: a file that is identified may still fail to decode.
+    /// </para>
+    /// <para>
+    /// Only the leading signature bytes are read when a codec recognizes them, and up to 1 KiB when none does, so a live
+    /// stream that delivers an image's headers and then pauses is not waited on for more.
+    /// </para>
+    /// <para>
+    /// A seekable stream is put back where it started (also on failure), so it can be passed to <see cref="Decode"/>
+    /// next. The bytes read from a non-seekable stream are gone.
+    /// </para>
+    /// </remarks>
+    /// <param name="input">The encoded input, read from its current position.</param>
+    /// <returns>The document's description.</returns>
+    /// <exception cref="NotSupportedException">No registered codec recognizes the input.</exception>
+    public DocumentInfo Identify(Stream input)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+
+        long startPos = input.CanSeek ? input.Position : 0;
+        try
+        {
+            byte[] header = new byte[HeaderSniffLength];
+            int bytesRead = ReadUpTo(input, header.AsSpan(0, LeadingSignatureLength));
+            if (!TryFindLeadingDecoder(header.AsSpan(0, bytesRead), out IFormatCodec? codec))
+            {
+                bytesRead += ReadUpTo(input, header.AsSpan(bytesRead));
+                codec = FindDecoder(header.AsSpan(0, bytesRead));
+            }
+
+            if (input.CanSeek)
+            {
+                input.Position = startPos;
+                return codec.Identify(input);
+            }
+
+            using var replay = new PrefixedReadStream(header.AsMemory(0, bytesRead), input);
+            return codec.Identify(replay);
+        }
+        finally
+        {
+            TryRewind(input, startPos);
+        }
+    }
+
+    /// <summary>
+    /// Asynchronous counterpart of <see cref="Identify"/>: reads the format, page count and first page's size, resolution
+    /// and pixel format of <paramref name="input"/> without decoding its pixels, with asynchronous I/O only.
+    /// </summary>
+    /// <remarks>
+    /// The single-image formats read just the headers of any stream; a GIF is walked to its end to count the frames. TIFF and PDF need random access, so they read only a
+    /// <see cref="MemoryStream"/> or <see cref="FileStream"/> in place and copy any other stream first, as described for
+    /// <see cref="DecodeAsync"/>; nothing is decoded from that copy, and it is deleted before this method returns. A
+    /// seekable stream is put back where it started (also on failure or cancellation).
+    /// </remarks>
+    /// <param name="input">The encoded input, read from its current position.</param>
+    /// <param name="cancellationToken">Cancels the operation.</param>
+    /// <returns>The document's description.</returns>
+    /// <exception cref="NotSupportedException">No registered codec recognizes the input.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public async Task<DocumentInfo> IdentifyAsync(Stream input, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        long startPos = input.CanSeek ? input.Position : 0;
+        try
+        {
+            byte[] header = new byte[HeaderSniffLength];
+            int bytesRead = await ReadUpToAsync(input, header.AsMemory(0, LeadingSignatureLength), cancellationToken).ConfigureAwait(false);
+            if (!TryFindLeadingDecoder(header.AsSpan(0, bytesRead), out IFormatCodec? codec))
+            {
+                bytesRead += await ReadUpToAsync(input, header.AsMemory(bytesRead), cancellationToken).ConfigureAwait(false);
+                codec = FindDecoder(header.AsSpan(0, bytesRead));
+            }
+
+            if (input.CanSeek)
+            {
+                input.Position = startPos;
+                return await codec.IdentifyAsync(input, cancellationToken).ConfigureAwait(false);
+            }
+
+            using var replay = new PrefixedReadStream(header.AsMemory(0, bytesRead), input);
+            return await codec.IdentifyAsync(replay, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            TryRewind(input, startPos);
+        }
+    }
+
+    /// <summary>
     /// Asynchronously encodes a <see cref="Document"/> into the requested <paramref name="targetFormat"/>, writing
     /// <paramref name="output"/> with asynchronous I/O only (for the built-in codecs).
     /// </summary>
@@ -308,8 +405,8 @@ public sealed class CodecRegistry
     /// <para>
     /// Pages are encoded in order. For page <c>i</c> (0-based), <paramref name="pageOutputFactory"/> is called with
     /// <c>i</c> to open its output; the page is wrapped in a single-page <see cref="Document"/> (keeping
-    /// <see cref="Document.SourceFormat"/>) and encoded by the target codec. Lazily decoded pages are rendered one at a
-    /// time, so memory stays bounded by one page.
+    /// <see cref="Document.SourceFormat"/> and <see cref="Document.Animation"/>) and encoded by the target codec. Lazily
+    /// decoded pages are rendered one at a time, so memory stays bounded by one page.
     /// </para>
     /// <para>
     /// Unless <paramref name="leaveOpen"/> is true, each stream the factory returned is disposed as soon as its page is
@@ -653,7 +750,7 @@ public sealed class CodecRegistry
 
     /// <summary>A document holding only page <paramref name="pageIndex"/> of <paramref name="document"/> (no backing resource of its own).</summary>
     private static Document SinglePage(Document document, int pageIndex) =>
-        new([document.Pages[pageIndex]], document.SourceFormat);
+        new([document.Pages[pageIndex]], document.SourceFormat, backingResource: null, document.Animation);
 
     private IFormatCodec FindDecoder(ReadOnlySpan<byte> header) =>
         TryFindDecoder(header, out IFormatCodec? codec)
@@ -667,23 +764,35 @@ public sealed class CodecRegistry
     /// </summary>
     private bool TryFindDecoder(ReadOnlySpan<byte> header, [NotNullWhen(true)] out IFormatCodec? codec)
     {
-        ReadOnlySpan<byte> leading = header[..Math.Min(LeadingSignatureLength, header.Length)];
-        foreach (IFormatCodec candidate in _codecs)
+        if (TryFindLeadingDecoder(header, out codec))
         {
-            bool matched = candidate is ILeadingSignatureCodec leadingCodec
-                ? leadingCodec.CanDecodeLeading(header)
-                : candidate.CanDecode(leading);
-            if (matched)
-            {
-                codec = candidate;
-                return true;
-            }
+            return true;
         }
 
         foreach (IFormatCodec candidate in _codecs)
         {
             if ((header.Length > LeadingSignatureLength || candidate is ILeadingSignatureCodec)
                 && candidate.CanDecode(header))
+            {
+                codec = candidate;
+                return true;
+            }
+        }
+
+        codec = null;
+        return false;
+    }
+
+    /// <summary>The first sniffing pass: finds the codec that claims the first <see cref="LeadingSignatureLength"/> bytes.</summary>
+    private bool TryFindLeadingDecoder(ReadOnlySpan<byte> header, [NotNullWhen(true)] out IFormatCodec? codec)
+    {
+        ReadOnlySpan<byte> leading = header[..Math.Min(LeadingSignatureLength, header.Length)];
+        foreach (IFormatCodec candidate in _codecs)
+        {
+            bool matched = candidate is ILeadingSignatureCodec leadingCodec
+                ? leadingCodec.CanDecodeLeading(leading)
+                : candidate.CanDecode(leading);
+            if (matched)
             {
                 codec = candidate;
                 return true;
@@ -710,8 +819,8 @@ public sealed class CodecRegistry
     }
 
     /// <summary>
-    /// After a sniff that failed or was cancelled, puts a seekable <paramref name="input"/> back where it started, so the
-    /// caller can retry or read it otherwise. Best effort: a stream that cannot be repositioned (it was closed, say) is
+    /// Puts a seekable <paramref name="input"/> back where it started, so the caller can retry or read it otherwise, after a
+    /// sniff that failed or was cancelled, or after identifying it. Best effort: a stream that cannot be repositioned (it was closed, say) is
     /// left alone, so the original exception is the one that propagates.
     /// </summary>
     private static void TryRewind(Stream input, long startPos)

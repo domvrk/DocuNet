@@ -103,4 +103,24 @@ public sealed class BmpCodec : IFormatCodec
         options ??= EncodeOptions.Default;
         return ImageIO.EncodeBufferedAsync(output, buffer => BmpEncoder.Encode(ImageIO.RenderFirstPage(document, options.RenderDpi, "BMP"), buffer), cancellationToken);
     }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// Reads the file and DIB headers, channel masks and color table; the pixel array is neither read nor validated.
+    /// The dimension and input size limits apply; the pixel buffer limits do not, as no pixels are decoded.
+    /// </remarks>
+    /// <exception cref="ImageCodecException">The headers are not those of a supported BMP, or exceed the decode limits.</exception>
+    public DocumentInfo Identify(Stream input) =>
+        HeaderReader.Run(BmpDecoder.IdentifyAsync(HeaderReader.ForSync(input, _limits, "BMP"), _limits));
+
+    /// <inheritdoc />
+    /// <remarks>Reads the same headers as <see cref="Identify"/>, with asynchronous reads only.</remarks>
+    /// <exception cref="ImageCodecException">The headers are not those of a supported BMP, or exceed the decode limits.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public ValueTask<DocumentInfo> IdentifyAsync(Stream input, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        cancellationToken.ThrowIfCancellationRequested();
+        return BmpDecoder.IdentifyAsync(HeaderReader.ForAsync(input, _limits, "BMP", cancellationToken), _limits);
+    }
 }

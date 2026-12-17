@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
 using DocuNet.Imaging.Internal;
 
@@ -42,6 +43,11 @@ internal static class PngDecoder
     private const uint ChunkIdat = 0x49444154; // "IDAT"
     private const uint ChunkIend = 0x49454E44; // "IEND"
 
+    /// <summary>
+    /// The longest chunk read while identifying a file; the chunks it reads hold at most 768 bytes (a full palette).
+    /// </summary>
+    private const int MaxHeaderChunkLength = 4096;
+
     /// <summary>The 8-byte PNG file signature.</summary>
     public static ReadOnlySpan<byte> Signature => [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 
@@ -66,6 +72,128 @@ internal static class PngDecoder
         // them to RGBA, RGB for color types 2, 3 and 6.
         bool sourceGray = state.Header is { ColorType: 0 or 4 };
         return ImageIO.AttachIccProfile(DecodePixels(state, limits), state.IccProfile, sourceGray);
+    }
+
+    /// <summary>
+    /// Reads the chunks before the image data: the size from <c>IHDR</c>, the resolution from <c>pHYs</c>, and
+    /// <c>PLTE</c>/<c>tRNS</c>, which decide the decoded pixel format. Stops at the first <c>IDAT</c> chunk header, or where
+    /// a file cut off between chunks ends.
+    /// </summary>
+    /// <exception cref="ImageCodecException">A header chunk is malformed or truncated, or the image is over the limits.</exception>
+    public static async ValueTask<DocumentInfo> IdentifyAsync(HeaderReader reader, ImageDecodeLimits limits)
+    {
+        byte[] prefix = new byte[8];
+        if (!await reader.TryReadAsync(prefix).ConfigureAwait(false) || !prefix.AsSpan().SequenceEqual(Signature))
+        {
+            throw new ImageCodecException("PNG: missing PNG signature");
+        }
+
+        var state = new PngState();
+        while (await reader.TryReadAsync(prefix).ConfigureAwait(false))
+        {
+            uint length = BinaryPrimitives.ReadUInt32BigEndian(prefix);
+            uint type = BinaryPrimitives.ReadUInt32BigEndian(prefix.AsSpan(4));
+            ValidateChunkType(prefix.AsSpan(4));
+            if ((state.Header is null) != (type == ChunkIhdr))
+            {
+                throw new ImageCodecException("PNG: IHDR must be the first chunk and appear only once");
+            }
+
+            if (type == ChunkIdat)
+            {
+                break;
+            }
+
+            if (type is not (ChunkIhdr or ChunkPlte or ChunkTrns or ChunkPhys))
+            {
+                if (type == ChunkIend)
+                {
+                    throw new ImageCodecException("PNG: missing IDAT chunk");
+                }
+
+                if (!IsAncillary(prefix.AsSpan(4)))
+                {
+                    throw new ImageCodecException($"PNG: unsupported critical chunk '{ChunkName(prefix.AsSpan(4))}'");
+                }
+
+                await reader.SkipAsync(length + 4L).ConfigureAwait(false);
+                continue;
+            }
+
+            if (length > MaxHeaderChunkLength)
+            {
+                throw new ImageCodecException($"PNG: chunk '{ChunkName(prefix.AsSpan(4))}' has invalid length {length}");
+            }
+
+            byte[] body = await reader.ReadAsync((int)length + 4).ConfigureAwait(false);
+            ReadHeaderChunk(type, prefix, body, state, limits);
+        }
+
+        PngHeader header = state.Header ?? throw new ImageCodecException("PNG: missing IHDR chunk");
+        ValidatePaletteAndTransparency(header, state);
+        return new DocumentInfo(
+            DocumentFormat.Png, header.Width, header.Height, state.DpiX, state.DpiY, pageCount: 1, ChooseFormat(header, state));
+    }
+
+    /// <summary>Checks and applies one <c>IHDR</c>, <c>PLTE</c>, <c>tRNS</c> or <c>pHYs</c> chunk while identifying.</summary>
+    /// <param name="type">The chunk type.</param>
+    /// <param name="prefix">The chunk's length and type bytes.</param>
+    /// <param name="bodyAndCrc">The chunk data followed by its 4-byte CRC.</param>
+    /// <param name="state">Receives the chunk's content.</param>
+    /// <param name="limits">Decode budgets.</param>
+    private static void ReadHeaderChunk(uint type, ReadOnlySpan<byte> prefix, ReadOnlySpan<byte> bodyAndCrc, PngState state, ImageDecodeLimits limits)
+    {
+        ReadOnlySpan<byte> typeBytes = prefix[4..];
+        ReadOnlySpan<byte> body = bodyAndCrc[..^4];
+        byte[] covered = [.. typeBytes, .. body];
+        uint storedCrc = BinaryPrimitives.ReadUInt32BigEndian(bodyAndCrc[^4..]);
+        if (CheckCrc(typeBytes, storedCrc, Crc32.Compute(covered)))
+        {
+            CheckChunkOrder(type, typeBytes, state);
+            ApplyHeaderChunk(type, body, state, limits);
+        }
+    }
+
+    /// <summary>Returns true for a matching CRC, and false for a damaged ancillary chunk, which is discarded as if absent (PNG §13.2).</summary>
+    /// <exception cref="ImageCodecException">A critical chunk is damaged.</exception>
+    private static bool CheckCrc(ReadOnlySpan<byte> typeBytes, uint storedCrc, uint actualCrc)
+    {
+        if (storedCrc == actualCrc)
+        {
+            return true;
+        }
+
+        return IsAncillary(typeBytes)
+            ? false
+            : throw new ImageCodecException(
+                $"PNG: CRC mismatch in chunk '{ChunkName(typeBytes)}' (stored 0x{storedCrc:X8}, computed 0x{actualCrc:X8})");
+    }
+
+    /// <summary>Applies an <c>IHDR</c>, <c>PLTE</c>, <c>tRNS</c> or <c>pHYs</c> chunk.</summary>
+    private static void ApplyHeaderChunk(uint type, ReadOnlySpan<byte> body, PngState state, ImageDecodeLimits limits)
+    {
+        switch (type)
+        {
+            case ChunkIhdr:
+                state.Header = ReadHeader(body, limits);
+                break;
+            case ChunkPlte:
+                ReadPalette(body, state);
+                break;
+            case ChunkPhys:
+                ReadPhysicalSize(body, state);
+                break;
+            case ChunkTrns when state.Header!.Value.ColorType is not (4 or 6): // prohibited with a full alpha channel (PNG §11.3.2.1); ignored
+                if (state.Palette is null && state.Header.Value.ColorType == 3)
+                {
+                    throw new ImageCodecException("PNG: tRNS chunk must follow the PLTE chunk");
+                }
+
+                state.Transparency = body.ToArray();
+                break;
+            default:
+                break;
+        }
     }
 
     private static void ReadChunks(byte[] data, PngState state, ImageDecodeLimits limits)
@@ -98,41 +226,17 @@ internal static class PngDecoder
 
             first = false;
             pos += 12 + (int)length;
-            if (storedCrc != actualCrc)
+            if (!CheckCrc(typeBytes, storedCrc, actualCrc))
             {
-                if (IsAncillary(typeBytes))
-                {
-                    continue; // damaged optional data (PNG §13.2): discard the chunk as if absent
-                }
-
-                throw new ImageCodecException(
-                    $"PNG: CRC mismatch in chunk '{ChunkName(typeBytes)}' (stored 0x{storedCrc:X8}, computed 0x{actualCrc:X8})");
+                continue;
             }
+
             CheckChunkOrder(type, typeBytes, state);
 
             switch (type)
             {
-                case ChunkIhdr:
-                    state.Header = ReadHeader(body, limits);
-                    break;
-                case ChunkPlte:
-                    ReadPalette(body, state);
-                    break;
-                case ChunkTrns:
-                    if (state.Header!.Value.ColorType is 4 or 6)
-                    {
-                        break; // prohibited with a full alpha channel (PNG §11.3.2.1); ignored
-                    }
-
-                    if (state.Palette is null && state.Header.Value.ColorType == 3)
-                    {
-                        throw new ImageCodecException("PNG: tRNS chunk must follow the PLTE chunk");
-                    }
-
-                    state.Transparency = body.ToArray();
-                    break;
-                case ChunkPhys:
-                    ReadPhysicalSize(body, state);
+                case ChunkIhdr or ChunkPlte or ChunkTrns or ChunkPhys:
+                    ApplyHeaderChunk(type, body, state, limits);
                     break;
                 case ChunkIccp:
                     ReadIccProfile(data.AsMemory(pos - 4 - (int)length, (int)length), state, limits);
