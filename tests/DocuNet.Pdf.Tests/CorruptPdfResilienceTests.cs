@@ -60,23 +60,6 @@ public sealed class CorruptPdfResilienceTests
         Assert.Equal(FixtureNames.Order(StringComparer.Ordinal), files);
     }
 
-    [Theory]
-    [MemberData(nameof(AllFixtures))]
-    public void Every_Fixture_Opens_And_Renders_In_Lenient_Mode(string fileName)
-    {
-        PdfDocument document = OpenLenient(fileName);
-        Assert.True(document.IsLenient);
-        PdfPage page = Assert.Single(document.Pages);
-
-        PdfRenderResult result = page.RenderWithDiagnostics(At72Dpi);
-        Assert.True(result.Image.Width > 0 && result.Image.Height > 0);
-        Assert.True(result.Warnings.Count <= At72Dpi.MaxWarnings);
-        Assert.All(result.Warnings, warning => Assert.False(string.IsNullOrWhiteSpace(warning)));
-
-        // Something was recovered: no fixture renders as a blank page.
-        Assert.True(Count(result.Image, c => !IsWhite(c)) > 0, $"{fileName} rendered blank");
-    }
-
     [Fact]
     public void Lenient_Is_Off_By_Default()
     {
@@ -84,6 +67,7 @@ public sealed class CorruptPdfResilienceTests
         Assert.False(PdfOpenOptions.Strict.Lenient);
         Assert.True(PdfOpenOptions.LenientMode.Lenient);
         Assert.False(PdfDocument.Open(Fixture(WrongStreamLength)).IsLenient);
+        Assert.True(OpenLenient(WrongStreamLength).IsLenient);
         Assert.False(new PdfCodec().IsLenient);
         Assert.True(new PdfCodec(lenient: true).IsLenient);
     }
@@ -347,6 +331,12 @@ public sealed class CorruptPdfResilienceTests
         RasterImage raster = Decode(new PngCodec(), png).Pages[0].RenderToRaster();
         Assert.True(raster.Width > 0 && raster.Height > 0);
         Assert.True(Count(raster, c => !IsWhite(c), dpi: 72) > 0, $"{fileName} converted to a blank PNG");
+
+        using PdfDocument pdf = PdfDocument.Open(Fixture(fileName), PdfOpenOptions.LenientMode);
+        Assert.Single(pdf.Pages);
+        PdfRenderResult diagnostics = pdf.Pages[0].RenderWithDiagnostics(At72Dpi);
+        Assert.InRange(diagnostics.Warnings.Count, 0, At72Dpi.MaxWarnings);
+        Assert.All(diagnostics.Warnings, warning => Assert.False(string.IsNullOrWhiteSpace(warning)));
     }
 
     [Fact]

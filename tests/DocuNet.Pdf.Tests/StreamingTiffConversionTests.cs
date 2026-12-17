@@ -20,8 +20,6 @@ public sealed class StreamingTiffConversionTests
     private const int LargeWidth = 1400;
     private const int LargeHeight = 1100;
 
-    private static readonly string TempDirectory = Path.GetTempPath();
-
     [Fact]
     public void Tiff_Converts_To_Pdf_On_A_Non_Seekable_Output_Through_The_Registry()
     {
@@ -78,7 +76,7 @@ public sealed class StreamingTiffConversionTests
         byte[] tiff = Encode(new TiffCodec(compression: TiffCompression.None), Document.FromRaster(page));
         Assert.True(tiff.Length > TiffByteSourceThreshold, $"the test TIFF ({tiff.Length} bytes) must exceed the spill threshold");
 
-        HashSet<string> before = SpillFiles();
+        using var spills = new SpillRecorder();
         Document document;
         using (var input = new ForwardOnlyStream(new MemoryStream(tiff, writable: false), readable: true))
         {
@@ -88,7 +86,7 @@ public sealed class StreamingTiffConversionTests
         string spill;
         try
         {
-            spill = Assert.Single(SpillFiles().Except(before));
+            spill = Assert.Single(spills.Paths);
             Assert.True(File.Exists(spill));
             if (!OperatingSystem.IsWindows())
             {
@@ -114,7 +112,7 @@ public sealed class StreamingTiffConversionTests
         RasterImage page = Noise(LargeWidth, LargeHeight, seed: 2);
         byte[] tiff = Encode(new TiffCodec(compression: TiffCompression.None), Document.FromRaster(page));
 
-        HashSet<string> before = SpillFiles();
+        using var spills = new SpillRecorder();
         using var pdf = new MemoryStream();
         using (var input = new ForwardOnlyStream(new MemoryStream(tiff, writable: false), readable: true))
         using (var output = new ForwardOnlyStream(pdf, readable: false))
@@ -123,7 +121,7 @@ public sealed class StreamingTiffConversionTests
         }
 
         // Convert disposes the intermediate document, so its spill file is already gone.
-        Assert.DoesNotContain(SpillFiles().Except(before), File.Exists);
+        Assert.False(File.Exists(Assert.Single(spills.Paths)));
         using Document decoded = Decode(new PdfCodec(), pdf.ToArray());
         AssertPixelsEqual(page, Assert.Single(decoded.Pages).RenderToRaster());
     }
@@ -134,10 +132,10 @@ public sealed class StreamingTiffConversionTests
         RasterImage[] pages = ThreePages();
         byte[] tiff = Encode(new TiffCodec(), new Document(pages.Select(DocumentPage.FromRaster)));
 
-        HashSet<string> before = SpillFiles();
+        using var spills = new SpillRecorder();
         using var input = new ForwardOnlyStream(new MemoryStream(tiff, writable: false), readable: true);
         using Document document = new TiffCodec().Decode(input);
-        Assert.Empty(SpillFiles().Except(before));
+        Assert.Empty(spills.Paths);
         for (int i = 0; i < pages.Length; i++)
         {
             AssertPixelsEqual(pages[i], document.Pages[i].RenderToRaster());
@@ -151,11 +149,11 @@ public sealed class StreamingTiffConversionTests
         byte[] tiff = Encode(new TiffCodec(compression: TiffCompression.None), Document.FromRaster(page));
         var codec = new TiffCodec(new ImageDecodeLimits { MaxInputBytes = tiff.Length - 1 });
 
-        HashSet<string> before = SpillFiles();
+        using var spills = new SpillRecorder();
         using var input = new ForwardOnlyStream(new MemoryStream(tiff, writable: false), readable: true);
         var ex = Assert.Throws<ImageCodecException>(() => codec.Decode(input));
         Assert.True(ex.IsLimitExceeded);
-        Assert.DoesNotContain(SpillFiles().Except(before), File.Exists); // the partial spill file was released
+        Assert.False(File.Exists(Assert.Single(spills.Paths))); // the partial spill file was released
 
         using var seekable = new MemoryStream(tiff, writable: false);
         Assert.True(Assert.Throws<ImageCodecException>(() => codec.Decode(seekable)).IsLimitExceeded);
@@ -250,7 +248,7 @@ public sealed class StreamingTiffConversionTests
     public void Seekable_File_Input_Converts_To_Pdf_With_Concurrent_Page_Rendering()
     {
         RasterImage[] pages = [.. Enumerable.Range(0, 8).Select(i => Noise(97 + i, 61 + (i * 3), seed: 10 + i))];
-        string path = Path.Combine(TempDirectory, "docunet-streaming-test-" + Path.GetRandomFileName() + ".tif");
+        string path = Path.Combine(Path.GetTempPath(), "docunet-streaming-test-" + Path.GetRandomFileName() + ".tif");
         try
         {
             File.WriteAllBytes(path, Encode(new TiffCodec(compression: TiffCompression.Lzw), new Document(pages.Select(DocumentPage.FromRaster))));
@@ -360,6 +358,16 @@ public sealed class StreamingTiffConversionTests
         return image;
     }
 
-    private static HashSet<string> SpillFiles() =>
-        [.. Directory.EnumerateFiles(TempDirectory, "docunet-tiff-*.tmp")];
+    /// <summary>
+    /// Records the TIFF spill files created by the current test only. Listing the shared temp directory instead would
+    /// also see the files of other tests and test processes.
+    /// </summary>
+    private sealed class SpillRecorder : IDisposable
+    {
+        public SpillRecorder() => TiffByteSource.TestTempFileCreated.Value = Paths.Add;
+
+        public List<string> Paths { get; } = [];
+
+        public void Dispose() => TiffByteSource.TestTempFileCreated.Value = null;
+    }
 }

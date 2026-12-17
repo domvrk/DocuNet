@@ -104,15 +104,6 @@ public sealed class CodecRegistrySniffingPrecedenceTests
         return jpeg;
     }
 
-    [Fact]
-    public void Pdf_After_Leading_Junk_Is_Still_Detected()
-    {
-        CodecRegistry registry = new CodecRegistry().Register(new PngCodec()).Register(new PdfCodec());
-        byte[] data = [.. Enumerable.Repeat((byte)'x', 200), .. "%PDF-1.7\n"u8];
-
-        Assert.Equal(DocumentFormat.Pdf, registry.DetectFormat(data));
-    }
-
     private static byte[] Encode(RasterImage image)
     {
         using var output = new MemoryStream();

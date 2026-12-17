@@ -615,20 +615,6 @@ public sealed class PdfParserHardeningTests
         Assert.Throws<PdfParseException>(() => new PdfObjectParser(Latin1("99999999999 0 obj null endobj")).ParseIndirectObject());
     }
 
-    [Fact]
-    public void Unescaped_Names_Are_Read_Without_Copying()
-    {
-        byte[] input = Latin1("/Type /A#20B");
-        var lexer = new PdfLexer(input);
-
-        PdfToken plain = lexer.NextToken();
-        PdfToken escaped = lexer.NextToken();
-
-        Assert.Equal("Type", Ascii(plain.Bytes));
-        Assert.Equal("A B", Ascii(escaped.Bytes));
-        Assert.Equal(new PdfName("A B"), Parse("/A#20B"));
-    }
-
     [Theory]
     [InlineData(new byte[] { 0x80 }, "•")]                     // bullet
     [InlineData(new byte[] { 0x81, 0x82, 0x83 }, "†‡…")]

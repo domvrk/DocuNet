@@ -91,6 +91,7 @@ public sealed class RasterImageTests
         tagged.GetIccProfileBytes()![0] = 42;
         Assert.Equal(1, tagged.IccProfile[0]);
         Assert.False(tagged.WithoutIccProfile().HasIccProfile);
+        Assert.False(tagged.WithIccProfile([]).HasIccProfile); // an empty profile means none
     }
 
     [Theory]

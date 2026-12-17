@@ -56,10 +56,12 @@ public sealed class GifIdentifyTests
     [InlineData(false)]
     public async Task Cancellation_Stops_The_Walk(bool seekable)
     {
+        // Every frame has the same image data, so it is compressed only once.
+        byte[] frame = GifTestWriter.SubBlocks(GifTestWriter.Lzw([.. Enumerable.Repeat((byte)1, 100 * 100)], minCodeSize: 2));
         GifTestWriter writer = new(100, 100, Palette4);
         for (int i = 0; i < 2000; i++)
         {
-            writer.Fill(0, 0, 100, 100, 1);
+            writer.ImageData(0, 0, 100, 100, frame);
         }
 
         byte[] gif = writer.ToArray();

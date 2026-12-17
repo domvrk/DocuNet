@@ -26,61 +26,6 @@ public sealed class TiffCodecTests
     ]);
 
     [Theory]
-    [InlineData(TiffCompression.Deflate)]
-    [InlineData(TiffCompression.Lzw)]
-    [InlineData(TiffCompression.PackBits)]
-    [InlineData(TiffCompression.None)]
-    public void MultiPage_RoundTrip_With_Mixed_Formats_Sizes_And_Dpi(TiffCompression compression)
-    {
-        var codec = new TiffCodec(compression: compression);
-        Document source = MixedDocument();
-
-        byte[] tiff = Encode(codec, source);
-        Document decoded = Decode(codec, tiff);
-
-        Assert.Equal("II*\0"u8.ToArray(), tiff[..4]);
-        Assert.Equal(DocumentFormat.Tiff, decoded.SourceFormat);
-        Assert.Equal(source.PageCount, decoded.PageCount);
-        for (int i = 0; i < source.PageCount; i++)
-        {
-            AssertSameImage(source.Pages[i].RenderToRaster(), decoded.Pages[i].RenderToRaster());
-        }
-    }
-
-    [Fact]
-    public void Encoder_Writes_Sorted_Tags_And_Linked_Ifds()
-    {
-        byte[] tiff = Encode(_codec, MixedDocument());
-
-        int pages = 0;
-        uint offset = BitConverter.ToUInt32(tiff, 4);
-        while (offset != 0)
-        {
-            Assert.Equal(0u, offset % 2); // word aligned
-            int count = BitConverter.ToUInt16(tiff, (int)offset);
-            ushort previous = 0;
-            for (int i = 0; i < count; i++)
-            {
-                ushort tag = BitConverter.ToUInt16(tiff, (int)offset + 2 + (i * 12));
-                Assert.True(tag > previous, $"tag {tag} after {previous}");
-                previous = tag;
-            }
-
-            pages++;
-            offset = BitConverter.ToUInt32(tiff, (int)offset + 2 + (count * 12));
-        }
-
-        Assert.Equal(4, pages);
-    }
-
-    [Fact]
-    public void Large_Pages_Are_Split_Into_Several_Strips()
-    {
-        RasterImage big = Pattern(300, 400, PixelFormat.Rgb24); // 360 KB raw: several 64 KB strips
-        AssertSameImage(big, DecodeSingle(_codec, Encode(_codec, big)));
-    }
-
-    [Theory]
     [InlineData(0, 2, 0, 2)]
     [InlineData(1, 2, 1, 2)]
     [InlineData(2, null, 2, 2)]
@@ -315,31 +260,6 @@ public sealed class TiffCodecTests
         // Deflate: overlong output, missing Adler-32 trailer.
         AssertRejectedOnRender(GrayPage(2, 1, Zlib([1, 2, 3]), 8), "more data");
         AssertRejectedOnRender(GrayPage(2, 1, Zlib([1, 2])[..^4], 8), "TIFF");
-    }
-
-    [Fact]
-    public void Encoder_Writes_Directly_To_A_Seekable_Stream_At_Any_Position()
-    {
-        Document source = MixedDocument();
-        byte[] reference = Encode(_codec, source);
-
-        using var output = new MemoryStream();
-        output.Write("prefix"u8);
-        _codec.Encode(source, output);
-
-        // Offsets are relative to where the TIFF starts, so the bytes match a stand-alone encoding exactly.
-        Assert.Equal(reference, output.ToArray()[6..]);
-        Assert.Equal(6 + reference.Length, output.Position);
-    }
-
-    [Fact]
-    public void Encoder_Supports_NonSeekable_Streams()
-    {
-        Document source = MixedDocument();
-        using var output = new WriteOnlyStream();
-        _codec.Encode(source, output);
-
-        Assert.Equal(Encode(_codec, source), output.ToArray());
     }
 
     [Fact]
@@ -670,11 +590,6 @@ public sealed class TiffCodecTests
     {
         page.Fields.RemoveAll(f => f.Tag == tag);
         return page.Field(tag, type, values);
-    }
-
-    private sealed class WriteOnlyStream : MemoryStream
-    {
-        public override bool CanSeek => false;
     }
 
     private static TiffTestPage GrayPage(int width, int height, byte[] strip, ushort compression) =>

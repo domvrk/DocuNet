@@ -58,7 +58,8 @@ jobs:
         run: dotnet build DocuNet.slnx -c Release -p:Version=${{ steps.version.outputs.version }}
 
       - name: Test
-        run: dotnet test DocuNet.slnx -c Release --no-build
+        # The performance tests (a 100 MB conversion) are for local runs: dotnet test --filter "Category=Performance"
+        run: dotnet test DocuNet.slnx -c Release --no-build --filter "Category!=Performance"
 
       - name: Pack
         run: dotnet pack DocuNet.slnx -c Release --no-build -p:Version=${{ steps.version.outputs.version }} -o artifacts/packages

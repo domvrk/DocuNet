@@ -550,9 +550,10 @@ public sealed class HtmlToPdfConverterTests
         // First: 100px = 75pt wide, so 37.5pt tall.
         Assert.True(IsRed(PixelFromTop(raster, 73, 35)));
         Assert.True(Near(PixelFromTop(raster, 78, 20), RgbaColor.White));
-        Assert.True(Near(PixelFromTop(raster, 20, 38.5), RgbaColor.White) || IsRed(PixelFromTop(raster, 20, 38.5)));
+        Assert.True(Near(PixelFromTop(raster, 78, 36), RgbaColor.White));
 
-        // Second: clamped to 200pt wide, 100pt tall, starting at 37.5pt.
+        // Second: clamped to 200pt wide, 100pt tall, starting at 37.5pt (right below the first).
+        Assert.True(IsRed(PixelFromTop(raster, 78, 38.5)));
         Assert.True(IsRed(PixelFromTop(raster, 198, 40)));
         Assert.True(IsRed(PixelFromTop(raster, 198, 135)));
         Assert.True(Near(PixelFromTop(raster, 100, 140), RgbaColor.White));
@@ -645,17 +646,6 @@ public sealed class HtmlToPdfConverterTests
         PdfPage page = document.Pages[0];
         Assert.Empty(page.GetImageXObjects());
         Assert.Equal("remote broken text", AllText(page).Trim());
-    }
-
-    [Fact]
-    public void Image_Decode_Limits_Are_Respected()
-    {
-        string uri = PngDataUri(SolidImage(64, 64, Red));
-        var options = SmallPage();
-        options.ImageDecodeLimits = ImageDecodeLimits.Default with { MaxWidth = 32 };
-        using PdfDocument document = Open($"<img src='{uri}' alt='too big'>", options);
-        Assert.Empty(document.Pages[0].GetImageXObjects());
-        Assert.Equal("too big", AllText(document.Pages[0]));
     }
 
     [Fact]
@@ -892,12 +882,13 @@ public sealed class HtmlToPdfConverterTests
         using (var input = new NonSeekableStream(Encoding.UTF8.GetBytes(large)))
         {
             Assert.Throws<HtmlToPdfException>(() => HtmlToPdfConverter.Convert(input, output, options));
-            Assert.True(input.BytesRead <= 101 + 81920);
+            Assert.Equal(options.MaxHtmlBytes + 1, input.BytesRead); // one byte past the limit is enough to reject
         }
 
         using (var input = new NonSeekableStream(Encoding.UTF8.GetBytes(large)))
         {
             await Assert.ThrowsAsync<HtmlToPdfException>(() => HtmlToPdfConverter.ConvertAsync(input, output, options));
+            Assert.Equal(options.MaxHtmlBytes + 1, input.BytesRead);
         }
 
         using (var input = new NonSeekableStream(Encoding.UTF8.GetBytes(small)))

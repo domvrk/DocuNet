@@ -247,12 +247,14 @@ public sealed class CodecRegistryPagesAndRotationTests
         Assert.Throws<ArgumentException>(() => registry.Rotate(stream, stream, RotationAngle.Clockwise90));
         Assert.Throws<ArgumentOutOfRangeException>(() => registry.Rotate(stream, output, (RotationAngle)91));
         Assert.Throws<ArgumentOutOfRangeException>(() => registry.RotatePage(stream, output, -1, RotationAngle.Clockwise90));
+        Assert.Throws<ArgumentOutOfRangeException>(() => registry.RotatePage(stream, output, 0, (RotationAngle)91));
         Assert.Throws<ArgumentException>(() => registry.RotatePage(stream, stream, 0, RotationAngle.Clockwise90));
         await Assert.ThrowsAsync<ArgumentNullException>(() => registry.RotateAsync(null!, output, RotationAngle.Clockwise90));
         await Assert.ThrowsAsync<ArgumentException>(() => registry.RotateAsync(stream, stream, RotationAngle.Clockwise90));
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => registry.RotateAsync(stream, output, (RotationAngle)(-90)));
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => registry.RotatePageAsync(stream, output, -1, RotationAngle.None));
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => registry.RotatePageAsync(stream, output, 0, (RotationAngle)1));
+        await Assert.ThrowsAsync<ArgumentException>(() => registry.RotatePageAsync(stream, stream, 0, RotationAngle.Clockwise90));
         Assert.Equal(0, stream.Position);
         Assert.Null(readOnly.LastResource);
 

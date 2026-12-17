@@ -45,8 +45,18 @@ public sealed class TiffForwardOnlyEncoderTests
         codec.Encode(source, output);
         byte[] tiff = output.ToArray();
 
-        AssertValidLayout(tiff, source.PageCount);
+        int[] stripsPerPage = AssertValidLayout(tiff, source.PageCount);
+        if (compression == TiffCompression.CcittGroup4)
+        {
+            Assert.All(stripsPerPage, strips => Assert.Equal(1, strips)); // Group 4 pages are one strip by design
+        }
+        else
+        {
+            Assert.True(stripsPerPage[0] > 1, $"the 360 KB page was written as {stripsPerPage[0]} strip(s)");
+        }
+
         using Document decoded = Decode(codec, tiff);
+        Assert.Equal(DocumentFormat.Tiff, decoded.SourceFormat);
         Assert.Equal(source.PageCount, decoded.PageCount);
         for (int i = 0; i < source.PageCount; i++)
         {
@@ -73,6 +83,7 @@ public sealed class TiffForwardOnlyEncoderTests
         Assert.Equal(Encode(codec, source), forwardOnly.ToArray());
     }
 
+    [Trait("Category", "Timing")] // GC- or scheduling-sensitive; filter with --filter "Category!=Timing" on noisy machines
     [Fact]
     public void Each_Page_Raster_Is_Released_Before_The_Next_Page_Is_Rendered()
     {
@@ -163,6 +174,7 @@ public sealed class TiffForwardOnlyEncoderTests
             using var output = new MemoryStream();
             output.Write(prefix);
             codec.Encode(source, output);
+            Assert.Equal(prefix.Length + expected.Length, output.Position);
             written = output.ToArray();
         }
         else
@@ -196,12 +208,14 @@ public sealed class TiffForwardOnlyEncoderTests
     /// offset; tags sorted; each page's values and strips after its IFD and before the next IFD; the last IFD's next
     /// pointer 0 and the file ending with the last page's data.
     /// </summary>
-    private static void AssertValidLayout(byte[] tiff, int expectedPages)
+    /// <returns>The number of strips (<c>StripOffsets</c> entries) of each page.</returns>
+    private static int[] AssertValidLayout(byte[] tiff, int expectedPages)
     {
         Assert.Equal("II*\0"u8.ToArray(), tiff[..4]);
         uint ifd = BitConverter.ToUInt32(tiff, 4);
         Assert.Equal(8u, ifd);
 
+        var stripsPerPage = new List<int>();
         int pages = 0;
         long pageEnd = 8;
         while (ifd != 0)
@@ -258,12 +272,14 @@ public sealed class TiffForwardOnlyEncoderTests
                 pageEnd = Math.Max(pageEnd, stripOffsets[s] + (long)stripCounts[s]);
             }
 
+            stripsPerPage.Add(stripOffsets.Length);
             pages++;
             ifd = BitConverter.ToUInt32(tiff, (int)ifdEnd - 4);
         }
 
         Assert.Equal(expectedPages, pages);
         Assert.Equal(pageEnd, tiff.Length);
+        return [.. stripsPerPage];
     }
 
     /// <summary>A write-only sink that only counts the bytes written to it.</summary>

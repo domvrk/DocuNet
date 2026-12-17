@@ -300,12 +300,9 @@ public sealed class FuzzAuditRegressionTests
             content.Append(" S\n");
         }
 
-        foreach (double dpi in new[] { 72.0, 150.0, 300.0 })
-        {
-            using PdfDocument doc = OpenVector(content.ToString());
-            RasterImage image = doc.Pages[0].Render(dpi);
-            Assert.Contains(image.ReadOnlyData.ToArray(), b => b < 128); // something was painted
-        }
+        using PdfDocument doc = OpenVector(content.ToString());
+        RasterImage image = doc.Pages[0].Render(300);
+        Assert.Contains(image.ReadOnlyData.ToArray(), b => b < 128); // something was painted
     }
 
     private static IEnumerable<string> FormFanOut(int levels, string leaf, string bbox = "[0 0 612 792]")

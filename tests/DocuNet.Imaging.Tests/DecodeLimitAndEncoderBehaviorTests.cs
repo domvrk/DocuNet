@@ -40,9 +40,13 @@ public sealed class DecodeLimitAndEncoderBehaviorTests
     {
         ImageDecodeLimits d = ImageDecodeLimits.Default;
         Assert.Equal((65_535, 65_535, 128L << 20, 512L << 20, 10_000, 256L << 20), (d.MaxWidth, d.MaxHeight, d.MaxPixelBufferBytes, d.MaxTotalPixelBytes, d.MaxPages, d.MaxInputBytes));
+        Assert.Equal(4 * 1024 * 1024, d.MaxIccProfileBytes);
+        Assert.Equal(16L * 1024 * 1024, d.MaxTotalIccProfileBytes);
 
-        var custom = new ImageDecodeLimits { MaxWidth = 1, MaxHeight = 2, MaxPixelBufferBytes = 3, MaxTotalPixelBytes = 4, MaxPages = 5, MaxInputBytes = 0 };
+        var custom = new ImageDecodeLimits { MaxWidth = 1, MaxHeight = 2, MaxPixelBufferBytes = 3, MaxTotalPixelBytes = 4, MaxPages = 5, MaxInputBytes = 0, MaxIccProfileBytes = 6, MaxTotalIccProfileBytes = 7 };
         Assert.Equal((1, 2, 3L, 4L, 5, 0L), (custom.MaxWidth, custom.MaxHeight, custom.MaxPixelBufferBytes, custom.MaxTotalPixelBytes, custom.MaxPages, custom.MaxInputBytes));
+        Assert.Equal(6, custom.MaxIccProfileBytes);
+        Assert.Equal(7, custom.MaxTotalIccProfileBytes);
         Assert.Equal(new ImageDecodeLimits(), ImageDecodeLimits.Default); // record equality still covers every limit
     }
 

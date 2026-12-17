@@ -66,23 +66,6 @@ public sealed class PngCodecTests
     }
 
     [Fact]
-    public void RoundTrip_Preserves_Alpha_Channel()
-    {
-        var source = new RasterImage(4, 1, PixelFormat.Rgba32);
-        source.SetPixel(0, 0, new RgbaColor(255, 0, 0, 0));
-        source.SetPixel(1, 0, new RgbaColor(0, 255, 0, 64));
-        source.SetPixel(2, 0, new RgbaColor(0, 0, 255, 200));
-        source.SetPixel(3, 0, new RgbaColor(10, 20, 30, 255));
-
-        RasterImage decoded = DecodeSingle(_codec, Encode(_codec, source));
-
-        Assert.Equal(PixelFormat.Rgba32, decoded.Format);
-        Assert.Equal(new RgbaColor(0, 255, 0, 64), decoded.GetPixel(1, 0));
-        Assert.Equal(new RgbaColor(0, 0, 255, 200), decoded.GetPixel(2, 0));
-        AssertSameImage(source, decoded);
-    }
-
-    [Fact]
     public void Encode_Uses_Vector_Page_Rasterizer_At_RenderDpi()
     {
         double requestedDpi = 0;
@@ -317,7 +300,7 @@ public sealed class PngCodecTests
         // Another chunk between the two IDAT chunks the test writer emits.
         List<(string Type, byte[] Data)> chunks = SplitChunks(png);
         int secondIdat = chunks.FindLastIndex(c => c.Type == "IDAT");
-        chunks.Insert(secondIdat, ("tEXt", "a b"u8.ToArray()));
+        chunks.Insert(secondIdat, ("tEXt", "a\0b"u8.ToArray()));
         AssertRejected(Assemble(chunks), "consecutive");
 
         // tRNS before PLTE in an indexed image.

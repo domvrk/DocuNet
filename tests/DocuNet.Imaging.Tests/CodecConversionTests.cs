@@ -212,18 +212,6 @@ public sealed class CodecConversionTests
     }
 
     [Fact]
-    public void Conversion_Works_From_A_NonSeekable_Stream()
-    {
-        byte[] png = Encode(new PngCodec(), Pattern(5, 5, PixelFormat.Rgb24));
-        using var input = new NonSeekableStream(png);
-        using var output = new MemoryStream();
-
-        _registry.Convert(input, output, DocumentFormat.Tiff);
-
-        AssertSameImage(Pattern(5, 5, PixelFormat.Rgb24), DecodeSingle(new TiffCodec(), output.ToArray()));
-    }
-
-    [Fact]
     public void Oversized_NonSeekable_Stream_Is_Rejected_By_MaxInputBytes_Without_Buffering_It()
     {
         const long ClaimedLength = 512L * 1024 * 1024; // far more than the registry may ever buffer

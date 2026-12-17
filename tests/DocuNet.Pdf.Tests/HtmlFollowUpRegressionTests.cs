@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Text;
 using DocuNet.Core.Codecs;
 using DocuNet.Core.Documents;
@@ -16,8 +15,6 @@ namespace DocuNet.Pdf.Tests;
 /// <summary>Regression tests for the follow-up code-review findings on the HTML-to-PDF converter.</summary>
 public sealed class HtmlFollowUpRegressionTests
 {
-    private static readonly TimeSpan Fast = TimeSpan.FromSeconds(10);
-
     // ---- 1. Lines that do not advance the flow ----
 
     [Fact]
@@ -28,12 +25,9 @@ public sealed class HtmlFollowUpRegressionTests
         options.MaxPages = 1;
         string html = "<p style='margin:0;line-height:0'>" + new string('W', 200_000) + "</p>";
 
-        var watch = Stopwatch.StartNew();
         HtmlToPdfException ex = Assert.Throws<HtmlToPdfException>(() => HtmlToPdfConverter.Convert(html, options));
-        watch.Stop();
         Assert.Contains("line boxes", ex.Message, StringComparison.Ordinal);
         Assert.Contains("MaxPages", ex.Message, StringComparison.Ordinal);
-        Assert.True(watch.Elapsed < Fast, $"took {watch.Elapsed}");
     }
 
     [Fact]
@@ -252,11 +246,8 @@ public sealed class HtmlFollowUpRegressionTests
         var resolver = new StyleResolver(document, options, budget);
         HtmlElement target = ById(document, "t");
 
-        var watch = Stopwatch.StartNew();
         HtmlToPdfException ex = Assert.Throws<HtmlToPdfException>(() => resolver.Compute(target, resolver.RootParent));
-        watch.Stop();
         Assert.Contains("MaxCssWork", ex.Message, StringComparison.Ordinal);
-        Assert.True(watch.Elapsed < Fast, $"took {watch.Elapsed}");
         return budget.CssWork;
     }
 

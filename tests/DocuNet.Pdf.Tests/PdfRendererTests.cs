@@ -759,7 +759,9 @@ public sealed class PdfRendererTests
     public void Cumulative_Paint_Work_Is_Bounded()
     {
         string content = string.Concat(Enumerable.Repeat("0 0 1000 1000 re f ", 400));
-        Assert.Throws<ImageCodecException>(() => Render(PagePdf(content, width: 1000, height: 1000)));
+        ImageCodecException ex = Assert.Throws<ImageCodecException>(() => Render(PagePdf(content, width: 1000, height: 1000)));
+        Assert.True(ex.IsLimitExceeded, ex.ToString());
+        Assert.Contains("cumulative page render work", ex.Message, StringComparison.Ordinal);
     }
 
     [Fact]

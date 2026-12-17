@@ -278,28 +278,6 @@ public sealed class CodecRegistryPagesAndRotationTests
         AssertSameImage(pages[0].Rotate(RotationAngle.Clockwise90), deflatedDocument.Pages[0].RenderToRaster());
     }
 
-    [Fact]
-    public async Task Rotation_Validates_Its_Arguments_Before_Reading()
-    {
-        byte[] png = Encode(new PngCodec(), Pattern(4, 4, PixelFormat.Rgb24));
-        var input = new MemoryStream(png, writable: false);
-        var output = new MemoryStream();
-
-        Assert.Throws<ArgumentNullException>(() => _registry.Rotate(null!, output, RotationAngle.Clockwise90));
-        Assert.Throws<ArgumentNullException>(() => _registry.Rotate(input, null!, RotationAngle.Clockwise90));
-        Assert.Throws<ArgumentException>(() => _registry.Rotate(input, input, RotationAngle.Clockwise90));
-        Assert.Throws<ArgumentOutOfRangeException>(() => _registry.Rotate(input, output, (RotationAngle)45));
-        Assert.Throws<ArgumentOutOfRangeException>(() => _registry.RotatePage(input, output, -1, RotationAngle.Clockwise90));
-        Assert.Throws<ArgumentOutOfRangeException>(() => _registry.RotatePage(input, output, 0, (RotationAngle)45));
-        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => _registry.RotateAsync(input, output, (RotationAngle)45));
-        await Assert.ThrowsAsync<ArgumentException>(() => _registry.RotatePageAsync(input, input, 0, RotationAngle.None));
-        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => _registry.RotatePageAsync(input, output, -2, RotationAngle.None));
-        Assert.Equal(0, input.Position);
-        Assert.Equal(0, output.Length);
-
-        Assert.Throws<NotSupportedException>(() => _registry.Rotate(new MemoryStream([1, 2, 3, 4]), output, RotationAngle.Clockwise90));
-    }
-
     // ---------------------------------------------------------------------------------------------------------
 
     /// <summary>Four pages of different formats, sizes and resolutions; the gray and color pages carry an ICC profile.</summary>

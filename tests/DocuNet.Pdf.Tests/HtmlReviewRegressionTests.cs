@@ -13,10 +13,15 @@ namespace DocuNet.Pdf.Tests;
 /// <summary>Regression tests for the code-review findings on the HTML-to-PDF converter (resource bounds and edge cases).</summary>
 public sealed class HtmlReviewRegressionTests
 {
+    /// <summary>
+    /// A hang guard for parsing steps that no work budget covers, so only elapsed time can reveal quadratic behavior. They take
+    /// milliseconds; the limit is deliberately far above that.
+    /// </summary>
     private static readonly TimeSpan Fast = TimeSpan.FromSeconds(10);
 
     // ---- Long words: linear wrapping, early MaxPages ----
 
+    [Trait("Category", "Timing")] // GC- or scheduling-sensitive; filter with --filter "Category!=Timing" on noisy machines
     [Fact]
     public void Long_Unbroken_Word_On_A_Narrow_Page_Hits_MaxPages_Quickly()
     {
@@ -24,13 +29,13 @@ public sealed class HtmlReviewRegressionTests
         options.MaxPages = 1;
         string html = "<p style='margin:0'>" + new string('W', 2_000_000) + "</p>";
 
-        var watch = Stopwatch.StartNew();
+        var sw = Stopwatch.StartNew();
         HtmlToPdfException ex = Assert.Throws<HtmlToPdfException>(() => HtmlToPdfConverter.Convert(html, options));
-        watch.Stop();
         Assert.Contains("MaxPages", ex.Message, StringComparison.Ordinal);
-        Assert.True(watch.Elapsed < Fast, $"took {watch.Elapsed}");
+        Assert.True(sw.Elapsed < Fast, $"Took {sw.Elapsed}");
     }
 
+    [Trait("Category", "Timing")]
     [Fact]
     public void Long_Unbroken_Word_In_An_Unpaginated_Table_Cell_Hits_MaxPages_Quickly()
     {
@@ -38,10 +43,10 @@ public sealed class HtmlReviewRegressionTests
         options.MaxPages = 2;
         string html = "<table><tr><td>" + new string('W', 1_000_000) + "</td></tr></table>";
 
-        var watch = Stopwatch.StartNew();
-        Assert.Throws<HtmlToPdfException>(() => HtmlToPdfConverter.Convert(html, options));
-        watch.Stop();
-        Assert.True(watch.Elapsed < Fast, $"took {watch.Elapsed}");
+        var sw = Stopwatch.StartNew();
+        HtmlToPdfException ex = Assert.Throws<HtmlToPdfException>(() => HtmlToPdfConverter.Convert(html, options));
+        Assert.Contains("MaxPages", ex.Message, StringComparison.Ordinal);
+        Assert.True(sw.Elapsed < Fast, $"Took {sw.Elapsed}");
     }
 
     [Fact]
@@ -60,6 +65,7 @@ public sealed class HtmlReviewRegressionTests
 
     // ---- CSS work budget ----
 
+    [Trait("Category", "Timing")] // GC- or scheduling-sensitive; filter with --filter "Category!=Timing" on noisy machines
     [Fact]
     public void Statement_At_Rules_Are_Parsed_In_Linear_Time()
     {
@@ -131,6 +137,7 @@ public sealed class HtmlReviewRegressionTests
 
     // ---- Attributes ----
 
+    [Trait("Category", "Timing")] // GC- or scheduling-sensitive; filter with --filter "Category!=Timing" on noisy machines
     [Fact]
     public void An_Element_With_Many_Attributes_Parses_In_Linear_Time_First_Wins()
     {

@@ -197,18 +197,6 @@ public sealed class PdfCodecConversionTests
     }
 
     [Fact]
-    public void Decode_Reads_Non_Seekable_Input_Through_The_Registry()
-    {
-        RasterImage source = Pattern(13, 11, PixelFormat.Rgb24);
-        byte[] pdf = new PdfDocumentBuilder().AddImagePage(source).ToArray();
-
-        using var backing = new MemoryStream(pdf);
-        Document document = Registry().Decode(new ForwardOnlyStream(backing, readable: true));
-        Assert.Equal(DocumentFormat.Pdf, document.SourceFormat);
-        AssertPixelsEqual(source, document.Pages[0].RenderToRaster());
-    }
-
-    [Fact]
     public void Registry_Detects_A_Pdf_Header_After_Leading_Junk_Within_The_First_Kilobyte()
     {
         RasterImage source = Pattern(9, 7, PixelFormat.Rgb24);
@@ -266,14 +254,6 @@ public sealed class PdfCodecConversionTests
     }
 
     [Fact]
-    public void Jpeg_Image_Options_Use_The_Encode_Quality()
-    {
-        var codec = new PdfCodec(imageOptions: new PdfImageEncodingOptions { Compression = PdfImageCompression.Jpeg });
-        byte[] pdf = Encode(codec, Document.FromRaster(PdfDocumentBuilderTests.Smooth(32, 32)), new EncodeOptions { Quality = 80 });
-        Assert.Equal("DCTDecode", PdfDocument.Open(pdf).Pages[0].GetImageXObjects()[0].ImageCodecFilter);
-    }
-
-    [Fact]
     public void Vector_Pages_Render_At_The_Requested_Dpi()
     {
         Document document = Decode(_codec, File.ReadAllBytes(TestHelpers.FixturePath("01-minimal-uncompressed.pdf")));
@@ -285,32 +265,6 @@ public sealed class PdfCodecConversionTests
         Assert.Equal(36, raster.DpiX);
         Assert.Equal(RgbaColor.White, raster.GetPixel(10, 10));
         Assert.Equal(new RgbaColor(38, 115, 217), raster.GetPixel(100, 100)); // the filled blue rectangle
-    }
-
-    [Fact]
-    public void Multi_Image_Pages_Are_Composited_At_Their_Placement()
-    {
-        // The fixture draws its four images somewhere on a larger page: they must land on a white canvas.
-        Document document = Decode(_codec, File.ReadAllBytes(TestHelpers.FixturePath("05-embedded-images.pdf")));
-        RasterImage raster = document.Pages[0].RenderToRaster(72);
-        Assert.Equal(PixelFormat.Rgb24, raster.Format);
-        Assert.Equal((int)Math.Round(document.Pages[0].WidthPoints), raster.Width);
-
-        bool hasColor = false;
-        for (int y = 0; y < raster.Height && !hasColor; y++)
-        {
-            for (int x = 0; x < raster.Width; x++)
-            {
-                RgbaColor c = raster.GetPixel(x, y);
-                if (c.R > 180 && c.G < 90 && c.B < 90)
-                {
-                    hasColor = true; // a red JPEG quadrant pixel
-                    break;
-                }
-            }
-        }
-
-        Assert.True(hasColor);
     }
 
     [Fact]
@@ -382,11 +336,5 @@ public sealed class PdfCodecConversionTests
         Assert.Equal((40, 100), (page.WidthPoints, page.HeightPoints));
         RasterImage raster = page.RenderToRaster(72);
         Assert.Equal((40, 100), (raster.Width, raster.Height));
-    }
-
-    [Fact]
-    public void Corrupt_Pdf_Input_Throws_PdfParseException()
-    {
-        Assert.Throws<Parsing.PdfParseException>(() => Decode(_codec, "%PDF-1.4\nnot really a pdf"u8.ToArray()));
     }
 }

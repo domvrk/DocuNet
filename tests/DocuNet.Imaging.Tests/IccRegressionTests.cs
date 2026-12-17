@@ -61,13 +61,6 @@ public sealed class IccRegressionTests
         Assert.True(Decode(new TiffCodec(), tiff).Pages[2].RenderToRaster().HasIccProfile);
     }
 
-    [Fact]
-    public void Max_Total_Icc_Profile_Bytes_Is_Validated()
-    {
-        Assert.Throws<ArgumentOutOfRangeException>(() => new ImageDecodeLimits { MaxTotalIccProfileBytes = 0 });
-        Assert.Equal(16L * 1024 * 1024, ImageDecodeLimits.Default.MaxTotalIccProfileBytes);
-    }
-
     // ---- Gray + alpha: profiles validated against the source --------------------------------------------------------
 
     [Theory]

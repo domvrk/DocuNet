@@ -302,54 +302,6 @@ public sealed class IccProfileTests
         Assert.False(IccColorConverter.TryConvertToSrgb(mono, out _));
     }
 
-    // ---- RasterImage metadata ----------------------------------------------------------------------------------------
-
-    [Fact]
-    public void RasterImage_Icc_Profile_Is_Copied_Defensively()
-    {
-        byte[] profile = Srgb();
-        RasterImage image = new RasterImage(4, 4, PixelFormat.Rgb24).WithIccProfile(profile);
-        profile[0] ^= 0xFF;
-
-        Assert.True(image.HasIccProfile);
-        Assert.Equal(Srgb(), image.IccProfile.ToArray());
-
-        byte[] copy = image.GetIccProfileBytes()!;
-        copy[1] ^= 0xFF;
-        Assert.Equal(Srgb(), image.IccProfile.ToArray());
-
-        Assert.False(new RasterImage(4, 4, PixelFormat.Rgb24).HasIccProfile);
-        Assert.Null(new RasterImage(4, 4, PixelFormat.Rgb24).GetIccProfileBytes());
-        Assert.True(new RasterImage(4, 4, PixelFormat.Rgb24).IccProfile.IsEmpty);
-        Assert.False(image.WithoutIccProfile().HasIccProfile);
-        Assert.False(image.WithIccProfile([]).HasIccProfile);
-    }
-
-    [Fact]
-    public void ConvertTo_Preserves_Profile_Within_Family_And_Drops_It_Across()
-    {
-        RasterImage rgba = Pattern(5, 5, PixelFormat.Rgba32).WithIccProfile(Srgb());
-        Assert.Equal(Srgb(), rgba.ConvertTo(PixelFormat.Rgb24).IccProfile.ToArray());
-        Assert.Equal(Srgb(), rgba.ConvertTo(PixelFormat.Rgb24).ConvertTo(PixelFormat.Rgba32).IccProfile.ToArray());
-        Assert.Equal(Srgb(), rgba.ConvertTo(PixelFormat.Rgba32).IccProfile.ToArray());
-        Assert.False(rgba.ConvertTo(PixelFormat.Gray8).HasIccProfile);
-        Assert.False(rgba.ConvertTo(PixelFormat.Mono1).HasIccProfile);
-
-        RasterImage gray = Pattern(5, 5, PixelFormat.Gray8).WithIccProfile(GrayGamma(2.2));
-        Assert.True(gray.ConvertTo(PixelFormat.Gray8).HasIccProfile);
-        Assert.True(gray.ConvertTo(PixelFormat.Mono1).HasIccProfile);
-        Assert.False(gray.ConvertTo(PixelFormat.Rgb24).HasIccProfile);
-        Assert.False(gray.ConvertTo(PixelFormat.Rgba32).HasIccProfile);
-    }
-
-    [Fact]
-    public void Decode_Limit_For_Icc_Profiles_Is_Validated()
-    {
-        Assert.Equal(4 * 1024 * 1024, ImageDecodeLimits.Default.MaxIccProfileBytes);
-        Assert.Throws<ArgumentOutOfRangeException>(() => new ImageDecodeLimits { MaxIccProfileBytes = 0 });
-        Assert.Equal(1000, (ImageDecodeLimits.Default with { MaxIccProfileBytes = 1000 }).MaxIccProfileBytes);
-    }
-
     // ---- Codec round trips -------------------------------------------------------------------------------------------
 
     public static TheoryData<string, PixelFormat> CodecCases() => new()
