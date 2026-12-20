@@ -202,6 +202,53 @@ Check("resize, crop, trim, density, strip, dither and lazy document transforms",
     Require(onePage.Pages[0].RenderToRaster().Width == 4 && onePage.Pages[1] == lazy.Pages[1], "Document.TransformPage");
 });
 
+Check("resize modes, padding, arbitrary rotation, perspective rectification, deskew and entropy crop", () =>
+{
+    RasterImage cover = rgb.Resize(new ResizeOptions { Width = 30, Height = 30, Mode = ResizeMode.Crop, Anchor = AnchorPosition.TopLeft });
+    Require(cover.Width == 30 && cover.Height == 30, $"ResizeMode.Crop gave {cover.Width}x{cover.Height}");
+    RasterImage letterbox = rgba.Resize(new ResizeOptions { Width = 60, Height = 60, Mode = ResizeMode.Pad, Filter = ResizeFilter.Bicubic });
+    Require(letterbox.Width == 60 && letterbox.Height == 60 && letterbox.GetPixel(0, 0) == RgbaColor.Transparent, "ResizeMode.Pad");
+    RasterImage auto = rgb.Resize(new ResizeOptions { Height = 24 });
+    Require(auto.Width == 32 && auto.Height == 24, $"auto-width resize gave {auto.Width}x{auto.Height}");
+
+    RasterImage monoPage = rgb.ConvertTo(PixelFormat.Mono1).Crop(0, 0, 21, 9);
+    RasterImage bordered = monoPage.PadBorders(3, 1, 5, 2, RgbaColor.Black);
+    Require(bordered.Width == 29 && bordered.Height == 12 && bordered.Crop(3, 1, 21, 9).ReadOnlyData.SequenceEqual(monoPage.ReadOnlyData), "Mono1 PadBorders");
+    Require((bordered.GetReadOnlyRowSpan(0)[^1] & 0x07) == 0, "Mono1 PadBorders padding");
+    Require(rgb.Pad(80, 50, AnchorPosition.BottomRight).GetPixel(79, 49) == rgb.GetPixel(63, 47), "Pad anchor");
+
+    RasterImage quarter = rgb.Rotate(-90.0);
+    Require(quarter.ReadOnlyData.SequenceEqual(rgb.Rotate(RotationAngle.Clockwise270).ReadOnlyData), "Rotate(-90) fast path");
+    RasterImage tilted = rgb.WithOrientation(ExifOrientation.RightTop).Rotate(30.0, ResizeFilter.Lanczos3);
+    Require(tilted.Width == 80 && tilted.Height == 74 && tilted.Orientation == ExifOrientation.TopLeft, $"Rotate(30) gave {tilted.Width}x{tilted.Height}");
+    Require(rgb.Skew(10, 0).Width == 73, "Skew");
+
+    ProjectiveTransform toPhoto = ProjectiveTransform.FromQuad((0, 0), (64, 0), (64, 48), (0, 48), (10, 5), (70, 12), (66, 60), (4, 50));
+    ProjectiveTransform toPage = ProjectiveTransform.FromQuad((10, 5), (70, 12), (66, 60), (4, 50), (0, 0), (64, 0), (64, 48), (0, 48));
+    Require(toPage.TryInvert(out ProjectiveTransform inverse) && Math.Abs(inverse.TransformPoint(64, 48).X - 66) < 1e-9, "FromQuad inverse");
+    RasterImage rectified = rgb.Transform(toPhoto, 80, 70).Transform(toPage, 64, 48);
+    Require(Math.Abs(rectified.GetPixel(32, 24).R - rgb.GetPixel(32, 24).R) < 16, "perspective rectification");
+    Require(rgb.Transform(AffineTransform.Identity, 64, 48).ReadOnlyData.SequenceEqual(rgb.ReadOnlyData), "identity affine transform");
+
+    var page = new RasterImage(400, 300, PixelFormat.Gray8);
+    page.Data.Fill(255);
+    for (int line = 40; line < 260; line += 24)
+    {
+        for (int y = line; y < line + 8; y++)
+        {
+            page.GetRowSpan(y).Slice(40, 320).Fill(0);
+        }
+    }
+
+    double angle = page.Rotate(4.0, ResizeFilter.Bilinear).DetectSkewAngle();
+    Require(Math.Abs(angle + 4.0) < 0.5, $"DetectSkewAngle gave {angle}");
+    RasterImage deskewed = page.Rotate(-6.0).Deskew();
+    Require(Math.Abs(deskewed.DetectSkewAngle()) < 0.5, "Deskew");
+
+    RasterImage cropped = page.PadBorders(20, RgbaColor.White).EntropyCrop();
+    Require(cropped.Width == 322 && cropped.Height == 226, $"EntropyCrop gave {cropped.Width}x{cropped.Height}");
+});
+
 Check("flip, EXIF/XMP round trip and auto-orientation", () =>
 {
     RasterImage mirrored = rgb.Flip(FlipMode.Horizontal);

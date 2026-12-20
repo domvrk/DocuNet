@@ -225,7 +225,7 @@ RasterImage tagged = photo
 bool ok = ExifMetadata.TryGetOrientation(exifBytes, out ExifOrientation orientation); // never throws
 ```
 
-EXIF and XMP survive `Resize`, `Crop`, `Trim`, `WithResolution`, `Resample` and `ConvertTo`; `Rotate`, `Flip` and
+EXIF and XMP survive `Resize`, `Crop`, `Trim`, `EntropyCrop`, `Pad`, `PadBorders`, `Skew`, `Transform`, `WithResolution`, `Resample` and `ConvertTo`; `Rotate`, `Deskew` (when it rotates), `Flip` and
 `AutoOrient` keep them but reset the orientation to 1, because they store the pixels reoriented (`Rotate` turns the
 stored pixels, so call `AutoOrient` first to turn the image as it is displayed). `Strip()` drops ICC, EXIF and XMP.
 Their size is bounded by `ImageDecodeLimits.MaxExifProfileBytes` and `MaxXmpProfileBytes` (4 MiB each by default;
@@ -254,6 +254,53 @@ RasterImage fax = photo.ConvertTo(PixelFormat.Mono1, DitherMode.FloydSteinberg);
 
 Filters are `NearestNeighbor`, `Bilinear`, `Bicubic` (Catmull-Rom), `Lanczos3` (default) and `Box` (area averaging);
 downscaling is anti-aliased and `Rgba32` is resampled in premultiplied alpha, so transparent edges do not halo.
+
+`Resize(ResizeOptions)` maps an image onto a box with a `ResizeMode`: `Stretch` (exact size), `Max` (fit inside),
+`Min` (cover without cropping), `Crop` (aspect fill, cropped at the `Anchor`), `Pad` (letterbox with `PadColor`) or
+`BoxPad` (no scaling: pad smaller axes, crop larger ones). For `Stretch`, `Max` and `Min` one side may be 0 to derive
+it from the aspect ratio, and `AllowUpscale = false` stops `Max`, `Min`, `Crop` and `Pad` from enlarging small images.
+`Pad` and `PadBorders` grow the canvas without resampling (any `Mono1` bit offset works). The default fill color is
+transparent for `Rgba32` and white otherwise:
+
+```csharp
+RasterImage square = photo.Resize(new ResizeOptions { Width = 256, Height = 256, Mode = ResizeMode.Crop, Anchor = AnchorPosition.Top });
+RasterImage boxed = photo.Resize(new ResizeOptions { Width = 800, Height = 600, Mode = ResizeMode.Pad, PadColor = RgbaColor.Black });
+RasterImage wide = photo.Resize(new ResizeOptions { Width = 1024 });          // height from the aspect ratio
+RasterImage canvas = photo.Pad(1200, 1200, AnchorPosition.BottomRight);       // place on a larger canvas
+RasterImage framed = scan.PadBorders(left: 50, top: 20, right: 50, bottom: 80, RgbaColor.White);
+```
+
+Geometric transforms resample by inverse mapping with `NearestNeighbor`, `Bilinear`, `Bicubic` or `Lanczos3`
+(premultiplied alpha, anti-aliased edges, kernels widened where the transform shrinks), filling uncovered areas with a
+background color. `Rotate(double)` turns by any clockwise angle (exact multiples of 90° use the lossless quarter turn)
+and by default expands the canvas to the rotated bounding box; it resets the EXIF/XMP orientation like
+`Rotate(RotationAngle)`. `Skew` shears, and `Transform` applies any `AffineTransform` or `ProjectiveTransform`
+(source point p lands at `transform(p)` in the output):
+
+```csharp
+RasterImage tilted = scan.Rotate(7.5);                                    // Bicubic, canvas expanded, white/transparent fill
+RasterImage cropped = scan.Rotate(-3, ResizeFilter.Lanczos3, RgbaColor.White, expandCanvas: false);
+RasterImage italic = text.Skew(degreesX: 12, degreesY: 0);
+
+// Rectify a photographed page: its four corners in the photo -> the corners of an A4-ish 1240x1754 output.
+ProjectiveTransform rectify = ProjectiveTransform.FromQuad(
+    (412, 160), (2810, 305), (2950, 3620), (230, 3480),       // top-left, top-right, bottom-right, bottom-left in the photo
+    (0, 0), (1240, 0), (1240, 1754), (0, 1754));
+RasterImage page = photo.Transform(rectify, 1240, 1754, ResizeFilter.Lanczos3);
+
+AffineTransform turn = AffineTransform.CreateRotation(30, centerX: 200, centerY: 150).Then(AffineTransform.CreateScale(0.5));
+RasterImage small = photo.Transform(turn, 300, 250);
+```
+
+For scanned documents, `DetectSkewAngle` estimates the skew of text lines (projection-profile variance on a reduced,
+Otsu-binarized copy, searched coarse to fine within ±`maxAngleDegrees`) and returns the clockwise correction;
+`Deskew` applies it when it is at least `minAngleThreshold`. `EntropyCrop` trims low-energy borders (scanner noise,
+paper grain) by cropping to the pixels whose Sobel edge strength reaches a fraction of the strongest edge:
+
+```csharp
+double angle = scan.DetectSkewAngle(maxAngleDegrees: 10);   // e.g. -2.3: rotate 2.3° counter-clockwise to straighten
+RasterImage clean = scan.Deskew().EntropyCrop(threshold: 0.5);
+```
 
 `Document.Transform` applies any image pipeline to every page (`TransformPage` to one). Lazily decoded PDF and TIFF
 pages stay lazy and are transformed one page at a time as they are encoded:

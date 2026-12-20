@@ -31,36 +31,55 @@ internal static class RasterResizer
     /// same format and returns the new pixel buffer (zero padding bits for <see cref="PixelFormat.Mono1"/>).
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">The resampling would need a working buffer larger than an array can hold.</exception>
-    public static byte[] Resize(RasterImage source, int dstWidth, int dstHeight, ResizeFilter filter)
+    public static byte[] Resize(RasterImage source, int dstWidth, int dstHeight, ResizeFilter filter) =>
+        Resize(source, dstWidth, dstHeight, filter, 0, 0, dstWidth, dstHeight);
+
+    /// <summary>
+    /// Resamples <paramref name="source"/> as if to <paramref name="scaledWidth"/> x <paramref name="scaledHeight"/>
+    /// pixels, but computes and returns only the <paramref name="windowWidth"/> x <paramref name="windowHeight"/> window
+    /// at (<paramref name="windowX"/>, <paramref name="windowY"/>) of that result (identical to resizing fully and then
+    /// cropping, since every destination pixel's weights depend only on its own position). The memory used is bounded
+    /// by the window, not by the scaled size.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">The resampling would need a working buffer larger than an array can hold.</exception>
+    public static byte[] Resize(
+        RasterImage source, int scaledWidth, int scaledHeight, ResizeFilter filter, int windowX, int windowY, int windowWidth, int windowHeight)
     {
+        int dstWidth = windowWidth;
+        int dstHeight = windowHeight;
+
         // Every working buffer is sized and checked before the destination is allocated, so an oversized resize fails
         // fast with ArgumentOutOfRangeException instead of allocating first.
         if (filter == ResizeFilter.NearestNeighbor)
         {
             CheckedArrayLength(dstWidth);
             CheckedArrayLength(dstHeight);
-            int[] xMap = BuildNearestMap(source.Width, dstWidth);
-            int[] yMap = BuildNearestMap(source.Height, dstHeight);
+            int[] xMap = BuildNearestMap(source.Width, scaledWidth, windowX, dstWidth);
+            int[] yMap = BuildNearestMap(source.Height, scaledHeight, windowY, dstHeight);
             byte[] destination = new byte[source.Format.CalculateBufferSize(dstWidth, dstHeight)];
             ResizeNearest(source, destination, xMap, yMap);
             return destination;
         }
 
         int channels = ChannelCount(source.Format);
-        int xMaxTaps = Kernel.ComputeMaxTaps(source.Width, dstWidth, filter);
-        int yMaxTaps = Kernel.ComputeMaxTaps(source.Height, dstHeight, filter);
+        int xMaxTaps = Kernel.ComputeMaxTaps(source.Width, scaledWidth, filter);
+        int yMaxTaps = Kernel.ComputeMaxTaps(source.Height, scaledHeight, filter);
         CheckedArrayLength((long)dstWidth * xMaxTaps);
         CheckedArrayLength((long)dstHeight * yMaxTaps);
 
-        // The ring holds whole lines of the first pass's output: dstWidth-long rows when going horizontal first,
-        // dstHeight-long columns when going vertical first.
-        long horizontalFirst = (long)Math.Min(yMaxTaps, source.Height) * dstWidth * channels;
-        long verticalFirst = (long)Math.Min(xMaxTaps, source.Width) * dstHeight * channels;
-        bool byRows = horizontalFirst <= verticalFirst;
-        int ringLength = CheckedArrayLength(byRows ? horizontalFirst : verticalFirst);
+        // The pass order is chosen from the full scaled size, exactly as a full resize chooses it, so a window sums
+        // its taps in the same order and is byte-identical to resizing fully and then cropping.
+        bool byRows = (long)Math.Min(yMaxTaps, source.Height) * scaledWidth <= (long)Math.Min(xMaxTaps, source.Width) * scaledHeight;
 
-        Kernel xKernel = Kernel.Build(source.Width, dstWidth, filter);
-        Kernel yKernel = Kernel.Build(source.Height, dstHeight, filter);
+        Kernel xKernel = Kernel.Build(source.Width, scaledWidth, filter, windowX, dstWidth);
+        Kernel yKernel = Kernel.Build(source.Height, scaledHeight, filter, windowY, dstHeight);
+
+        // The ring holds whole lines of the first pass's output (dstWidth-long rows when going horizontal first,
+        // dstHeight-long columns when going vertical first), no more of them than the window's source span along the
+        // second axis; the first pass decodes only the window's source span along the first axis.
+        int ringLines = byRows ? Math.Min(yMaxTaps, yKernel.SpanLength) : Math.Min(xMaxTaps, xKernel.SpanLength);
+        int ringLength = CheckedArrayLength((long)ringLines * (byRows ? dstWidth : dstHeight) * channels);
+        CheckedArrayLength((long)(byRows ? xKernel.SpanLength : yKernel.SpanLength) * channels);
 
         byte[] result = new byte[source.Format.CalculateBufferSize(dstWidth, dstHeight)];
         if (byRows)
@@ -108,15 +127,19 @@ internal static class RasterResizer
         }
     }
 
-    /// <summary>For each destination index, the source index whose pixel contains the destination pixel's center.</summary>
-    private static int[] BuildNearestMap(int srcSize, int dstSize)
+    /// <summary>
+    /// For each of the <paramref name="count"/> destination indices from <paramref name="first"/>, the source index
+    /// whose pixel contains the destination pixel's center.
+    /// </summary>
+    private static int[] BuildNearestMap(int srcSize, int dstSize, int first, int count)
     {
-        int[] map = new int[CheckedArrayLength(dstSize)];
-        for (int i = 0; i < dstSize; i++)
+        int[] map = new int[CheckedArrayLength(count)];
+        for (int k = 0; k < count; k++)
         {
             // floor((i + 0.5) * srcSize / dstSize), in exact integer arithmetic.
+            long i = (long)first + k;
             long index = (((2L * i) + 1) * srcSize) / (2L * dstSize);
-            map[i] = (int)Math.Min(srcSize - 1, index);
+            map[k] = (int)Math.Min(srcSize - 1, index);
         }
 
         return map;
@@ -137,7 +160,10 @@ internal static class RasterResizer
         int[] slotRow = new int[capacity];
         Array.Fill(slotRow, -1);
 
-        double[] decoded = new double[source.Width * channels];
+        // Only the source columns the window's horizontal taps reach are decoded.
+        int firstColumn = xKernel.SpanStart;
+        int columns = xKernel.SpanLength;
+        double[] decoded = new double[columns * channels];
         double[] accumulator = new double[rowLength];
         double norm = xKernel.Norm * yKernel.Norm;
         int dstStride = format.CalculateStride(dstWidth);
@@ -157,12 +183,12 @@ internal static class RasterResizer
                 if (slotRow[slot] != sy)
                 {
                     ReadOnlySpan<byte> srcRow = source.GetReadOnlyRowSpan(sy);
-                    for (int x = 0; x < source.Width; x++)
+                    for (int x = 0; x < columns; x++)
                     {
-                        DecodePixel(srcRow, format, x, decoded.AsSpan(x * channels, channels));
+                        DecodePixel(srcRow, format, firstColumn + x, decoded.AsSpan(x * channels, channels));
                     }
 
-                    ResampleLine(decoded, row, xKernel, channels);
+                    ResampleLine(decoded, row, xKernel, channels, firstColumn);
                     slotRow[slot] = sy;
                 }
 
@@ -192,7 +218,10 @@ internal static class RasterResizer
         int[] slotColumn = new int[capacity];
         Array.Fill(slotColumn, -1);
 
-        double[] decoded = new double[source.Height * channels];
+        // Only the source rows the window's vertical taps reach are decoded.
+        int firstRow = yKernel.SpanStart;
+        int rows = yKernel.SpanLength;
+        double[] decoded = new double[rows * channels];
         double[] accumulator = new double[columnLength];
         double norm = xKernel.Norm * yKernel.Norm;
         int dstStride = format.CalculateStride(dstWidth);
@@ -211,12 +240,12 @@ internal static class RasterResizer
                 Span<double> column = ring.AsSpan(slot * columnLength, columnLength);
                 if (slotColumn[slot] != sx)
                 {
-                    for (int y = 0; y < source.Height; y++)
+                    for (int y = 0; y < rows; y++)
                     {
-                        DecodePixel(source.GetReadOnlyRowSpan(y), format, sx, decoded.AsSpan(y * channels, channels));
+                        DecodePixel(source.GetReadOnlyRowSpan(firstRow + y), format, sx, decoded.AsSpan(y * channels, channels));
                     }
 
-                    ResampleLine(decoded, column, yKernel, channels);
+                    ResampleLine(decoded, column, yKernel, channels, firstRow);
                     slotColumn[slot] = sx;
                 }
 
@@ -238,7 +267,7 @@ internal static class RasterResizer
         }
     }
 
-    private static int ChannelCount(PixelFormat format) => format switch
+    internal static int ChannelCount(PixelFormat format) => format switch
     {
         PixelFormat.Rgba32 => 4,
         PixelFormat.Rgb24 => 3,
@@ -249,7 +278,7 @@ internal static class RasterResizer
     /// Unpacks pixel <paramref name="x"/> of a source row to float channels: RGBA as premultiplied <c>(R·A, G·A, B·A, A)</c>
     /// (integers, so Box sums stay exact), RGB, or gray intensity.
     /// </summary>
-    private static void DecodePixel(ReadOnlySpan<byte> row, PixelFormat format, int x, Span<double> dst)
+    internal static void DecodePixel(ReadOnlySpan<byte> row, PixelFormat format, int x, Span<double> dst)
     {
         switch (format)
         {
@@ -280,15 +309,18 @@ internal static class RasterResizer
         }
     }
 
-    /// <summary>Applies a 1-D kernel to one line of interleaved channels (a row or a column).</summary>
-    private static void ResampleLine(ReadOnlySpan<double> src, Span<double> dst, Kernel kernel, int channels)
+    /// <summary>
+    /// Applies a 1-D kernel to one line of interleaved channels (a row or a column) whose first element is source
+    /// index <paramref name="srcOffset"/>.
+    /// </summary>
+    private static void ResampleLine(ReadOnlySpan<double> src, Span<double> dst, Kernel kernel, int channels, int srcOffset)
     {
         int dstLength = kernel.Starts.Length;
         for (int d = 0; d < dstLength; d++)
         {
             int count = kernel.Counts[d];
             ReadOnlySpan<double> weights = kernel.Weights.AsSpan(d * kernel.MaxTaps, count);
-            int s = kernel.Starts[d] * channels;
+            int s = (kernel.Starts[d] - srcOffset) * channels;
             int o = d * channels;
             for (int c = 0; c < channels; c++)
             {
@@ -307,7 +339,7 @@ internal static class RasterResizer
     /// Packs one resampled pixel (channel sums still to be divided by <paramref name="norm"/>) into pixel
     /// <paramref name="x"/> of a zeroed destination row.
     /// </summary>
-    private static void EncodePixel(ReadOnlySpan<double> src, PixelFormat format, int x, Span<byte> dstRow, double norm)
+    internal static void EncodePixel(ReadOnlySpan<double> src, PixelFormat format, int x, Span<byte> dstRow, double norm)
     {
         switch (format)
         {
@@ -354,6 +386,12 @@ internal static class RasterResizer
         }
     }
 
+    /// <summary>The support radius (in source pixels, unscaled) of a filter other than <see cref="ResizeFilter.Box"/> or <see cref="ResizeFilter.NearestNeighbor"/>.</summary>
+    internal static double FilterSupport(ResizeFilter filter) => Kernel.Support(filter);
+
+    /// <summary>The (unnormalized) weight of a filter other than <see cref="ResizeFilter.Box"/> or <see cref="ResizeFilter.NearestNeighbor"/> at distance <paramref name="x"/>.</summary>
+    internal static double FilterWeight(ResizeFilter filter, double x) => Kernel.Evaluate(filter, x);
+
     private static byte ToByte(double value) => (byte)(Math.Clamp(value, 0.0, 255.0) + 0.5);
 
     private static int CheckedArrayLength(long length) =>
@@ -382,6 +420,38 @@ internal static class RasterResizer
         /// </summary>
         public required double Norm { get; init; }
 
+        /// <summary>The lowest source index any destination index reads.</summary>
+        public int SpanStart
+        {
+            get
+            {
+                int min = int.MaxValue;
+                foreach (int start in Starts)
+                {
+                    min = Math.Min(min, start);
+                }
+
+                return Starts.Length == 0 ? 0 : min;
+            }
+        }
+
+        /// <summary>The number of source indices from <see cref="SpanStart"/> through the highest one any destination index reads.</summary>
+        public int SpanLength
+        {
+            get
+            {
+                int min = int.MaxValue;
+                int max = -1;
+                for (int d = 0; d < Starts.Length; d++)
+                {
+                    min = Math.Min(min, Starts[d]);
+                    max = Math.Max(max, Starts[d] + Counts[d] - 1);
+                }
+
+                return max < 0 ? 0 : max - min + 1;
+            }
+        }
+
         public static int ComputeMaxTaps(int srcSize, int dstSize, ResizeFilter filter)
         {
             double scale = (double)srcSize / dstSize;
@@ -390,7 +460,8 @@ internal static class RasterResizer
             return (int)Math.Min(srcSize, Math.Ceiling(2 * radius) + 3);
         }
 
-        public static Kernel Build(int srcSize, int dstSize, ResizeFilter filter)
+        /// <summary>The kernel of the <paramref name="count"/> destination indices from <paramref name="first"/> of a <paramref name="dstSize"/> resize.</summary>
+        public static Kernel Build(int srcSize, int dstSize, ResizeFilter filter, int first, int count)
         {
             double scale = (double)srcSize / dstSize; // source pixels per destination pixel
 
@@ -400,29 +471,30 @@ internal static class RasterResizer
             double radius = filter == ResizeFilter.Box ? scale / 2 : Support(filter) * filterScale;
 
             int maxTaps = ComputeMaxTaps(srcSize, dstSize, filter);
-            int weightLength = CheckedArrayLength((long)dstSize * maxTaps);
-            int[] starts = new int[dstSize];
-            int[] counts = new int[dstSize];
+            int weightLength = CheckedArrayLength((long)count * maxTaps);
+            int[] starts = new int[count];
+            int[] counts = new int[count];
             double[] weights = new double[weightLength];
 
             if (filter == ResizeFilter.Box)
             {
-                BuildBox(srcSize, dstSize, maxTaps, starts, counts, weights);
+                BuildBox(srcSize, dstSize, first, maxTaps, starts, counts, weights);
                 return new Kernel { Starts = starts, Counts = counts, Weights = weights, MaxTaps = maxTaps, Norm = srcSize };
             }
 
             double[] raw = new double[maxTaps];
-            for (int i = 0; i < dstSize; i++)
+            for (int d = 0; d < count; d++)
             {
+                long i = (long)first + d;
                 double center = (i + 0.5) * scale;
-                int first = Math.Max(0, (int)Math.Floor(center - radius));
+                int low = Math.Max(0, (int)Math.Floor(center - radius));
                 int last = Math.Min(srcSize - 1, (int)Math.Ceiling(center + radius));
 
                 // Collect the nonzero weights of the in-range taps; out-of-range taps are dropped and the rest renormalized.
                 int start = -1;
                 int end = -1;
                 double sum = 0;
-                for (int j = first; j <= last; j++)
+                for (int j = low; j <= last; j++)
                 {
                     double weight = Evaluate(filter, (j + 0.5 - center) / filterScale);
                     if (Math.Abs(weight) < 1e-12)
@@ -449,16 +521,16 @@ internal static class RasterResizer
                     sum = 1;
                 }
 
-                int count = end - start + 1;
-                starts[i] = start;
-                counts[i] = count;
-                Span<double> row = weights.AsSpan(i * maxTaps, count);
-                for (int k = 0; k < count; k++)
+                int taps = end - start + 1;
+                starts[d] = start;
+                counts[d] = taps;
+                Span<double> row = weights.AsSpan(d * maxTaps, taps);
+                for (int k = 0; k < taps; k++)
                 {
                     row[k] = raw[k] / sum;
                 }
 
-                Array.Clear(raw, 0, count);
+                Array.Clear(raw, 0, taps);
             }
 
             return new Kernel { Starts = starts, Counts = counts, Weights = weights, MaxTaps = maxTaps, Norm = 1.0 };
@@ -469,19 +541,19 @@ internal static class RasterResizer
         /// <c>[i·srcSize, (i+1)·srcSize]</c> and source pixel <c>j</c> spans <c>[j·dstSize, (j+1)·dstSize]</c>; the
         /// weight is their (integer) overlap, and each destination pixel's weights sum to exactly <c>srcSize</c>.
         /// </summary>
-        private static void BuildBox(int srcSize, int dstSize, int maxTaps, int[] starts, int[] counts, double[] weights)
+        private static void BuildBox(int srcSize, int dstSize, int firstIndex, int maxTaps, int[] starts, int[] counts, double[] weights)
         {
-            for (int i = 0; i < dstSize; i++)
+            for (int d = 0; d < starts.Length; d++)
             {
-                long left = (long)i * srcSize;
+                long left = ((long)firstIndex + d) * srcSize;
                 long right = left + srcSize;
                 int first = (int)(left / dstSize);
                 int last = (int)((right - 1) / dstSize);
                 int count = last - first + 1;
-                starts[i] = first;
-                counts[i] = count;
+                starts[d] = first;
+                counts[d] = count;
 
-                Span<double> row = weights.AsSpan(i * maxTaps, count);
+                Span<double> row = weights.AsSpan(d * maxTaps, count);
                 for (int k = 0; k < count; k++)
                 {
                     long j = first + k;
@@ -490,14 +562,14 @@ internal static class RasterResizer
             }
         }
 
-        private static double Support(ResizeFilter filter) => filter switch
+        internal static double Support(ResizeFilter filter) => filter switch
         {
             ResizeFilter.Bilinear => 1.0,
             ResizeFilter.Bicubic => 2.0,
             _ => 3.0, // Lanczos3
         };
 
-        private static double Evaluate(ResizeFilter filter, double x)
+        internal static double Evaluate(ResizeFilter filter, double x)
         {
             x = Math.Abs(x);
             switch (filter)
