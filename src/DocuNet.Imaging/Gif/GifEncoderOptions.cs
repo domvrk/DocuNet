@@ -4,6 +4,12 @@ using DocuNet.Core.Imaging;
 namespace DocuNet.Imaging.Gif;
 
 /// <summary>GIF encoder settings.</summary>
+/// <remarks>
+/// There is no setting for disposal methods: each page's <see cref="DocumentPage.FrameMetadata"/> disposal method is
+/// written as given, and only an unspecified one is chosen by the encoder (<see cref="FrameDisposalMethod.RestoreToBackground"/>
+/// when the page would otherwise shine through transparent parts of the next page; otherwise it is written as unspecified,
+/// which viewers treat as <see cref="FrameDisposalMethod.None"/>). See <see cref="GifCodec"/>.
+/// </remarks>
 public sealed record GifEncoderOptions
 {
     /// <summary>The default settings: Floyd–Steinberg dithering, the document's own repeat count, 100 ms per page without timing.</summary>

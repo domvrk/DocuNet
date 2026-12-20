@@ -441,6 +441,236 @@ public sealed class RasterImageFlipAndOrientationTests
         Assert.Throws<ArgumentOutOfRangeException>(() => ExifMetadata.Create((ExifOrientation)0));
     }
 
+    public static TheoryData<PixelFormat, int, int, int> TransposingOrientationsFormatsAndSizes()
+    {
+        var data = new TheoryData<PixelFormat, int, int, int>();
+        foreach (PixelFormat format in Enum.GetValues<PixelFormat>())
+        {
+            foreach (int orientation in new[] { 5, 7 })
+            {
+                foreach ((int width, int height) in Sizes)
+                {
+                    data.Add(format, orientation, width, height);
+                }
+            }
+        }
+
+        return data;
+    }
+
+    [Theory]
+    [MemberData(nameof(TransposingOrientationsFormatsAndSizes))]
+    public void AutoOrient_Transpose_And_Transverse_Match_Rotate_Then_Flip(PixelFormat format, int orientationValue, int width, int height)
+    {
+        // The single-pass transpose (5) and transverse (7) give exactly what the two-step composition gives.
+        RasterImage stored = DirtyPadding(RasterImageRotationTests.CreateRandom(width, height, format, seed: (width * 31) + height, dpiX: 96, dpiY: 300))
+            .WithOrientation((ExifOrientation)orientationValue);
+        RasterImageRotationTests.AssertSameImage(
+            stored.Rotate(orientationValue == 5 ? RotationAngle.Clockwise90 : RotationAngle.Clockwise270).Flip(FlipMode.Horizontal),
+            stored.AutoOrient());
+        Assert.Equal((300.0, 96.0), (stored.AutoOrient().DpiX, stored.AutoOrient().DpiY));
+        AssertMono1PaddingIsZero(stored.AutoOrient());
+    }
+
+    [Theory]
+    [InlineData(PixelFormat.Rgba32, 5)]
+    [InlineData(PixelFormat.Rgba32, 7)]
+    [InlineData(PixelFormat.Rgb24, 5)]
+    [InlineData(PixelFormat.Gray8, 7)]
+    [InlineData(PixelFormat.Mono1, 5)]
+    [InlineData(PixelFormat.Mono1, 7)]
+    public void AutoOrient_Transposes_Into_A_Single_New_Buffer(PixelFormat format, int orientationValue)
+    {
+        RasterImage stored = new RasterImage(2001, 1367, format).WithOrientation((ExifOrientation)orientationValue);
+        long buffer = format.CalculateBufferSize(1367, 2001);
+        Assert.Equal((1367, 2001), (stored.AutoOrient().Width, stored.AutoOrient().Height)); // also warms up
+
+        long allocated = long.MaxValue;
+        for (int i = 0; i < 3; i++)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            stored.AutoOrient();
+            allocated = Math.Min(allocated, GC.GetAllocatedBytesForCurrentThread() - before);
+        }
+
+        // The result's pixels, its small EXIF profile and the allocation context granularity: 1.00x, not 2.00x.
+        Assert.InRange(allocated, buffer, buffer + (32 * 1024));
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // XMP tiff:Orientation
+
+    private const string XmpAttributeForm =
+        "<?xpacket begin=\"\uFEFF\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n"
+        + "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n"
+        + "  <rdf:Description rdf:about=\"\" xmlns:tiff=\"http://ns.adobe.com/tiff/1.0/\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\"\n"
+        + "   xmp:CreatorTool=\"DocuNet\"\n   tiff:Orientation=\"6\"\n   tiff:Make=\"Docu\"/>\n"
+        + " </rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"w\"?>";
+
+    private const string XmpElementForm =
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n"
+        + "  <rdf:Description rdf:about=\"\" xmlns:tiff=\"http://ns.adobe.com/tiff/1.0/\">\n"
+        + "   <tiff:Make>Docu</tiff:Make>\n   <tiff:Orientation>6</tiff:Orientation>\n   <tiff:Model>Net</tiff:Model>\n"
+        + "  </rdf:Description>\n </rdf:RDF>\n</x:xmpmeta>";
+
+    public static TheoryData<string, string> XmpOrientationForms => new()
+    {
+        { XmpAttributeForm, XmpAttributeForm.Replace("\n   tiff:Orientation=\"6\"", "", StringComparison.Ordinal) },
+        { XmpElementForm, XmpElementForm.Replace("\n   <tiff:Orientation>6</tiff:Orientation>", "", StringComparison.Ordinal) },
+        { "<d tiff:Orientation = '8' a=\"1\"/>", "<d a=\"1\"/>" },
+        { "<d\ttiff:Orientation=\"6\"/><e><tiff:Orientation >\n 3 </tiff:Orientation ></e>", "<d/><e></e>" },
+        { "<d tiff:Orientation=\"6\" tiff:Orientation=\"6\"/>", "<d/>" },
+    };
+
+    [Theory]
+    [MemberData(nameof(XmpOrientationForms))]
+    public void Reorienting_Removes_The_Xmp_Orientation_And_Keeps_Everything_Else(string xmp, string expected)
+    {
+        byte[] packet = System.Text.Encoding.UTF8.GetBytes(xmp);
+        RasterImage source = RasterImageRotationTests.CreateRandom(5, 3, PixelFormat.Rgb24, seed: 12)
+            .WithXmpProfile(packet)
+            .WithOrientation(ExifOrientation.RightTop);
+
+        foreach (RasterImage reoriented in new[]
+        {
+            source.AutoOrient(),
+            source.Rotate(RotationAngle.Clockwise90),
+            source.Rotate(RotationAngle.Clockwise180),
+            source.Flip(FlipMode.Horizontal),
+            source.Flip(FlipMode.Vertical),
+        })
+        {
+            Assert.Equal(expected, System.Text.Encoding.UTF8.GetString(reoriented.XmpProfile));
+            Assert.Equal(ExifOrientation.TopLeft, reoriented.Orientation);
+        }
+
+        Assert.Equal(packet, source.XmpProfile.ToArray()); // the source is unchanged
+        Assert.Equal(packet, source.Rotate(RotationAngle.None).XmpProfile.ToArray()); // nothing was reoriented
+        Assert.Equal(packet, source.WithOrientation(ExifOrientation.TopLeft).AutoOrient().XmpProfile.ToArray());
+    }
+
+    [Theory]
+    [InlineData("<d tiff:Orientation=\"6")]
+    [InlineData("<d tiff:Orientation=")]
+    [InlineData("<d tiff:Orientation")]
+    [InlineData("tiff:Orientation=\"6\"")] // no whitespace before the attribute
+    [InlineData("<d xtiff:Orientation=\"6\"/>")]
+    [InlineData("<d tiff:OrientationX=\"6\"/>")]
+    [InlineData("<d tiff:Orientation=\"top\"/>")]
+    [InlineData("<d tiff:Orientation=\"\"/>")]
+    [InlineData("<d tiff:Orientation=\"66666666666666666\"/>")]
+    [InlineData("<tiff:Orientation>6</tiff:OrientationX>")]
+    [InlineData("<tiff:Orientation>6</tiff:Orientation")]
+    [InlineData("<tiff:Orientation>6")]
+    [InlineData("<tiff:Orientation/>")]
+    [InlineData("<tiff:Orientation>")]
+    [InlineData("<")]
+    [InlineData("")]
+    public void Malformed_Xmp_Orientations_Are_Left_As_They_Are(string xmp)
+    {
+        byte[] packet = System.Text.Encoding.UTF8.GetBytes(xmp);
+        Assert.Same(packet, XmpMetadata.RemoveOrientation(packet));
+    }
+
+    [Theory]
+    [InlineData("<dc:description>Original tiff:Orientation=\"6\" retained</dc:description>")] // text content
+    [InlineData("<d note='Original tiff:Orientation=\"6\" retained'/>")] // inside an attribute value
+    [InlineData("<d note=\"a\n tiff:Orientation='6'\"/>")]
+    [InlineData("<d><!-- tiff:Orientation=\"6\" --></d>")] // comments
+    [InlineData("<d><!-- <tiff:Orientation>6</tiff:Orientation> --></d>")]
+    [InlineData("<d><![CDATA[<tiff:Orientation>6</tiff:Orientation>]]></d>")] // CDATA
+    [InlineData("<d><![CDATA[ x tiff:Orientation=\"6\" ]]></d>")]
+    [InlineData("<d><!-- a > <d tiff:Orientation=\"6\"/> --></d>")] // markup-like text after a '>' in a comment
+    [InlineData("<d><![CDATA[ ]] > <d tiff:Orientation=\"6\"/> ]]></d>")] // ... and in a CDATA section
+    [InlineData("<?pi tiff:Orientation=\"6\"?><d/>")] // processing instructions and DOCTYPE
+    [InlineData("<!DOCTYPE d [<!ENTITY e \"<d tiff:Orientation='6'/>\">]><d/>")]
+    [InlineData("<d tiff:Orientation=\"6\" a=\"1\"")] // truncated start tags
+    [InlineData("<d tiff:Orientation=\"6\" a=\"1")]
+    [InlineData("<x><d tiff:Orientation=\"6\"/>")] // unclosed or mismatched elements
+    [InlineData("<x><d tiff:Orientation=\"6\"/></y>")]
+    [InlineData("<d tiff:Orientation=\"6\"/></x>")]
+    [InlineData("<x><tiff:Orientation>6</tiff:Orientation>")]
+    [InlineData("<x><!-- <d tiff:Orientation=\"6\"/>")] // unterminated comment, CDATA and PI
+    [InlineData("<d tiff:Orientation=\"6\"/><![CDATA[")]
+    [InlineData("<d tiff:Orientation=\"6\"/><?pi")]
+    [InlineData("<d tiff:Orientation=\"6\"a=\"1\"/>")] // attributes run together
+    [InlineData("<d tiff:Orientation=\"6\" a=\"<\"/>")] // '<' in an attribute value
+    [InlineData("<d xmlns:tiff=\"http://example.com/\" tiff:Orientation=\"6\"/>")] // tiff bound to another namespace
+    [InlineData("<x xmlns:tiff=\"http://example.com/\"><tiff:Orientation>6</tiff:Orientation></x>")]
+    [InlineData("<x xmlns:tiff=\"http://example.com/\"><d tiff:Orientation=\"6\"/></x>")]
+    [InlineData("<d t:Orientation=\"6\"/>")] // an undeclared prefix other than tiff
+    [InlineData("<d Orientation=\"6\"/>")] // unprefixed attributes have no namespace
+    [InlineData("<d xmlns=\"http://ns.adobe.com/tiff/1.0/\" Orientation=\"6\"/>")]
+    [InlineData("<tiff:Orientation>6<x/></tiff:Orientation>")] // not a simple value
+    [InlineData("<tiff:Orientation>6 6</tiff:Orientation>")]
+    [InlineData("<tiff:Orientation>&#54;</tiff:Orientation>")]
+    public void Xmp_Orientation_Lookalikes_Outside_Tiff_Markup_Are_Kept_Byte_For_Byte(string xmp)
+    {
+        byte[] packet = System.Text.Encoding.UTF8.GetBytes(xmp);
+        byte[] copy = (byte[])packet.Clone();
+        Assert.Same(packet, XmpMetadata.RemoveOrientation(packet));
+        Assert.Equal(copy, packet);
+    }
+
+    [Fact]
+    public void Xmp_Packets_That_Are_Not_Valid_Utf8_Are_Kept_Even_With_An_Ascii_Match()
+    {
+        foreach (byte[] invalid in new byte[][]
+        {
+            [.. "<d tiff:Orientation=\"6\" a=\""u8, 0xFF, .. "\"/>"u8], // stray byte
+            [.. "<d tiff:Orientation=\"6\" a=\""u8, 0xC3, .. "\"/>"u8], // truncated sequence
+            [.. "<d tiff:Orientation=\"6\" a=\""u8, 0xC0, 0xAF, .. "\"/>"u8], // overlong encoding
+            [.. "<d tiff:Orientation=\"6\" a=\""u8, 0xED, 0xA0, 0x80, .. "\"/>"u8], // surrogate
+            [.. "<d tiff:Orientation=\"6\"/>"u8, 0xE2, 0x82],
+        })
+        {
+            Assert.Same(invalid, XmpMetadata.RemoveOrientation(invalid));
+        }
+    }
+
+    [Theory]
+    [InlineData("<tiff:Orientation xmlns:tiff=\"http://ns.adobe.com/tiff/1.0/\">6</tiff:Orientation>", "")]
+    [InlineData("<rdf:Description xmlns:t=\"http://ns.adobe.com/tiff/1.0/\" t:Orientation=\"6\"/>", "<rdf:Description xmlns:t=\"http://ns.adobe.com/tiff/1.0/\"/>")]
+    [InlineData("<x><tiff:Orientation>                 6</tiff:Orientation></x>", "<x></x>")]
+    [InlineData("<x><tiff:Orientation>\n\t 6 \r\n</tiff:Orientation></x>", "<x></x>")]
+    [InlineData("<x xmlns:t=\"http://ns.adobe.com/tiff/1.0/\">\n <t:Orientation>8</t:Orientation>\n</x>", "<x xmlns:t=\"http://ns.adobe.com/tiff/1.0/\">\n</x>")]
+    [InlineData("<x xmlns=\"http://ns.adobe.com/tiff/1.0/\"><Orientation>3</Orientation></x>", "<x xmlns=\"http://ns.adobe.com/tiff/1.0/\"></x>")]
+    [InlineData("<x xmlns:tiff=\"http://example.com/\"><d xmlns:tiff=\"http://ns.adobe.com/tiff/1.0/\" tiff:Orientation=\"6\"/></x>", "<x xmlns:tiff=\"http://example.com/\"><d xmlns:tiff=\"http://ns.adobe.com/tiff/1.0/\"/></x>")]
+    [InlineData("<x><d xmlns:tiff=\"http://example.com/\"/><d tiff:Orientation=\"6\"/></x>", "<x><d xmlns:tiff=\"http://example.com/\"/><d/></x>")] // declaration out of scope
+    [InlineData("<x><t:Orientation xmlns:t=\"http://ns.adobe.com/tiff/1.0/\">6</t:Orientation><d t:Orientation=\"6\"/></x>", "<x><d t:Orientation=\"6\"/></x>")] // ... also from a removed element
+    [InlineData("<x><!-- tiff:Orientation=\"6\" --><d note='tiff:Orientation=\"6\"' tiff:Orientation=\"6\">tiff:Orientation=\"6\"</d></x>", "<x><!-- tiff:Orientation=\"6\" --><d note='tiff:Orientation=\"6\"'>tiff:Orientation=\"6\"</d></x>")]
+    [InlineData("<?xpacket begin=\"\uFEFF\"?><!DOCTYPE x><x\n tiff:Orientation=\"6\"/><?xpacket end=\"w\"?>", "<?xpacket begin=\"\uFEFF\"?><!DOCTYPE x><x/><?xpacket end=\"w\"?>")]
+    [InlineData("<\u00E9l\u00E9ment tiff:Orientation=\"6\" a=\"\u00E9\"/>", "<\u00E9l\u00E9ment a=\"\u00E9\"/>")]
+    public void Xmp_Tiff_Orientations_Are_Removed_By_Namespace(string xmp, string expected)
+        => Assert.Equal(expected, System.Text.Encoding.UTF8.GetString(XmpMetadata.RemoveOrientation(System.Text.Encoding.UTF8.GetBytes(xmp))));
+
+    [Fact]
+    public void Xmp_Orientation_Removal_Never_Throws_And_Ignores_Other_Encodings()
+    {
+        // UTF-16 packets are not recognized (and so left alone), and neither is anything in random bytes.
+        byte[] utf16 = System.Text.Encoding.Unicode.GetBytes("<d tiff:Orientation=\"6\"/>");
+        Assert.Same(utf16, XmpMetadata.RemoveOrientation(utf16));
+
+        var random = new Random(13);
+        byte[] seed = "<d tiff:Orientation=\"6\"/><tiff:Orientation>3</tiff:Orientation> \t'\"<>=/"u8.ToArray();
+        for (int i = 0; i < 5000; i++)
+        {
+            byte[] mutated = new byte[random.Next(0, 80)];
+            for (int j = 0; j < mutated.Length; j++)
+            {
+                mutated[j] = random.Next(4) == 0 ? (byte)random.Next(256) : seed[random.Next(seed.Length)];
+            }
+
+            if (i % 3 == 0 && mutated.Length > 30)
+            {
+                "tiff:Orientation"u8.CopyTo(mutated.AsSpan(random.Next(mutated.Length - 16)));
+            }
+
+            byte[] result = XmpMetadata.RemoveOrientation(mutated);
+            Assert.True(result.Length <= mutated.Length);
+        }
+    }
+
     /// <summary>Asserts that <paramref name="exif"/> has no orientation and that AutoOrient leaves the pixels as they are.</summary>
     private static void AssertNoOrientation(byte[] exif)
     {

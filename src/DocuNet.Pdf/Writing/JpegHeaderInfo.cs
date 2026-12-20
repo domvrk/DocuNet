@@ -150,6 +150,26 @@ internal readonly record struct JpegHeaderInfo(int Width, int Height, int Compon
             throw new ImageCodecException("JPEG: truncated frame header");
         }
 
+        // The same per-component checks as the decoder, so nothing is embedded that cannot be extracted again.
+        for (int i = 0; i < components; i++)
+        {
+            ReadOnlySpan<byte> c = segment.Slice(6 + (i * 3), 3);
+            int h = c[1] >> 4;
+            int v = c[1] & 15;
+            if (h is < 1 or > 4 || v is < 1 or > 4 || c[2] > 3)
+            {
+                throw new ImageCodecException("JPEG: invalid component sampling factors or quantization table id");
+            }
+
+            for (int j = 0; j < i; j++)
+            {
+                if (segment[6 + (j * 3)] == c[0])
+                {
+                    throw new ImageCodecException("JPEG: duplicate component id");
+                }
+            }
+        }
+
         return new Frame(width, height, components, progressive);
     }
 

@@ -281,6 +281,52 @@ public sealed class MetadataCodecTests
         Assert.Equal((4, 6), (upright[0].RenderToRaster().Width, upright[0].RenderToRaster().Height));
     }
 
+    [Fact]
+    public void Tiff_Page_Without_An_Orientation_Tag_Auto_Orients_Without_Copying_Its_Pixels()
+    {
+        const int width = 2000;
+        const int height = 1500;
+        byte[] tiff = TiffTestWriter.Write(false, GrayPage(width, height));
+        using Document document = TestImages.Decode(new TiffCodec(), tiff);
+        using Document upright = document.AutoOrient();
+
+        // The least of a few renders: pooled buffers that other tests running in parallel took cost one more allocation.
+        static long Allocated(DocumentPage page)
+        {
+            page.RenderToRaster(); // warm up
+            long least = long.MaxValue;
+            for (int i = 0; i < 4; i++)
+            {
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                page.RenderToRaster();
+                least = Math.Min(least, GC.GetAllocatedBytesForCurrentThread() - before);
+            }
+
+            return least;
+        }
+
+        long plain = Allocated(document[0]);
+        long oriented = Allocated(upright[0]);
+
+        Assert.InRange(plain, width * height, (width * height * 3L) / 2); // one decode of the page
+        Assert.InRange(oriented, 0, plain + 4096); // and no AutoOrient copy on top of it
+        TestImages.AssertSameImage(document[0].RenderToRaster(), upright[0].RenderToRaster());
+    }
+
+    [Fact]
+    public void Tiff_Auto_Orient_Removes_The_Xmp_Orientation()
+    {
+        byte[] xmp = "<x:xmpmeta><rdf:Description tiff:Orientation=\"6\" tiff:Make=\"Docu\"/></x:xmpmeta>"u8.ToArray();
+        byte[] tiff = TiffTestWriter.Write(false, GrayPage(6, 4).Field(274, 3, 6).Field(700, 1, [.. xmp.Select(b => (uint)b)]));
+        using Document document = TestImages.Decode(new TiffCodec(), tiff);
+        using Document upright = document.AutoOrient();
+
+        Assert.Equal(xmp, document[0].RenderToRaster().XmpProfile.ToArray());
+        Assert.Equal(
+            "<x:xmpmeta><rdf:Description tiff:Make=\"Docu\"/></x:xmpmeta>",
+            System.Text.Encoding.UTF8.GetString(upright[0].RenderToRaster().XmpProfile));
+    }
+
     [Theory]
     [InlineData(3, 0u)]
     [InlineData(3, 9u)]

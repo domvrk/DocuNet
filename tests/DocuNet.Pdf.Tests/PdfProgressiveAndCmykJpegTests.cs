@@ -186,6 +186,37 @@ public sealed class PdfProgressiveAndCmykJpegTests
         Assert.Throws<ImageCodecException>(() => new PdfDocumentBuilder().AddJpegPage(jpeg));
     }
 
+    public static TheoryData<string, int, int, byte> MalformedFrameComponents => new()
+    {
+        // (case, component index, byte within its Ci/HiVi/Tq triple, value)
+        { "duplicate component id", 1, 0, 1 },
+        { "duplicate component id", 3, 0, 3 },
+        { "quantization table id", 0, 2, 255 },
+        { "quantization table id", 2, 2, 4 },
+        { "sampling factors", 1, 1, 0x50 },
+        { "sampling factors", 1, 1, 0x10 },
+        { "sampling factors", 1, 1, 0x01 }, // horizontal factor 0
+        { "sampling factors", 1, 1, 0x51 }, // horizontal factor above 4
+        { "sampling factors", 1, 1, 0x15 }, // vertical factor above 4
+    };
+
+    [Theory]
+    [MemberData(nameof(MalformedFrameComponents))]
+    public void AddJpegPage_Rejects_What_The_Decoder_Rejects_In_The_Frame_Header(string message, int component, int field, byte value)
+    {
+        foreach (bool progressive in new[] { false, true })
+        {
+            byte[] jpeg = JpegTestWriter.Merge(JpegTestWriter.SmoothPlanes(16, 16), progressive, extraSegments: JpegTestWriter.Adobe(0));
+            int sof = JpegTestWriter.Segments(jpeg).First(s => s.Marker is 0xC0 or 0xC1 or 0xC2).Start;
+            Assert.NotEqual(value, jpeg[sof + 10 + (component * 3) + field]);
+            jpeg[sof + 10 + (component * 3) + field] = value;
+
+            // The decoder (and so extraction from the PDF) rejects it: the builder must not embed it.
+            Assert.Contains(message, Assert.Throws<ImageCodecException>(() => DecodeJpeg(jpeg)).Message);
+            Assert.Contains(message, Assert.Throws<ImageCodecException>(() => new PdfDocumentBuilder().AddJpegPage(jpeg)).Message);
+        }
+    }
+
     [Fact]
     public void A_Cmyk_Image_Is_Rendered_And_Converted()
     {

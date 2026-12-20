@@ -121,7 +121,7 @@ internal sealed class GifFile
                         throw ImageCodecException.LimitExceeded($"GIF: more than {limits.MaxPages} frames");
                     }
 
-                    GifFrame frame = await file.ReadImageAsync(reader, globalColors, control).ConfigureAwait(false);
+                    GifFrame frame = await file.ReadImageAsync(reader, limits, globalColors, control).ConfigureAwait(false);
                     file.FrameCount++;
                     if (keepFrames)
                     {
@@ -156,18 +156,25 @@ internal sealed class GifFile
         return table;
     }
 
-    private async ValueTask<GifFrame> ReadImageAsync(HeaderReader reader, GifColorTable globalColors, GraphicControl? control)
+    /// <remarks>
+    /// A frame may overhang the logical screen, or even lie wholly outside it: such files are common in the wild and
+    /// other decoders (browsers, Pillow, WIC) accept them, drawing only the part on the screen. The frame's own size is
+    /// therefore checked against the dimension limits by itself; as for the logical screen, the buffers that decoding
+    /// it needs are only checked by the decoder, so that identifying a file never fails on them.
+    /// </remarks>
+    private async ValueTask<GifFrame> ReadImageAsync(HeaderReader reader, ImageDecodeLimits limits, GifColorTable globalColors, GraphicControl? control)
     {
         byte[] descriptor = await reader.ReadAsync(9).ConfigureAwait(false);
         int left = BinaryPrimitives.ReadUInt16LittleEndian(descriptor);
         int top = BinaryPrimitives.ReadUInt16LittleEndian(descriptor.AsSpan(2));
         int width = BinaryPrimitives.ReadUInt16LittleEndian(descriptor.AsSpan(4));
         int height = BinaryPrimitives.ReadUInt16LittleEndian(descriptor.AsSpan(6));
-        if (width == 0 || height == 0 || left + width > Width || top + height > Height)
+        if (width == 0 || height == 0)
         {
-            throw new ImageCodecException(
-                $"GIF: frame {FrameCount} ({width}x{height} at {left},{top}) is empty or outside the {Width}x{Height} logical screen");
+            throw new ImageCodecException($"GIF: frame {FrameCount} ({width}x{height} at {left},{top}) is empty");
         }
+
+        ImageIO.CheckDimensions(width, height, limits, Fmt);
 
         GifColorTable colors = await SkipColorTableAsync(reader, descriptor[8]).ConfigureAwait(false);
         if (colors.Entries == 0)

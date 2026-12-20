@@ -401,7 +401,7 @@ public sealed partial class RasterImage
     /// <remarks>
     /// The pixel format and the ICC, EXIF and XMP profiles are kept, except that for a rotation other than
     /// <see cref="RotationAngle.None"/> an EXIF <c>Orientation</c> other than <see cref="ExifOrientation.TopLeft"/> is reset
-    /// to it: the stored pixels are physically reoriented, so a viewer must not apply the old orientation on top (call
+    /// to it and any <c>tiff:Orientation</c> property is removed from the XMP packet: the stored pixels are physically reoriented, so a viewer must not apply the old orientation on top (call
     /// <see cref="AutoOrient"/> first to rotate the image as it is displayed). For <see cref="RotationAngle.Clockwise90"/> and
     /// <see cref="RotationAngle.Clockwise270"/> the width and height swap, and so do <see cref="DpiX"/> and
     /// <see cref="DpiY"/>, so the physical size in points is rotated too. A pixel at (x, y) moves to
@@ -426,10 +426,16 @@ public sealed partial class RasterImage
         {
             IccProfileData = IccProfileData,
             ExifProfileData = angle == RotationAngle.None ? ExifProfileData : ReorientedExifProfile(),
-            XmpProfileData = XmpProfileData,
+            XmpProfileData = angle == RotationAngle.None ? XmpProfileData : ReorientedXmpProfile(),
         };
 
-        if (Format == PixelFormat.Mono1)
+        if (angle is RotationAngle.Clockwise90 or RotationAngle.Clockwise270)
+        {
+            // 90°: destination row dy is source column dy read bottom-up; 270°: column Width - 1 - dy read top-down.
+            bool clockwise90 = angle == RotationAngle.Clockwise90;
+            GatherColumns(result, fromRight: !clockwise90, bottomUp: clockwise90);
+        }
+        else if (Format == PixelFormat.Mono1)
         {
             RotateMono1(angle, result);
         }
@@ -441,7 +447,10 @@ public sealed partial class RasterImage
         return result;
     }
 
-    /// <summary>Rotates a whole-byte-per-pixel image into <paramref name="result"/>, one destination row at a time.</summary>
+    /// <summary>
+    /// Rotates a whole-byte-per-pixel image by <see cref="RotationAngle.None"/> or <see cref="RotationAngle.Clockwise180"/>
+    /// into <paramref name="result"/> (quarter turns go through <see cref="GatherColumns"/>).
+    /// </summary>
     private void RotateBytes(RotationAngle angle, RasterImage result, int bytesPerPixel)
     {
         ReadOnlySpan<byte> src = _pixels.AsSpan(0, Format.CalculateBufferSize(Width, Height));
@@ -451,56 +460,111 @@ public sealed partial class RasterImage
             return;
         }
 
-        int dstWidth = result.Width;
         for (int dy = 0; dy < result.Height; dy++)
         {
-            // Each destination row is a straight run through the source: a column read bottom-up (90°), a row read
-            // right-to-left (180°) or a column read top-down (270°). Start at its first pixel and step per pixel.
-            (int start, int step) = angle switch
-            {
-                RotationAngle.Clockwise90 => (((Height - 1) * Stride) + (dy * bytesPerPixel), -Stride),
-                RotationAngle.Clockwise180 => (((Height - 1 - dy) * Stride) + ((Width - 1) * bytesPerPixel), -bytesPerPixel),
-                _ => ((Width - 1 - dy) * bytesPerPixel, Stride),
-            };
-
+            // Each destination row is a source row read right-to-left.
             Span<byte> dstRow = result._pixels.AsSpan(dy * result.Stride, result.Stride);
-            int s = start;
-            switch (bytesPerPixel)
-            {
-                case 1:
-                    for (int dx = 0; dx < dstWidth; dx++, s += step)
-                    {
-                        dstRow[dx] = src[s];
-                    }
-                    break;
-                case 3:
-                    for (int d = 0; d < dstRow.Length; d += 3, s += step)
-                    {
-                        dstRow[d] = src[s];
-                        dstRow[d + 1] = src[s + 1];
-                        dstRow[d + 2] = src[s + 2];
-                    }
-                    break;
-                case 4:
-                    for (int d = 0; d < dstRow.Length; d += 4, s += step)
-                    {
-                        dstRow[d] = src[s];
-                        dstRow[d + 1] = src[s + 1];
-                        dstRow[d + 2] = src[s + 2];
-                        dstRow[d + 3] = src[s + 3];
-                    }
-                    break;
-                default:
-                    for (int d = 0; d < dstRow.Length; d += bytesPerPixel, s += step)
-                    {
-                        src.Slice(s, bytesPerPixel).CopyTo(dstRow.Slice(d, bytesPerPixel));
-                    }
-                    break;
-            }
+            CopyRun(src, ((Height - 1 - dy) * Stride) + ((Width - 1) * bytesPerPixel), -bytesPerPixel, dstRow, bytesPerPixel);
         }
     }
 
-    /// <summary>Rotates a <see cref="PixelFormat.Mono1"/> image into <paramref name="result"/> (whose buffer is zeroed).</summary>
+    /// <summary>
+    /// Fills <paramref name="result"/>, of this image's size with width and height swapped, so that each destination
+    /// row dy is one source column: column dy, or column <c>Width - 1 - dy</c> when <paramref name="fromRight"/> is set,
+    /// read top-down, or bottom-up when <paramref name="bottomUp"/> is set. This is a 90° rotation (left, bottom-up), a
+    /// 270° rotation (right, top-down), a transpose (left, top-down) or a transverse (right, bottom-up), in one pass.
+    /// For <see cref="PixelFormat.Mono1"/> the padding bits at the end of each destination row are zero.
+    /// </summary>
+    private void GatherColumns(RasterImage result, bool fromRight, bool bottomUp)
+    {
+        ReadOnlySpan<byte> src = _pixels;
+        int firstRow = bottomUp ? (Height - 1) * Stride : 0;
+        int step = bottomUp ? -Stride : Stride;
+        int dstWidth = result.Width;
+        int dstStride = result.Stride;
+
+        if (Format == PixelFormat.Mono1)
+        {
+            // The source bit position is fixed per destination row; gather 8 bits at a time into whole destination bytes.
+            for (int dy = 0; dy < result.Height; dy++)
+            {
+                int sx = fromRight ? Width - 1 - dy : dy;
+                int s = firstRow + (sx >> 3);
+                int shift = 7 - (sx & 7);
+                Span<byte> dstRow = result._pixels.AsSpan(dy * dstStride, dstStride);
+
+                int dx = 0;
+                for (int d = 0; d < dstStride; d++)
+                {
+                    int count = Math.Min(8, dstWidth - dx);
+                    int packed = 0;
+                    for (int bit = 0; bit < count; bit++, s += step)
+                    {
+                        packed |= ((src[s] >> shift) & 1) << (7 - bit);
+                    }
+
+                    dstRow[d] = (byte)packed;
+                    dx += count;
+                }
+            }
+
+            return;
+        }
+
+        int bytesPerPixel = Format.GetBitsPerPixel() / 8;
+        for (int dy = 0; dy < result.Height; dy++)
+        {
+            int sx = fromRight ? Width - 1 - dy : dy;
+            CopyRun(src, firstRow + (sx * bytesPerPixel), step, result._pixels.AsSpan(dy * dstStride, dstStride), bytesPerPixel);
+        }
+    }
+
+    /// <summary>
+    /// Fills <paramref name="dstRow"/> (whole pixels only) from a straight run through <paramref name="src"/> that starts
+    /// at byte <paramref name="start"/> and advances <paramref name="step"/> bytes per pixel.
+    /// </summary>
+    private static void CopyRun(ReadOnlySpan<byte> src, int start, int step, Span<byte> dstRow, int bytesPerPixel)
+    {
+        int s = start;
+        int dstWidth = dstRow.Length / bytesPerPixel;
+        switch (bytesPerPixel)
+        {
+            case 1:
+                for (int dx = 0; dx < dstWidth; dx++, s += step)
+                {
+                    dstRow[dx] = src[s];
+                }
+                break;
+            case 3:
+                for (int d = 0; d < dstRow.Length; d += 3, s += step)
+                {
+                    dstRow[d] = src[s];
+                    dstRow[d + 1] = src[s + 1];
+                    dstRow[d + 2] = src[s + 2];
+                }
+                break;
+            case 4:
+                for (int d = 0; d < dstRow.Length; d += 4, s += step)
+                {
+                    dstRow[d] = src[s];
+                    dstRow[d + 1] = src[s + 1];
+                    dstRow[d + 2] = src[s + 2];
+                    dstRow[d + 3] = src[s + 3];
+                }
+                break;
+            default:
+                for (int d = 0; d < dstRow.Length; d += bytesPerPixel, s += step)
+                {
+                    src.Slice(s, bytesPerPixel).CopyTo(dstRow.Slice(d, bytesPerPixel));
+                }
+                break;
+        }
+    }
+
+    /// <summary>
+    /// Rotates a <see cref="PixelFormat.Mono1"/> image by <see cref="RotationAngle.None"/> or
+    /// <see cref="RotationAngle.Clockwise180"/> into <paramref name="result"/> (quarter turns go through <see cref="GatherColumns"/>).
+    /// </summary>
     private void RotateMono1(RotationAngle angle, RasterImage result)
     {
         ReadOnlySpan<byte> src = _pixels;
@@ -521,41 +585,9 @@ public sealed partial class RasterImage
             return;
         }
 
-        if (angle == RotationAngle.Clockwise180)
+        for (int dy = 0; dy < Height; dy++)
         {
-            for (int dy = 0; dy < Height; dy++)
-            {
-                MirrorMono1Row(src.Slice((Height - 1 - dy) * Stride, Stride), dst.Slice(dy * Stride, Stride), padBits);
-            }
-
-            return;
-        }
-
-        // Quarter turns: each destination row is one source column (bottom-up for 90°, top-down for 270°), so the
-        // source bit position is fixed per row; gather 8 bits at a time into whole destination bytes.
-        int dstWidth = result.Width;
-        int dstStride = result.Stride;
-        for (int dy = 0; dy < result.Height; dy++)
-        {
-            int sx = angle == RotationAngle.Clockwise90 ? dy : Width - 1 - dy;
-            int s = angle == RotationAngle.Clockwise90 ? ((Height - 1) * Stride) + (sx >> 3) : sx >> 3;
-            int step = angle == RotationAngle.Clockwise90 ? -Stride : Stride;
-            int shift = 7 - (sx & 7);
-            Span<byte> dstRow = dst.Slice(dy * dstStride, dstStride);
-
-            int dx = 0;
-            for (int d = 0; d < dstStride; d++)
-            {
-                int count = Math.Min(8, dstWidth - dx);
-                int packed = 0;
-                for (int bit = 0; bit < count; bit++, s += step)
-                {
-                    packed |= ((src[s] >> shift) & 1) << (7 - bit);
-                }
-
-                dstRow[d] = (byte)packed;
-                dx += count;
-            }
+            MirrorMono1Row(src.Slice((Height - 1 - dy) * Stride, Stride), dst.Slice(dy * Stride, Stride), padBits);
         }
     }
 

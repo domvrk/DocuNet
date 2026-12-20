@@ -476,13 +476,21 @@ public sealed class GifEncoderTests
     public void Pages_Too_Large_For_The_Format_Are_Rejected_Before_Anything_Is_Written()
     {
         using var output = new MemoryStream();
-        Assert.Throws<ImageCodecException>(() => Codec.Encode(Document.FromRaster(new RasterImage(65536, 1, PixelFormat.Mono1)), output));
+        ImageCodecException wide = Assert.Throws<ImageCodecException>(
+            () => Codec.Encode(Document.FromRaster(new RasterImage(65536, 1, PixelFormat.Mono1)), output));
         Assert.Throws<ImageCodecException>(() => Codec.Encode(Document.FromRaster(new RasterImage(1, 65536, PixelFormat.Mono1)), output));
+        Assert.True(wide.IsLimitExceeded);
+        Assert.Equal("GIF: page 0 is 65536x1 pixels, but a GIF is at most 65535 pixels wide and 65535 pixels high", wide.Message);
 
-        // Each page fits, but the logical screen that holds both does not.
+        // Each page fits, but the logical screen that holds both does not: within 65535 x 65535, but too many pixels.
         using var document = new Document(
             [DocumentPage.FromRaster(new RasterImage(65535, 1, PixelFormat.Mono1)), DocumentPage.FromRaster(new RasterImage(1, 65535, PixelFormat.Mono1))]);
-        Assert.Throws<ImageCodecException>(() => Codec.Encode(document, output));
+        ImageCodecException screen = Assert.Throws<ImageCodecException>(() => Codec.Encode(document, output));
+        Assert.True(screen.IsLimitExceeded);
+        Assert.Equal(
+            $"GIF: the logical screen that holds pages of different sizes is 65535x65535 = 4294836225 pixels, more than the {Array.MaxLength} pixels a single buffer can hold",
+            screen.Message);
+        Assert.DoesNotContain("at most 65535", screen.Message, StringComparison.Ordinal);
         Assert.Equal(0, output.Length);
     }
 

@@ -25,6 +25,14 @@ namespace DocuNet.Imaging.Gif;
 /// through transparent parts of the next one. Resolution, ICC profiles and <see cref="EncodeOptions.Quality"/> are not used.
 /// </para>
 /// <para>
+/// An explicit disposal method is never changed: <see cref="FrameDisposalMethod.None"/> keeps a page on the canvas, so
+/// it shows through transparent parts of later pages (as a decoded GIF's pages do when re-encoded with their own
+/// metadata); <see cref="FrameDisposalMethod.RestoreToBackground"/> clears the page's rectangle to transparent; and
+/// <see cref="FrameDisposalMethod.RestoreToPrevious"/> puts back what was under it. Pages of different sizes are all
+/// placed at the top left corner of a logical screen as wide as the widest and as high as the highest page, which must
+/// itself be at most 65535 x 65535 pixels and fit in one buffer of <see cref="Array.MaxLength"/> pixels.
+/// </para>
+/// <para>
 /// A document of several pages without <see cref="Document.Animation"/> is written to loop indefinitely, except one decoded
 /// from a GIF, which plays once as its source did. <see cref="GifEncoderOptions.PlayOnce"/> and
 /// <see cref="GifEncoderOptions.RepeatCount"/> override that.

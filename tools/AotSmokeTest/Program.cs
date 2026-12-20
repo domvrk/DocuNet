@@ -237,6 +237,86 @@ Check("flip, EXIF/XMP round trip and auto-orientation", () =>
     Require(flipped.Pages[0].RenderToRaster().ReadOnlyData.SequenceEqual(rgb.Flip(FlipMode.Vertical).ReadOnlyData), "registry FlipAsync");
 });
 
+Check("XMP orientation removal, single-pass transpose and GIF frames overhanging the screen", () =>
+{
+    byte[] xmp = "<x:xmpmeta><rdf:Description tiff:Orientation=\"5\" tiff:Make=\"Docu\"/></x:xmpmeta>"u8.ToArray();
+    RasterImage transposed = rgb.WithOrientation(ExifOrientation.LeftTop).WithXmpProfile(xmp).AutoOrient();
+    Require(transposed.Width == 48 && transposed.GetPixel(7, 5) == rgb.GetPixel(5, 7), "orientation 5 transpose");
+    Require(
+        System.Text.Encoding.UTF8.GetString(transposed.XmpProfile) == "<x:xmpmeta><rdf:Description tiff:Make=\"Docu\"/></x:xmpmeta>",
+        "XMP tiff:Orientation kept after AutoOrient");
+    RasterImage mono = rgb.ConvertTo(PixelFormat.Mono1);
+    RasterImage transverse = mono.WithOrientation(ExifOrientation.RightBottom).AutoOrient();
+    Require(transverse.Width == 48 && transverse.Height == 64, "orientation 7 transverse");
+    for (int y = 0; y < transverse.Height; y++)
+    {
+        for (int x = 0; x < transverse.Width; x++)
+        {
+            // Transverse: the anti-diagonal flip, so (0, 0) holds the source's bottom-right pixel.
+            Require(transverse.GetPixel(x, y) == mono.GetPixel(63 - y, 47 - x), $"orientation 7 transverse pixel ({x}, {y})");
+        }
+    }
+
+    Require(transverse.GetPixel(0, 0) == mono.GetPixel(63, 47) && transverse.GetPixel(47, 0) == mono.GetPixel(63, 0), "orientation 7 transverse corners");
+
+    // A 6x5 GIF whose logical screen is then shrunk to 4x3: its frame overhangs the screen and is clipped.
+    RasterImage small = Gradient(6, 5, PixelFormat.Rgb24);
+    byte[] gif = Encode(Document.FromRaster(small), DocumentFormat.Gif);
+    gif[6] = 4;
+    gif[8] = 3;
+    using Document clipped = registry.Decode(new MemoryStream(gif));
+    RasterImage clippedPage = clipped.Pages[0].RenderToRaster();
+    using Document full = registry.Decode(new MemoryStream(Encode(Document.FromRaster(small), DocumentFormat.Gif)));
+    Require(clippedPage.Width == 4 && clippedPage.Height == 3, $"overhanging GIF decoded {clippedPage.Width}x{clippedPage.Height}");
+    Require(clippedPage.GetPixel(3, 2) == full.Pages[0].RenderToRaster().GetPixel(3, 2), "overhanging GIF pixels");
+    DocumentInfo gifInfo = registry.Identify(new MemoryStream(gif));
+    Require(gifInfo.Width == 4 && gifInfo.Height == 3, $"overhanging GIF Identify {gifInfo}");
+});
+
+Check("CMYK/YCCK JPEG decoding and PdfDocumentBuilder.AddJpegPage with a CMYK JPEG", () =>
+{
+    // Inks of pure red (C 0, M 255, Y 255, K 0), stored inverted as Adobe writers do.
+    byte[] cmyk = CmykJpeg([255, 0, 0, 255], adobeTransform: 0);
+    using Document decoded = registry.Decode(new MemoryStream(cmyk));
+    RasterImage page = decoded.Pages[0].RenderToRaster();
+    Require(page.Width == 24 && page.Height == 16, $"CMYK decoded {page.Width}x{page.Height}");
+    RgbaColor red = page.GetPixel(12, 8);
+    Require(red.R > 240 && red.G < 16 && red.B < 16, $"CMYK pixel {red}");
+    DocumentInfo info = registry.Identify(new MemoryStream(cmyk));
+    Require(info.Format == DocumentFormat.Jpeg && info.Width == 24 && info.Height == 16, $"CMYK Identify {info}");
+
+    // The same samples read as YCCK (Adobe transform 2) give other colors.
+    using Document ycck = registry.Decode(new MemoryStream(CmykJpeg([255, 0, 0, 255], adobeTransform: 2)));
+    // Y 255, Cb 0, Cr 0 is RGB (76, 255, 28), so CMY (179, 0, 227) as inverted inks, with K 255 (no black ink):
+    // R = 179, G = 0, B = 227 (BT.601 full range, within a little JPEG rounding).
+    RgbaColor violet = ycck.Pages[0].RenderToRaster().GetPixel(12, 8);
+    Require(violet.R is >= 172 and <= 186 && violet.G <= 8 && violet.B is >= 220 and <= 234, $"YCCK pixel {violet}");
+
+    // Embedded verbatim as /DeviceCMYK /DCTDecode, then rendered and extracted again.
+    byte[] pdfBytes = new PdfDocumentBuilder().AddJpegPage(cmyk).ToArray();
+    using PdfDocument pdf = PdfDocument.Open(new MemoryStream(pdfBytes));
+    RgbaColor rendered = pdf.Pages[0].Render(dpi: 72).GetPixel(12, 8);
+    Require(rendered.R > 240 && rendered.G < 16 && rendered.B < 16, $"rendered CMYK page pixel {rendered}");
+    IReadOnlyList<RasterImage> extracted = pdf.Pages[0].ExtractImages();
+    Require(extracted.Count == 1 && extracted[0].Width == 24 && extracted[0].Height == 16, $"{extracted.Count} images extracted");
+
+    // A frame header the decoder rejects (duplicate component ids) is not embedded either.
+    byte[] broken = (byte[])cmyk.Clone();
+    int sof = broken.AsSpan().IndexOf([(byte)0xFF, (byte)0xC0]);
+    broken[sof + 13] = broken[sof + 10];
+    bool rejected = false;
+    try
+    {
+        new PdfDocumentBuilder().AddJpegPage(broken);
+    }
+    catch (ImageCodecException)
+    {
+        rejected = true;
+    }
+
+    Require(rejected, "AddJpegPage embedded a JPEG with duplicate component ids");
+});
+
 byte[] generated = [];
 Check("PdfDocumentBuilder text, vector and image pages", () =>
 {
@@ -410,6 +490,61 @@ static RasterImage Gradient(int width, int height, PixelFormat format)
     }
 
     return image;
+}
+
+// A 24x16 four-component baseline JPEG of uniform planes with an Adobe APP14 segment, spliced from four grayscale JPEGs
+// of the built-in encoder (which writes no CMYK): their shared quantization table, one frame header for four components,
+// and one non-interleaved scan per plane, each with its own Huffman tables.
+static byte[] CmykJpeg(byte[] samples, byte adobeTransform)
+{
+    List<byte> header = [0xFF, 0xD8, 0xFF, 0xEE, 0x00, 0x0E, (byte)'A', (byte)'d', (byte)'o', (byte)'b', (byte)'e', 0, 100, 0, 0, 0, 0, adobeTransform];
+    var scans = new List<byte>();
+    for (int i = 0; i < samples.Length; i++)
+    {
+        var plane = new RasterImage(24, 16, PixelFormat.Gray8);
+        plane.Data.Fill(samples[i]);
+        using var output = new MemoryStream();
+        new JpegCodec().Encode(Document.FromRaster(plane), output, new EncodeOptions { Quality = 100 });
+        byte[] gray = output.ToArray();
+
+        int pos = 2;
+        while (gray[pos + 1] != 0xD9)
+        {
+            byte marker = gray[pos + 1];
+            int end = pos + 2 + ((gray[pos + 2] << 8) | gray[pos + 3]);
+            while (marker == 0xDA && (gray[end] != 0xFF || gray[end + 1] is 0x00 or (>= 0xD0 and <= 0xD7)))
+            {
+                end++; // the entropy-coded data
+            }
+
+            byte[] segment = gray[pos..end];
+            switch (marker)
+            {
+                case 0xC0 when i == 0:
+                    header.AddRange([0xFF, 0xC0, 0x00, (byte)(8 + (3 * samples.Length)), .. segment[4..9], (byte)samples.Length]);
+                    for (int c = 1; c <= samples.Length; c++)
+                    {
+                        header.AddRange([(byte)c, 0x11, 0]);
+                    }
+
+                    break;
+                case 0xDB when i == 0:
+                    header.AddRange(segment);
+                    break;
+                case 0xC4:
+                    scans.AddRange(segment);
+                    break;
+                case 0xDA:
+                    segment[5] = (byte)(i + 1); // the component of this scan
+                    scans.AddRange(segment);
+                    break;
+            }
+
+            pos = end;
+        }
+    }
+
+    return [.. header, .. scans, 0xFF, 0xD9];
 }
 
 static int CountDark(RasterImage image)

@@ -159,6 +159,52 @@ public sealed class DocumentFlipAndOrientationTests
     }
 
     [Fact]
+    public void Lazy_Page_Known_To_Have_No_Orientation_Renders_Without_A_Copy()
+    {
+        // A TIFF page without an Orientation tag: AutoOrient must not copy the rendered pixels.
+        RasterImage source = RasterImageRotationTests.CreateRandom(1500, 1000, PixelFormat.Rgb24, seed: 11);
+        DocumentPage page = DocumentPage.FromOrientedVector(1500, 1000, _ => source, orientation: null);
+
+        DocumentPage upright = page.AutoOrient();
+        upright.RenderToRaster(); // warm up
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        RasterImage rendered = upright.RenderToRaster();
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        Assert.Same(source, rendered);
+        Assert.InRange(allocated, 0, 32 * 1024); // no copy of the 4.5 MB of pixels
+        Assert.Equal((1500.0, 1000.0), (upright.WidthPoints, upright.HeightPoints));
+        Assert.Null(upright.Orientation);
+
+        // Still none after a rotation or a flip, which do reorient the pixels once.
+        DocumentPage turned = page.Rotate(RotationAngle.Clockwise90).Flip(FlipMode.Vertical);
+        RasterImage turnedImage = turned.RenderToRaster();
+        RasterImageRotationTests.AssertSameImage(turnedImage, turned.AutoOrient().RenderToRaster());
+        Assert.Equal((1000.0, 1500.0), (turned.AutoOrient().WidthPoints, turned.AutoOrient().HeightPoints));
+
+        // The frame metadata is kept.
+        var frame = new AnimationFrameMetadata { Delay = TimeSpan.FromMilliseconds(30) };
+        Assert.Same(frame, page.WithFrameMetadata(frame).AutoOrient().FrameMetadata);
+    }
+
+    [Fact]
+    public void Lazy_Page_Of_Unknown_Orientation_Still_Auto_Orients_On_Rendering()
+    {
+        // A vector page whose rendered image turns out to carry an orientation (unknown up front) is still oriented,
+        // and so is a transformed page, whose orientation the transform may have changed.
+        RasterImage source = RasterImageRotationTests.CreateRandom(20, 10, PixelFormat.Rgb24, seed: 12);
+        RasterImage oriented = source.WithOrientation(ExifOrientation.LeftTop);
+        DocumentPage vector = DocumentPage.FromVector(200, 100, _ => oriented);
+        DocumentPage transformed = DocumentPage.FromOrientedVector(200, 100, _ => source, orientation: null)
+            .Transform(image => image.WithOrientation(ExifOrientation.RightBottom));
+
+        RasterImageRotationTests.AssertSameImage(oriented.AutoOrient(), vector.AutoOrient().RenderToRaster());
+        Assert.Equal((10, 20), (transformed.AutoOrient().RenderToRaster().Width, transformed.AutoOrient().RenderToRaster().Height));
+        RasterImageRotationTests.AssertSameImage(
+            source.WithOrientation(ExifOrientation.RightBottom).AutoOrient(), transformed.AutoOrient().RenderToRaster());
+    }
+
+    [Fact]
     public void Document_AutoOrient_Orients_Every_Page()
     {
         RasterImage a = RasterImageRotationTests.CreateRandom(6, 3, PixelFormat.Rgb24, seed: 8).WithOrientation(ExifOrientation.RightTop);

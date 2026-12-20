@@ -23,6 +23,12 @@ public sealed class DocumentPage
     private readonly ExifOrientation? _lazyOrientation;
 
     /// <summary>
+    /// For a lazy page, true when <see cref="_lazyOrientation"/> is known from the file's headers, null included (a TIFF
+    /// page without an <c>Orientation</c> tag); false when it is only known once rendered (PDF pages, transformed pages).
+    /// </summary>
+    private readonly bool _orientationKnown;
+
+    /// <summary>
     /// For a lazy page, true when a <see cref="Rotate(RotationAngle)"/> other than <see cref="RotationAngle.None"/> was
     /// applied: the rendered image's EXIF orientation is then reset to 1 even when the rotations cancel out (as
     /// <c>Rotate(90).Rotate(270)</c> does on a raster image), so it matches <see cref="_lazyOrientation"/>.
@@ -52,7 +58,8 @@ public sealed class DocumentPage
         RotationAngle pendingRotation = RotationAngle.None,
         AnimationFrameMetadata? frameMetadata = null,
         ExifOrientation? lazyOrientation = null,
-        bool orientationReset = false)
+        bool orientationReset = false,
+        bool orientationKnown = false)
     {
         Guard.ThrowIfNotFinitePositive(widthPoints);
         Guard.ThrowIfNotFinitePositive(heightPoints);
@@ -65,6 +72,7 @@ public sealed class DocumentPage
         FrameMetadata = frameMetadata;
         _lazyOrientation = lazyOrientation;
         _orientationReset = orientationReset;
+        _orientationKnown = orientationKnown;
     }
 
     /// <summary>
@@ -96,12 +104,13 @@ public sealed class DocumentPage
 
     /// <summary>
     /// Creates a lazy page whose rendered image carries the EXIF <paramref name="orientation"/> (known from the file's
-    /// headers), so that <see cref="AutoOrient"/> can give the upright page size without rendering.
+    /// headers; null when the image has none), so that <see cref="AutoOrient"/> can give the upright page size without
+    /// rendering, and adds no work at all for a page that is already upright.
     /// </summary>
     internal static DocumentPage FromOrientedVector(double widthPoints, double heightPoints, Func<double, RasterImage> rasterizer, ExifOrientation? orientation)
     {
         ArgumentNullException.ThrowIfNull(rasterizer);
-        return new DocumentPage(widthPoints, heightPoints, rasterImage: null, rasterizer, lazyOrientation: orientation);
+        return new DocumentPage(widthPoints, heightPoints, rasterImage: null, rasterizer, lazyOrientation: orientation, orientationKnown: true);
     }
 
     /// <summary>
@@ -111,7 +120,7 @@ public sealed class DocumentPage
     /// <param name="frameMetadata">The timing and disposal of the frame, or null to remove them.</param>
     /// <returns>The new page.</returns>
     public DocumentPage WithFrameMetadata(AnimationFrameMetadata? frameMetadata) =>
-        new(WidthPoints, HeightPoints, _rasterImage, _rasterizer, _pendingRotation, frameMetadata, _lazyOrientation, _orientationReset);
+        new(WidthPoints, HeightPoints, _rasterImage, _rasterizer, _pendingRotation, frameMetadata, _lazyOrientation, _orientationReset, _orientationKnown);
 
     /// <summary>
     /// Returns the page as a <see cref="RasterImage"/>.
@@ -177,7 +186,8 @@ public sealed class DocumentPage
             _pendingRotation.Then(angle),
             FrameMetadata,
             angle == RotationAngle.None ? _lazyOrientation : Reoriented(_lazyOrientation),
-            _orientationReset || angle != RotationAngle.None);
+            _orientationReset || angle != RotationAngle.None,
+            _orientationKnown);
     }
 
     /// <summary>Returns a copy of this page mirrored along <paramref name="mode"/>.</summary>
@@ -211,7 +221,8 @@ public sealed class DocumentPage
             rasterImage: null,
             dpi => RenderToRaster(dpi).Flip(mode),
             frameMetadata: FrameMetadata,
-            lazyOrientation: Reoriented(_lazyOrientation));
+            lazyOrientation: Reoriented(_lazyOrientation),
+            orientationKnown: _orientationKnown);
     }
 
     /// <summary>
@@ -227,8 +238,9 @@ public sealed class DocumentPage
     /// A vector (lazily decoded) page stays lazy: every <see cref="RenderToRaster"/> call renders this page (including any
     /// pending rotation) and auto-orients the result. When the decoder knows the orientation up front (TIFF pages read
     /// it from their <c>Orientation</c> tag), <see cref="WidthPoints"/> and <see cref="HeightPoints"/> swap for
-    /// orientations 5 to 8 and a page that is already upright is returned without any extra work; otherwise (PDF pages,
-    /// which carry no orientation) the size is kept. The rasterizer is shared, so whatever it depends on must stay alive
+    /// orientations 5 to 8, and a page that is already upright (orientation 1, or no <c>Orientation</c> tag at all) is
+    /// returned without any extra work: rendering it does not copy the pixels. Otherwise (PDF pages, which carry no
+    /// orientation, and pages whose orientation is only known once rendered) the size is kept. The rasterizer is shared, so whatever it depends on must stay alive
     /// while the new page is rendered.
     /// </para>
     /// </remarks>
@@ -240,9 +252,11 @@ public sealed class DocumentPage
             return FromRaster(_rasterImage.AutoOrient(), FrameMetadata);
         }
 
-        if (_lazyOrientation == ExifOrientation.TopLeft)
+        if (_lazyOrientation == ExifOrientation.TopLeft || (_orientationKnown && _lazyOrientation is null))
         {
-            return new DocumentPage(WidthPoints, HeightPoints, rasterImage: null, _rasterizer, _pendingRotation, FrameMetadata, _lazyOrientation, _orientationReset);
+            // Already upright: RasterImage.AutoOrient would only copy the pixels.
+            return new DocumentPage(
+                WidthPoints, HeightPoints, rasterImage: null, _rasterizer, _pendingRotation, FrameMetadata, _lazyOrientation, _orientationReset, _orientationKnown);
         }
 
         bool swap = _lazyOrientation is { } orientation && orientation.SwapsAxes();
@@ -252,7 +266,8 @@ public sealed class DocumentPage
             rasterImage: null,
             dpi => RenderToRaster(dpi).AutoOrient(),
             frameMetadata: FrameMetadata,
-            lazyOrientation: Reoriented(_lazyOrientation));
+            lazyOrientation: Reoriented(_lazyOrientation),
+            orientationKnown: _orientationKnown);
     }
 
     /// <summary>The orientation a lazy page's image carries once its pixels were reoriented: reset to 1, or still unknown.</summary>

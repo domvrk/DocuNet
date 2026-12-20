@@ -98,8 +98,9 @@ public sealed partial class RasterImage
     /// </summary>
     /// <remarks>
     /// The size, pixel format, resolution and the ICC, EXIF and XMP profiles are kept, except that an EXIF
-    /// <c>Orientation</c> other than <see cref="ExifOrientation.TopLeft"/> is reset to it: the pixels are physically
-    /// reoriented, so a viewer must not apply the old orientation on top. For <see cref="PixelFormat.Mono1"/>, any width
+    /// <c>Orientation</c> other than <see cref="ExifOrientation.TopLeft"/> is reset to it and any <c>tiff:Orientation</c>
+    /// property is removed from the XMP packet: the pixels are physically reoriented, so a viewer must not apply the old
+    /// orientation on top. For <see cref="PixelFormat.Mono1"/>, any width
     /// works (not just multiples of 8), and the padding bits at the end of each row of the result are zero.
     /// </remarks>
     /// <param name="mode">The mirror axis.</param>
@@ -113,7 +114,7 @@ public sealed partial class RasterImage
         {
             IccProfileData = IccProfileData,
             ExifProfileData = ReorientedExifProfile(),
-            XmpProfileData = XmpProfileData,
+            XmpProfileData = ReorientedXmpProfile(),
         };
 
         Span<byte> dst = result._pixels;
@@ -152,8 +153,9 @@ public sealed partial class RasterImage
 
     /// <summary>
     /// Returns this image with its pixels stored upright according to <see cref="Orientation"/>, as a viewer would
-    /// display it, and the EXIF <c>Orientation</c> reset to <see cref="ExifOrientation.TopLeft"/> so that re-encoding
-    /// never rotates it twice. The result always has a newly allocated pixel buffer.
+    /// display it, and the EXIF <c>Orientation</c> reset to <see cref="ExifOrientation.TopLeft"/> (and any
+    /// <c>tiff:Orientation</c> property removed from the XMP packet) so that re-encoding never rotates it twice. The
+    /// result always has a newly allocated pixel buffer, and only one: every orientation is applied in a single pass.
     /// </summary>
     /// <remarks>
     /// <para>
@@ -165,7 +167,8 @@ public sealed partial class RasterImage
     /// <para>
     /// Without an EXIF profile, or with no valid orientation or orientation 1, this returns an unchanged copy (as
     /// <see cref="Rotate(RotationAngle)"/> with <see cref="RotationAngle.None"/>: the padding bits at the end of each
-    /// <see cref="PixelFormat.Mono1"/> row are zero). The pixel format and the ICC, EXIF and XMP profiles are kept.
+    /// <see cref="PixelFormat.Mono1"/> row are zero, and the XMP packet is kept as it is). The pixel format and the ICC,
+    /// EXIF and XMP profiles are kept, apart from the orientation edits above.
     /// </para>
     /// </remarks>
     /// <returns>The upright image.</returns>
@@ -174,12 +177,32 @@ public sealed partial class RasterImage
         ExifOrientation.TopRight => Flip(FlipMode.Horizontal),
         ExifOrientation.BottomRight => Rotate(RotationAngle.Clockwise180),
         ExifOrientation.BottomLeft => Flip(FlipMode.Vertical),
-        ExifOrientation.LeftTop => Rotate(RotationAngle.Clockwise90).Flip(FlipMode.Horizontal),
+        ExifOrientation.LeftTop => Transpose(transverse: false),
         ExifOrientation.RightTop => Rotate(RotationAngle.Clockwise90),
-        ExifOrientation.RightBottom => Rotate(RotationAngle.Clockwise270).Flip(FlipMode.Horizontal),
+        ExifOrientation.RightBottom => Transpose(transverse: true),
         ExifOrientation.LeftBottom => Rotate(RotationAngle.Clockwise270),
         _ => Rotate(RotationAngle.None),
     };
+
+    /// <summary>
+    /// Mirrors the image across its main diagonal, (x, y) to (y, x) (a transpose: EXIF orientation 5), or with
+    /// <paramref name="transverse"/> across its anti-diagonal, (x, y) to (<c>Height - 1 - y</c>, <c>Width - 1 - x</c>)
+    /// (EXIF orientation 7), in one pass into one new buffer. Width and height swap, and so do <see cref="DpiX"/> and
+    /// <see cref="DpiY"/>; the orientation metadata is reset as by <see cref="Rotate(RotationAngle)"/>.
+    /// </summary>
+    private RasterImage Transpose(bool transverse)
+    {
+        var result = new RasterImage(Height, Width, Format, DpiY, DpiX)
+        {
+            IccProfileData = IccProfileData,
+            ExifProfileData = ReorientedExifProfile(),
+            XmpProfileData = ReorientedXmpProfile(),
+        };
+
+        // Destination row dy is source column dy read top-down (transpose), or column Width - 1 - dy read bottom-up.
+        GatherColumns(result, fromRight: transverse, bottomUp: transverse);
+        return result;
+    }
 
     /// <summary>
     /// Returns an image sharing this image's pixel buffer (and ICC profile) that carries <paramref name="exif"/> and
@@ -211,7 +234,10 @@ public sealed partial class RasterImage
     internal RasterImage WithReorientedMetadataSharingBuffer()
     {
         byte[]? exif = ReorientedExifProfile();
-        return ReferenceEquals(exif, ExifProfileData) ? this : WithMetadataSharingBuffer(exif, XmpProfileData);
+        byte[]? xmp = ReorientedXmpProfile();
+        return ReferenceEquals(exif, ExifProfileData) && ReferenceEquals(xmp, XmpProfileData)
+            ? this
+            : WithMetadataSharingBuffer(exif, xmp);
     }
 
     /// <summary>A copy of the pixels with the given profiles (shared, not copied: callers pass arrays they own or immutable ones).</summary>
@@ -220,6 +246,12 @@ public sealed partial class RasterImage
 
     /// <summary>The EXIF profile for a result whose pixels were reoriented: its orientation reset to 1 (or null without a profile).</summary>
     private byte[]? ReorientedExifProfile() => ExifProfileData is { } exif ? ExifMetadata.NormalizeOrientation(exif) : null;
+
+    /// <summary>
+    /// The XMP packet for a result whose pixels were reoriented: without its <c>tiff:Orientation</c> properties (the same
+    /// array when it has none), or null without a packet.
+    /// </summary>
+    private byte[]? ReorientedXmpProfile() => XmpProfileData is { } xmp ? XmpMetadata.RemoveOrientation(xmp) : null;
 
     /// <summary>Mirrors one row of whole-byte pixels.</summary>
     private static void MirrorByteRow(ReadOnlySpan<byte> src, Span<byte> dst, int bytesPerPixel, int width)

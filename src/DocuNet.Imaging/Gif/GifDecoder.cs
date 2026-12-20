@@ -10,7 +10,9 @@ namespace DocuNet.Imaging.Gif;
 /// <remarks>
 /// A GIF frame may cover only a part of the logical screen and leave pixels undrawn, so what is seen depends on the
 /// frames before it and on how they were disposed of. Every page is therefore a copy of the whole canvas after its frame
-/// was drawn. The canvas starts out transparent (the background color of the file is ignored, as viewers do).
+/// was drawn. The canvas starts out transparent (the background color of the file is ignored, as viewers do). A frame
+/// that overhangs the logical screen, or lies wholly outside it, is clipped to it: only its pixels on the screen are
+/// drawn (and checked against the color table), and its disposal only touches the screen pixels it covered.
 /// </remarks>
 internal static class GifDecoder
 {
@@ -55,7 +57,8 @@ internal static class GifDecoder
     private static List<DocumentPage> DecodePages(
         byte[] data, GifFile file, int start, int count, ImageDecodeLimits limits, CancellationToken cancellationToken)
     {
-        // Frames lie within the logical screen, so this bounds the buffers of each of them as well.
+        // The canvas and every page are this big. A frame may be larger than the canvas (it overhangs it), so the buffer
+        // of color indices for the largest frame decoded is checked as well; GifFile only checked the frame dimensions.
         int canvasBytes = ImageIO.CheckPixelBuffer(file.Width, file.Height, PixelFormat.Rgba32, limits, GifFile.Fmt);
         if ((long)canvasBytes * count > limits.MaxTotalPixelBytes)
         {
@@ -64,14 +67,14 @@ internal static class GifDecoder
         }
 
         int last = start + count - 1;
-        int largestFrame = 0;
+        long largestFrame = 0;
         for (int i = 0; i <= last; i++)
         {
-            largestFrame = Math.Max(largestFrame, file.Frames[i].Width * file.Frames[i].Height);
+            largestFrame = Math.Max(largestFrame, (long)file.Frames[i].Width * file.Frames[i].Height);
         }
 
         var pages = new List<DocumentPage>(count);
-        var compositor = new Compositor(data, file.Width, canvasBytes, largestFrame);
+        var compositor = new Compositor(data, file.Width, file.Height, canvasBytes, ImageIO.CheckBuffer(largestFrame, limits, GifFile.Fmt, "frame color index buffer"));
         for (int i = 0; i <= last; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -92,8 +95,8 @@ internal static class GifDecoder
     private static AnimationFrameMetadata? PageMetadata(GifFile file, GifFrame frame) =>
         file.FrameCount == 1 && file.RepeatCount is null && frame.Metadata == new AnimationFrameMetadata() ? null : frame.Metadata;
 
-    /// <summary>Draws frames onto the canvas in order, applying their disposal methods.</summary>
-    private sealed class Compositor(byte[] data, int canvasWidth, int canvasBytes, int largestFrame)
+    /// <summary>Draws frames onto the canvas in order, applying their disposal methods; frames are clipped to the canvas.</summary>
+    private sealed class Compositor(byte[] data, int canvasWidth, int canvasHeight, int canvasBytes, int largestFrame)
     {
         private readonly int _stride = canvasWidth * BytesPerPixel;
         private readonly byte[] _canvas = new byte[canvasBytes];
@@ -118,37 +121,51 @@ internal static class GifDecoder
             byte[]? before = frame.Metadata.DisposalMethod == FrameDisposalMethod.RestoreToPrevious ? Save(frame) : null;
             Composite(frame, indices);
             byte[]? shown = keep ? (byte[])_canvas.Clone() : null;
+            (int visibleWidth, int visibleHeight) = Visible(frame);
             if (before is not null)
             {
-                int rowBytes = frame.Width * BytesPerPixel;
-                for (int y = 0; y < frame.Height; y++)
+                int rowBytes = visibleWidth * BytesPerPixel;
+                for (int y = 0; y < visibleHeight; y++)
                 {
-                    before.AsSpan(y * rowBytes, rowBytes).CopyTo(Row(frame, y));
+                    before.AsSpan(y * rowBytes, rowBytes).CopyTo(Row(frame, y, visibleWidth));
                 }
             }
             else if (frame.Metadata.DisposalMethod == FrameDisposalMethod.RestoreToBackground)
             {
-                for (int y = 0; y < frame.Height; y++)
+                for (int y = 0; y < visibleHeight; y++)
                 {
-                    Row(frame, y).Clear();
+                    Row(frame, y, visibleWidth).Clear();
                 }
             }
 
             return shown;
         }
 
-        /// <summary>The canvas pixels under row <paramref name="y"/> of <paramref name="frame"/>.</summary>
-        private Span<byte> Row(GifFrame frame, int y) =>
-            _canvas.AsSpan(((frame.Top + y) * _stride) + (frame.Left * BytesPerPixel), frame.Width * BytesPerPixel);
+        /// <summary>
+        /// The size of the part of <paramref name="frame"/> on the canvas, which starts at its top left corner (frame
+        /// offsets are never negative); (0, 0) when the frame lies wholly to the right of or below the canvas, so that no
+        /// row of it is ever addressed then.
+        /// </summary>
+        private (int Width, int Height) Visible(GifFrame frame)
+        {
+            int width = Math.Clamp(canvasWidth - frame.Left, 0, frame.Width);
+            int height = Math.Clamp(canvasHeight - frame.Top, 0, frame.Height);
+            return width == 0 || height == 0 ? (0, 0) : (width, height);
+        }
 
-        /// <summary>Copies the canvas pixels under <paramref name="frame"/>.</summary>
+        /// <summary>The canvas pixels under the first <paramref name="visibleWidth"/> pixels of row <paramref name="y"/> of <paramref name="frame"/>, which must be on the canvas.</summary>
+        private Span<byte> Row(GifFrame frame, int y, int visibleWidth) =>
+            _canvas.AsSpan(((frame.Top + y) * _stride) + (frame.Left * BytesPerPixel), visibleWidth * BytesPerPixel);
+
+        /// <summary>Copies the canvas pixels under the visible part of <paramref name="frame"/>.</summary>
         private byte[] Save(GifFrame frame)
         {
-            int rowBytes = frame.Width * BytesPerPixel;
-            byte[] saved = new byte[rowBytes * frame.Height];
-            for (int y = 0; y < frame.Height; y++)
+            (int visibleWidth, int visibleHeight) = Visible(frame);
+            int rowBytes = visibleWidth * BytesPerPixel;
+            byte[] saved = new byte[rowBytes * visibleHeight];
+            for (int y = 0; y < visibleHeight; y++)
             {
-                Row(frame, y).CopyTo(saved.AsSpan(y * rowBytes));
+                Row(frame, y, visibleWidth).CopyTo(saved.AsSpan(y * rowBytes));
             }
 
             return saved;
@@ -156,12 +173,18 @@ internal static class GifDecoder
 
         private void Composite(GifFrame frame, ReadOnlySpan<byte> indices)
         {
+            (int visibleWidth, int visibleHeight) = Visible(frame);
+            if (visibleWidth == 0 || visibleHeight == 0)
+            {
+                return; // wholly off the canvas: nothing to draw
+            }
+
             LoadPalette(frame.Colors);
             if (!frame.Interlaced)
             {
-                for (int y = 0; y < frame.Height; y++)
+                for (int y = 0; y < visibleHeight; y++)
                 {
-                    DrawRow(frame, indices.Slice(y * frame.Width, frame.Width), y);
+                    DrawRow(frame, indices.Slice(y * frame.Width, visibleWidth), y);
                 }
 
                 return;
@@ -170,17 +193,20 @@ internal static class GifDecoder
             int stored = 0;
             foreach ((int first, int step) in InterlacePasses)
             {
-                for (int y = first; y < frame.Height; y += step)
+                for (int y = first; y < frame.Height; y += step, stored++)
                 {
-                    DrawRow(frame, indices.Slice(stored * frame.Width, frame.Width), y);
-                    stored++;
+                    if (y < visibleHeight)
+                    {
+                        DrawRow(frame, indices.Slice(stored * frame.Width, visibleWidth), y);
+                    }
                 }
             }
         }
 
+        /// <summary>Draws the visible <paramref name="indices"/> of row <paramref name="y"/>, which is on the canvas.</summary>
         private void DrawRow(GifFrame frame, ReadOnlySpan<byte> indices, int y)
         {
-            Span<uint> row = MemoryMarshal.Cast<byte, uint>(Row(frame, y));
+            Span<uint> row = MemoryMarshal.Cast<byte, uint>(Row(frame, y, indices.Length));
             int transparent = frame.TransparentIndex;
             int entries = frame.Colors.Entries;
             for (int x = 0; x < indices.Length; x++)

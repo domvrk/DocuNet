@@ -370,12 +370,9 @@ public sealed class GifDecoderTests
             ("no image", Writer().ToArray()),
             ("no image", Writer().Loop(1).Control().WithoutTrailer()),
             ("unknown block", Writer().Raw(0x00).Fill(0, 0, 1, 1, 1).ToArray()),
-            ("outside", Writer().ImageData(0, 0, 0, 1, [0]).ToArray()),
-            ("outside", Writer().ImageData(0, 0, 1, 0, [0]).ToArray()),
-            ("outside", Writer().Fill(0, 0, 5, 1, 1).ToArray()),
-            ("outside", Writer().Fill(3, 0, 2, 1, 1).ToArray()),
-            ("outside", Writer().Fill(0, 4, 1, 1, 1).ToArray()),
-            ("outside", Writer().ImageData(65535, 65535, 65535, 65535, [0]).ToArray()),
+            ("empty", Writer().ImageData(0, 0, 0, 1, [0]).ToArray()),
+            ("empty", Writer().ImageData(0, 0, 1, 0, [0]).ToArray()),
+            ("empty", Writer().ImageData(9, 9, 0, 0, [0]).ToArray()),
             ("color table", new GifTestWriter(4, 4).Fill(0, 0, 1, 1, 1).ToArray()),
             ("code size 1", Writer().ImageData(0, 0, 1, 1, [1, 0, 0], minCodeSize: 1).ToArray()),
             ("code size 0", Writer().ImageData(0, 0, 1, 1, [1, 0, 0], minCodeSize: 0).ToArray()),
@@ -388,6 +385,163 @@ public sealed class GifDecoderTests
             Assert.Contains(message, Assert.Throws<ImageCodecException>(() => Decode(Codec, data)).Message);
             Assert.Contains(message, Assert.Throws<ImageCodecException>(() => Codec.Identify(new MemoryStream(data))).Message);
         }
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // Frames that overhang the logical screen (accepted by browsers, Pillow, WIC and GDI+): clipped to it
+
+    public static TheoryData<int, int, int, int, bool, int> OverhangingFrames()
+    {
+        var data = new TheoryData<int, int, int, int, bool, int>();
+        (int Left, int Top, int Width, int Height)[] rectangles =
+        [
+            (3, 1, 4, 2), // past the right edge
+            (1, 2, 3, 5), // past the bottom edge
+            (2, 2, 7, 9), // past both
+            (0, 0, 9, 11), // larger than the screen
+            (5, 0, 2, 2), // wholly right of the screen
+            (0, 4, 2, 9), // wholly below it
+            (60000, 60000, 3, 3), // far away
+            (60000, 1, 2, 2), // far to the right, but level with the screen
+            (1, 60000, 2, 2), // far below, but in line with the screen
+        ];
+        foreach ((int left, int top, int width, int height) in rectangles)
+        {
+            foreach (bool interlaced in new[] { false, true })
+            {
+                for (int disposal = 0; disposal <= 3; disposal++)
+                {
+                    data.Add(left, top, width, height, interlaced, disposal);
+                }
+            }
+        }
+
+        return data;
+    }
+
+    [Theory]
+    [MemberData(nameof(OverhangingFrames))]
+    public void Overhanging_Frames_Are_Clipped_To_The_Logical_Screen(int left, int top, int width, int height, bool interlaced, int disposal)
+    {
+        const int screenWidth = 5;
+        const int screenHeight = 4;
+        var random = new Random((left * 7919) + (top * 131) + (width * 17) + height);
+        byte[] indices = [.. Enumerable.Range(0, width * height).Select(_ => (byte)random.Next(4))];
+
+        // A background, the overhanging frame (index 2 transparent), and a small frame to show what its disposal left.
+        GifTestWriter Start() => new GifTestWriter(screenWidth, screenHeight, Palette4).Loop(0)
+            .Control(delay: 1, disposal: 1).Fill(0, 0, screenWidth, screenHeight - 1, 3)
+            .Control(delay: 1, disposal: disposal, transparent: 2);
+        byte[] gif = Start().Image(left, top, width, height, indices, interlaced: interlaced)
+            .Control(delay: 1).Fill(0, 0, 1, 1, 0).ToArray();
+
+        // The same file with the frame cropped to the screen, or replaced by one that draws and disposes of nothing (a
+        // transparent pixel that is kept: its frame metadata differs).
+        int visibleWidth = Math.Clamp(screenWidth - left, 0, width);
+        int visibleHeight = Math.Clamp(screenHeight - top, 0, height);
+        bool offScreen = visibleWidth == 0 || visibleHeight == 0;
+        GifTestWriter reference = offScreen
+            ? new GifTestWriter(screenWidth, screenHeight, Palette4).Loop(0)
+                .Control(delay: 1, disposal: 1).Fill(0, 0, screenWidth, screenHeight - 1, 3)
+                .Control(delay: 1, disposal: 1, transparent: 2).Fill(0, 0, 1, 1, 2)
+            : Start().Image(
+                left,
+                top,
+                visibleWidth,
+                visibleHeight,
+                [.. Enumerable.Range(0, visibleHeight).SelectMany(y => indices.Skip(y * width).Take(visibleWidth))],
+                interlaced: interlaced);
+        byte[] expected = reference.Control(delay: 1).Fill(0, 0, 1, 1, 0).ToArray();
+
+        using Document actual = Decode(Codec, gif);
+        using Document wanted = Decode(Codec, expected);
+        Assert.Equal(3, actual.PageCount);
+        for (int i = 0; i < 3; i++)
+        {
+            AssertSameImage(wanted.Pages[i].RenderToRaster(), actual.Pages[i].RenderToRaster());
+            if (!offScreen || i != 1)
+            {
+                Assert.Equal(wanted.Pages[i].FrameMetadata, actual.Pages[i].FrameMetadata);
+            }
+        }
+
+        Assert.Equal((FrameDisposalMethod)disposal, actual.Pages[1].FrameMetadata!.DisposalMethod);
+
+        // Only part of the file, too: the frames before the first page requested are still composited.
+        using Document last = Decode(Codec, gif, new DecodeOptions { StartPage = 2 });
+        AssertSameImage(wanted.Pages[2].RenderToRaster(), last.Pages[0].RenderToRaster());
+
+        DocumentInfo info = Codec.Identify(new MemoryStream(gif));
+        Assert.Equal((screenWidth, screenHeight, 3), (info.Width, info.Height, info.PageCount));
+    }
+
+    [Theory]
+    [InlineData(1, 1, 2)] // overhanging the bottom right corner, cleared to transparent
+    [InlineData(1, 1, 3)] // overhanging the bottom right corner, restored
+    [InlineData(1, 1, 1)] // overhanging the bottom right corner, kept
+    [InlineData(60000, 1, 2)] // off the screen: nothing is drawn, nothing cleared
+    [InlineData(60000, 1, 3)]
+    [InlineData(2, 60000, 2)]
+    public void Overhanging_Frames_Are_Drawn_And_Disposed_Of_Within_The_Screen(int left, int top, int disposal)
+    {
+        // Red everywhere; then a green 4x3 frame; then a blue pixel at the top left to show the disposal.
+        byte[] gif = new GifTestWriter(3, 2, Palette4)
+            .Control(disposal: 1).Fill(0, 0, 3, 2, 1)
+            .Control(disposal: disposal).Fill(left, top, 4, 3, 2)
+            .Fill(0, 0, 1, 1, 3)
+            .ToArray();
+        using Document document = Decode(Codec, gif);
+
+        RgbaColor drawn = left < 3 && top < 2 ? Green : Red;
+        RgbaColor disposed = disposal switch
+        {
+            2 when drawn == Green => Clear,
+            3 => Red,
+            _ => drawn,
+        };
+        AssertPixels(document.Pages[0].RenderToRaster(), Red, Red, Red, Red, Red, Red);
+        AssertPixels(document.Pages[1].RenderToRaster(), Red, Red, Red, Red, drawn, drawn);
+        AssertPixels(document.Pages[2].RenderToRaster(), Blue, Red, Red, Red, disposed, disposed);
+    }
+
+    [Fact]
+    public void Overhanging_Frame_Pixels_Off_The_Screen_Are_Not_Looked_Up()
+    {
+        // Index 3 is outside the two-entry color table, but only off the screen; a frame that is the last one, too.
+        byte[] palette = [10, 20, 30, 40, 50, 60];
+        byte[] gif = new GifTestWriter(2, 2, palette).Image(0, 0, 3, 3, [0, 1, 3, 1, 0, 3, 3, 3, 3], interlaced: true).ToArray();
+
+        AssertPixels(DecodeSingle(Codec, gif), new RgbaColor(10, 20, 30), new RgbaColor(40, 50, 60), new RgbaColor(40, 50, 60), new RgbaColor(10, 20, 30));
+        Assert.Equal((2, 2, 1), (Codec.Identify(new MemoryStream(gif)).Width, Codec.Identify(new MemoryStream(gif)).Height, Codec.Identify(new MemoryStream(gif)).PageCount));
+    }
+
+    [Fact]
+    public void Overhanging_Frames_Are_Still_Bound_By_The_Limits()
+    {
+        byte[] wide = new GifTestWriter(10, 10, Palette4).Fill(0, 0, 200, 1, 1).ToArray();
+        byte[] big = new GifTestWriter(10, 10, Palette4).Fill(5, 5, 50, 50, 1).ToArray();
+        foreach ((ImageDecodeLimits limits, byte[] gif) in new[] { (new ImageDecodeLimits { MaxWidth = 100 }, wide), (new ImageDecodeLimits { MaxHeight = 40 }, big) })
+        {
+            var codec = new GifCodec(limits);
+            Assert.True(Assert.Throws<ImageCodecException>(() => Decode(codec, gif)).IsLimitExceeded, $"{limits}");
+            Assert.True(Assert.Throws<ImageCodecException>(() => codec.Identify(new MemoryStream(gif))).IsLimitExceeded, $"{limits}");
+        }
+
+        // The buffer of color indices of a frame larger than the screen is a decoding limit: identifying, which needs no
+        // buffers, succeeds, as for a logical screen too large to decode.
+        byte[] huge = new GifTestWriter(4, 4, Palette4).ImageData(65535, 65535, 65535, 65535, SubBlocks(Lzw([0], 2))).ToArray();
+        foreach ((ImageDecodeLimits limits, byte[] gif) in new[] { (new ImageDecodeLimits { MaxPixelBufferBytes = 2000 }, big) /* 2500 indices, on a 400-byte canvas */, (ImageDecodeLimits.Default, huge) })
+        {
+            var codec = new GifCodec(limits);
+            ImageCodecException ex = Assert.Throws<ImageCodecException>(() => Decode(codec, gif));
+            Assert.True(ex.IsLimitExceeded, $"{limits}");
+            Assert.Contains("frame color index buffer", ex.Message, StringComparison.Ordinal);
+            Assert.Equal(1, codec.Identify(new MemoryStream(gif)).PageCount);
+        }
+
+        // Within the limits, both decode.
+        Assert.Equal(Red, DecodeSingle(Codec, wide).GetPixel(9, 0));
+        Assert.Equal(Red, DecodeSingle(new GifCodec(new ImageDecodeLimits { MaxPixelBufferBytes = 2500 }), big).GetPixel(9, 9));
     }
 
     [Fact]

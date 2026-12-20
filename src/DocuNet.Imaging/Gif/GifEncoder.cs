@@ -56,7 +56,7 @@ internal static class GifEncoder
             {
                 width = Math.Max(width, next.Width);
                 height = Math.Max(height, next.Height);
-                CheckSize(width, height);
+                CheckSize(width, height, "the logical screen that holds pages of different sizes");
             }
 
             AnimationFrameMetadata? metadata = document.Pages[i].FrameMetadata;
@@ -100,16 +100,27 @@ internal static class GifEncoder
     private static IndexedFrame RenderFrame(Document document, int pageIndex, double dpi, DitherMode dither, CancellationToken cancellationToken)
     {
         RasterImage image = document.Pages[pageIndex].RenderToRaster(dpi);
-        CheckSize(image.Width, image.Height);
+        CheckSize(image.Width, image.Height, $"page {pageIndex}");
         return GifPalettizer.Convert(image, dither, cancellationToken);
     }
 
-    private static void CheckSize(int width, int height)
+    /// <summary>
+    /// Checks that <paramref name="what"/> can be written: a GIF states each dimension in 16 bits, and a decoder (this
+    /// one included) needs one buffer of color indices (one byte per pixel) for it.
+    /// </summary>
+    private static void CheckSize(int width, int height, string what)
     {
-        if (width > ushort.MaxValue || height > ushort.MaxValue || (long)width * height > Array.MaxLength)
+        if (width > ushort.MaxValue || height > ushort.MaxValue)
         {
             throw ImageCodecException.LimitExceeded(
-                $"GIF: an image of {width}x{height} pixels is too large (at most 65535 x 65535, and {Array.MaxLength} pixels)");
+                $"GIF: {what} is {width}x{height} pixels, but a GIF is at most {ushort.MaxValue} pixels wide and {ushort.MaxValue} pixels high");
+        }
+
+        long pixels = (long)width * height;
+        if (pixels > Array.MaxLength)
+        {
+            throw ImageCodecException.LimitExceeded(
+                $"GIF: {what} is {width}x{height} = {pixels} pixels, more than the {Array.MaxLength} pixels a single buffer can hold");
         }
     }
 
