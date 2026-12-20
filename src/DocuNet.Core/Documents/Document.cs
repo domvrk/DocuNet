@@ -126,6 +126,71 @@ public sealed class Document : IDisposable
         return new Document(pages, SourceFormat, backingResource: null, Animation);
     }
 
+    /// <summary>Returns a new document with every page mirrored along <paramref name="mode"/>.</summary>
+    /// <remarks>
+    /// Pages are flipped with <see cref="DocumentPage.Flip(FlipMode)"/>: raster pages are flipped now, lazily decoded
+    /// pages stay lazy and are flipped when rendered. The result keeps <see cref="SourceFormat"/> and
+    /// <see cref="Animation"/> but does not take over this document's backing resource: when this document owns one (a
+    /// lazily decoded PDF or TIFF), keep this document undisposed for as long as the flipped document's lazy pages are
+    /// rendered. Disposing the flipped document does not release it.
+    /// </remarks>
+    /// <param name="mode">The mirror axis.</param>
+    /// <returns>The flipped document.</returns>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="mode"/> is not a defined <see cref="FlipMode"/>.</exception>
+    public Document Flip(FlipMode mode)
+    {
+        FlipModeHelpers.ThrowIfUndefined(mode);
+        return MapPages(page => page.Flip(mode));
+    }
+
+    /// <summary>Returns a new document in which only the page at <paramref name="pageIndex"/> is mirrored along <paramref name="mode"/>.</summary>
+    /// <remarks>
+    /// The other pages are kept as they are (the same <see cref="DocumentPage"/> instances). The flipped page follows
+    /// <see cref="DocumentPage.Flip(FlipMode)"/>. As for <see cref="Flip(FlipMode)"/>, the result does not take over this
+    /// document's backing resource.
+    /// </remarks>
+    /// <param name="pageIndex">The 0-based index of the page to flip.</param>
+    /// <param name="mode">The mirror axis.</param>
+    /// <returns>The new document.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="pageIndex"/> is outside <c>0 .. PageCount - 1</c>, or <paramref name="mode"/> is not a defined
+    /// <see cref="FlipMode"/>.
+    /// </exception>
+    public Document FlipPage(int pageIndex, FlipMode mode)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(pageIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(pageIndex, _pages.Count);
+        FlipModeHelpers.ThrowIfUndefined(mode);
+
+        var pages = new List<DocumentPage>(_pages);
+        pages[pageIndex] = _pages[pageIndex].Flip(mode);
+        return new Document(pages, SourceFormat, backingResource: null, Animation);
+    }
+
+    /// <summary>
+    /// Returns a new document in which every page is stored upright according to its EXIF orientation (see
+    /// <see cref="DocumentPage.AutoOrient"/> and <see cref="RasterImage.AutoOrient"/>), with the orientation reset to 1
+    /// so that re-encoding never rotates a page twice.
+    /// </summary>
+    /// <remarks>
+    /// Raster pages are reoriented now, lazily decoded pages stay lazy and are reoriented when rendered. The result
+    /// keeps <see cref="SourceFormat"/> and <see cref="Animation"/> but does not take over this document's backing
+    /// resource: when this document owns one, keep it undisposed for as long as the result's lazy pages are rendered.
+    /// </remarks>
+    /// <returns>The upright document.</returns>
+    public Document AutoOrient() => MapPages(page => page.AutoOrient());
+
+    private Document MapPages(Func<DocumentPage, DocumentPage> map)
+    {
+        var pages = new List<DocumentPage>(_pages.Count);
+        foreach (DocumentPage page in _pages)
+        {
+            pages.Add(map(page));
+        }
+
+        return new Document(pages, SourceFormat, backingResource: null, Animation);
+    }
+
     /// <summary>
     /// Returns a new document in which every page's image is passed through <paramref name="transform"/>, such as
     /// <c>document.Transform(image =&gt; image.Trim().Resize(0.5))</c>.

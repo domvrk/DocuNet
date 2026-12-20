@@ -17,6 +17,9 @@ internal sealed class HeaderReader
     /// <summary>The most bytes read past the current position, and the most requested from the stream at a time.</summary>
     internal const int BufferSize = 256;
 
+    /// <summary>The most bytes <see cref="ReadAsync"/> allocates ahead of the data on a stream that cannot tell its length.</summary>
+    private const int ChunkSize = 64 * 1024;
+
     private readonly Stream _input;
     private readonly bool _asynchronous;
     private readonly string _format;
@@ -86,11 +89,51 @@ internal sealed class HeaderReader
 
     /// <summary>Reads exactly <paramref name="count"/> bytes into a new array.</summary>
     /// <exception cref="ImageCodecException">The input ends before that, or exceeds <see cref="ImageDecodeLimits.MaxInputBytes"/>.</exception>
+    /// <remarks>
+    /// The count usually comes from the file, so it is checked before anything is allocated: against the input budget,
+    /// and on a seekable stream against the bytes left. On a stream that cannot tell its length, a large count is read
+    /// into a buffer that grows with the data actually received, so a short input never costs the declared size.
+    /// </remarks>
     public async ValueTask<byte[]> ReadAsync(int count)
     {
-        byte[] data = new byte[count];
-        return await TryReadAsync(data).ConfigureAwait(false) ? data : throw Truncated();
+        ArgumentOutOfRangeException.ThrowIfNegative(count);
+        if (Position + count > _maxBytes)
+        {
+            throw ImageCodecException.LimitExceeded($"{_format}: input exceeds the {_maxBytes} byte limit");
+        }
+
+        int buffered = _bufferLength - _bufferPosition;
+        if (_input.CanSeek && count - buffered > _input.Length - _input.Position)
+        {
+            throw Truncated();
+        }
+
+        if (count <= ChunkSize || _input.CanSeek)
+        {
+            byte[] data = new byte[count];
+            return await TryReadAsync(data).ConfigureAwait(false) ? data : throw Truncated();
+        }
+
+        byte[] grown = new byte[ChunkSize];
+        int filled = 0;
+        while (filled < count)
+        {
+            if (filled == grown.Length)
+            {
+                Array.Resize(ref grown, (int)Math.Min(count, (long)grown.Length * 2));
+            }
+
+            if (!await TryReadAsync(grown.AsMemory(filled, grown.Length - filled)).ConfigureAwait(false))
+            {
+                throw Truncated();
+            }
+
+            filled = grown.Length;
+        }
+
+        return grown;
     }
+
 
     /// <summary>Skips <paramref name="count"/> bytes: seeks over them when the stream allows it, else reads and drops them.</summary>
     /// <exception cref="ImageCodecException">The input ends before that, or exceeds <see cref="ImageDecodeLimits.MaxInputBytes"/>.</exception>

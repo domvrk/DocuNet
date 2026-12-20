@@ -11,7 +11,10 @@ namespace DocuNet.Imaging.Jpeg;
 internal sealed partial class JpegEncoder
 {
     /// <summary>The largest ICC profile chunk per APP2 segment: 65533 bytes of payload minus the 14-byte chunk header.</summary>
-    internal const int MaxIccChunkBytes = 65533 - 14;
+    internal const int MaxIccChunkBytes = MaxSegmentPayload - 14;
+
+    /// <summary>The most payload bytes a marker segment can hold: its 16-bit length counts itself.</summary>
+    internal const int MaxSegmentPayload = 65533;
 
     /// <summary>The quality used when <see cref="DocuNet.Core.Codecs.EncodeOptions.Quality"/> is not set.</summary>
     internal const int DefaultQuality = 90;
@@ -76,6 +79,7 @@ internal sealed partial class JpegEncoder
         BinaryPrimitives.WriteUInt16BigEndian(jfif[10..], ToDensity(image.DpiY));
         WriteSegment(0xE0, jfif);
         WriteIccProfile(image, gray);
+        WriteExifAndXmp(image);
 
         WriteQuantTable(0, lumaQuant);
         if (!gray)
@@ -170,6 +174,31 @@ internal sealed partial class JpegEncoder
             part.CopyTo(segment.AsSpan(header));
             WriteSegment(0xE2, segment.AsSpan(0, header + part.Length));
         }
+    }
+
+    /// <summary>
+    /// Writes the image's EXIF profile as an <c>APP1 "Exif\0\0"</c> segment and its XMP packet as an
+    /// <c>APP1 "http://ns.adobe.com/xap/1.0/\0"</c> segment. A marker segment holds at most 65533 payload bytes, so an
+    /// EXIF profile over 65527 bytes or an XMP packet over 65504 bytes cannot be represented (multi-segment extended XMP
+    /// is not written) and is left out.
+    /// </summary>
+    private void WriteExifAndXmp(RasterImage image)
+    {
+        WriteApp1(ExifMetadata.JpegIdentifier, image.ExifProfile);
+        WriteApp1(JpegDecoder.XmpHeader, image.XmpProfile);
+    }
+
+    private void WriteApp1(ReadOnlySpan<byte> identifier, ReadOnlySpan<byte> payload)
+    {
+        if (payload.IsEmpty || payload.Length > MaxSegmentPayload - identifier.Length)
+        {
+            return;
+        }
+
+        byte[] segment = new byte[identifier.Length + payload.Length];
+        identifier.CopyTo(segment);
+        payload.CopyTo(segment.AsSpan(identifier.Length));
+        WriteSegment(0xE1, segment);
     }
 
     private static ushort ToDensity(double dpi) => (ushort)Math.Clamp(Math.Round(dpi), 1, ushort.MaxValue);

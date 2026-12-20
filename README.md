@@ -37,9 +37,9 @@ dotnet add package DocuNet.Imaging
 | Format | Read | Write | Highlights |
 |---|---|---|---|
 | **PDF** | Yes | Yes | PDF 1.4/1.5+, strict & lenient modes, 2D rendering, image extraction (incl. CCITT Group 3 & 4 fax), text/vector/image generation, lossless merge |
-| **PNG** | Yes | Yes | `Rgba32`, `Rgb24`, `Gray8`, `Mono1`, Adam7 interlacing, DPI, embedded ICC profiles |
-| **JPEG** | Yes | Yes | 8-bit Baseline, Extended Sequential & Progressive decode, incl. CMYK & YCCK (converted to `Rgb24`); Baseline or Progressive JFIF encode with quality, chroma subsampling & DPI; ICC profiles |
-| **TIFF** | Yes | Yes | Multi-page, Uncompressed, PackBits, LZW, Deflate, CCITT fax (Modified Huffman RLE, Group 3 1D/2D, Group 4), lazy page decoding, forward-only streaming write |
+| **PNG** | Yes | Yes | `Rgba32`, `Rgb24`, `Gray8`, `Mono1`, Adam7 interlacing, DPI, embedded ICC profiles, EXIF (`eXIf`) & XMP (`iTXt`) |
+| **JPEG** | Yes | Yes | 8-bit Baseline, Extended Sequential & Progressive decode, incl. CMYK & YCCK (converted to `Rgb24`); Baseline or Progressive JFIF encode with quality, chroma subsampling & DPI; ICC profiles, EXIF & XMP (`APP1`) |
+| **TIFF** | Yes | Yes | Multi-page, Uncompressed, PackBits, LZW, Deflate, CCITT fax (Modified Huffman RLE, Group 3 1D/2D, Group 4), lazy page decoding, forward-only streaming write, `Orientation` & XMP tags |
 | **BMP** | Yes | Yes | 1/4/8/16/24/32-bit decode; `Rgb24`, `Gray8`, `Mono1`, and alpha-preserving `Rgba32` encode |
 | **GIF** | Yes | Yes | GIF87a & GIF89a, still and animated: every frame as a complete `Rgba32` page with its delay and disposal method, repeat count, interlacing, transparency; exact palettes up to 256 colors, otherwise color reduction with optional dithering |
 | **HTML** | Yes (to PDF) | — | HTML5-style lenient parsing, CSS cascade (`<style>`, inline styles, `@page`, `@media print`), text, lists, tables with repeating headers, `data:` images, automatic and forced page breaks |
@@ -93,6 +93,7 @@ await registry.ConvertAsync(request.Body, response.Body, DocumentFormat.Tiff, ca
 ```csharp
 DocumentInfo info = registry.Identify(stream);
 Console.WriteLine($"{info.Format}: {info.PageCount} page(s), {info.Width}x{info.Height} @ {info.DpiX} DPI, {info.PixelFormat}");
+Console.WriteLine($"EXIF orientation: {info.Orientation}"); // JPEG/PNG EXIF or TIFF Orientation tag; null when absent
 
 // Asynchronously, also from async-only streams (a network upload, for example):
 DocumentInfo upload = await registry.IdentifyAsync(request.Body, ct);
@@ -188,10 +189,53 @@ await registry.RotatePageAsync(request.Body, response.Body, pageIndex: 2, Rotati
 The output is encoded by the codec registered for the input's format, so register e.g.
 `new TiffCodec(compression: TiffCompression.CcittGroup4)` to keep fax TIFFs bilevel-compressed.
 
+`Flip` / `FlipAsync` mirror every page horizontally or vertically the same way (`Document.Flip`, `DocumentPage.Flip`
+and `RasterImage.Flip` work in memory; lazily decoded pages stay lazy):
+
+```csharp
+registry.Flip(input, output, FlipMode.Horizontal);
+RasterImage mirrored = image.Flip(FlipMode.Vertical);
+```
+
+### EXIF / XMP Metadata & Auto-Orientation
+
+Cameras often store pixels sideways and record how to display them in the EXIF `Orientation` tag. JPEG (`APP1`),
+PNG (`eXIf`, `iTXt`) and TIFF (tags 274 and 700) metadata is decoded into `RasterImage` and written back on encode:
+`ExifProfile` holds the raw EXIF (a TIFF structure, without the JPEG `"Exif\0\0"` prefix), `XmpProfile` the XMP
+packet, and `Orientation` the parsed `ExifOrientation` (1–8), read safely from little- or big-endian EXIF.
+
+`AutoOrient` applies the orientation to the pixels (rotating and/or flipping, swapping DPI for orientations 5–8) and
+resets the tag to `TopLeft` (1), so the result looks the same in every viewer and is never rotated twice:
+
+```csharp
+using DocuNet.Core.Imaging;
+
+RasterImage upright = photo.AutoOrient();          // upright pixels, Orientation == ExifOrientation.TopLeft
+using Document doc = registry.Decode(File.OpenRead("photo.jpg")).AutoOrient();
+
+using (var input = File.OpenRead("photo.jpg"))
+using (var output = File.Create("photo-upright.jpg"))
+{
+    registry.AutoOrient(input, output);            // or AutoOrientAsync; same format in and out
+}
+
+RasterImage tagged = photo
+    .WithOrientation(ExifOrientation.RightTop)     // edit (or create) the EXIF Orientation tag only
+    .WithXmpProfile(xmpBytes);                     // WithExifProfile / WithoutExifProfile / WithoutXmpProfile too
+bool ok = ExifMetadata.TryGetOrientation(exifBytes, out ExifOrientation orientation); // never throws
+```
+
+EXIF and XMP survive `Resize`, `Crop`, `Trim`, `WithResolution`, `Resample` and `ConvertTo`; `Rotate`, `Flip` and
+`AutoOrient` keep them but reset the orientation to 1, because they store the pixels reoriented (`Rotate` turns the
+stored pixels, so call `AutoOrient` first to turn the image as it is displayed). `Strip()` drops ICC, EXIF and XMP.
+Their size is bounded by `ImageDecodeLimits.MaxExifProfileBytes` and `MaxXmpProfileBytes` (4 MiB each by default;
+larger metadata is ignored; a TIFF `Orientation` tag counts as the 26-byte EXIF profile it is exposed as). A JPEG segment holds at most 64 KiB, so larger EXIF or XMP is left out when encoding JPEG;
+TIFF output keeps only the orientation and XMP of an EXIF profile.
+
 ### Resize, Crop, Trim & Transform Images
 
-`RasterImage` has operations that each return a new image (keeping format, DPI and ICC profile
-unless the operation changes them), so they chain:
+`RasterImage` has operations that each return a new image (keeping format, DPI, ICC profile and EXIF/XMP
+metadata unless the operation changes them), so they chain:
 
 ```csharp
 using DocuNet.Core.Imaging;
@@ -201,7 +245,7 @@ RasterImage thumbnail = scan
     .Crop(0, 0, 1200, 900)                         // extract a 1200x900 region from (0, 0)
     .ResizeToFit(400, 400, ResizeFilter.Lanczos3)  // fit inside 400x400 (aspect kept, no upscaling by default)
     .Resample(150)                                 // rescale pixels to 150 DPI, keeping ~same physical size
-    .Strip();                                      // drop embedded metadata and ICC profile
+    .Strip();                                      // drop embedded ICC, EXIF and XMP metadata
 
 RasterImage half = photo.Resize(0.5, ResizeFilter.Bicubic);  // or Resize(width, height, filter)
 RasterImage tagged = photo.WithResolution(300);              // set 300 DPI metadata only, pixels untouched
@@ -366,7 +410,7 @@ using PdfDocument pdf = PdfDocument.OpenStreaming(file, PdfOpenOptions.Strict, m
 
 Streaming inputs are additionally capped at `Array.MaxLength` bytes (just under 2 GiB) regardless of `maxInputBytes`, so larger PDFs are rejected.
 
-Image and PDF codecs accept `ImageDecodeLimits` to tune bounds (`MaxInputBytes`, `MaxWidth`, `MaxHeight`, `MaxPixelBufferBytes`, `MaxTotalPixelBytes`, `MaxPages`, `MaxIccProfileBytes`). For multi-page TIFF and PDF, pixel limits are enforced **per page**, keeping peak memory bounded to one page at a time. The frames of a GIF are decoded together, so `MaxTotalPixelBytes` bounds all returned frames; use `DecodeOptions.PageCount` to decode fewer.
+Image and PDF codecs accept `ImageDecodeLimits` to tune bounds (`MaxInputBytes`, `MaxWidth`, `MaxHeight`, `MaxPixelBufferBytes`, `MaxTotalPixelBytes`, `MaxPages`, `MaxIccProfileBytes`, `MaxExifProfileBytes`, `MaxXmpProfileBytes`). For multi-page TIFF and PDF, pixel limits are enforced **per page**, keeping peak memory bounded to one page at a time. The frames of a GIF are decoded together, so `MaxTotalPixelBytes` bounds all returned frames; use `DecodeOptions.PageCount` to decode fewer.
 
 ### ICC Color Profiles
 

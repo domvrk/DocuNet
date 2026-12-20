@@ -26,7 +26,7 @@ public sealed partial class RasterImage
     /// bits); the padding bits at the end of each row of the result are zero.
     /// </para>
     /// <para>
-    /// The result keeps <see cref="Format"/>, <see cref="DpiX"/>, <see cref="DpiY"/> and the ICC profile, so its
+    /// The result keeps <see cref="Format"/>, <see cref="DpiX"/>, <see cref="DpiY"/> and the ICC, EXIF and XMP profiles, so its
     /// physical size in points changes with its pixel size (use <see cref="Resample(double, double, ResizeFilter)"/>
     /// to keep the physical size, up to pixel rounding, and change the resolution instead).
     /// </para>
@@ -47,7 +47,7 @@ public sealed partial class RasterImage
         ThrowIfBufferTooLarge(width, height, Format, nameof(width));
 
         byte[] pixels = RasterResizer.Resize(this, width, height, filter);
-        return new RasterImage(width, height, Format, pixels, DpiX, DpiY) { IccProfileData = IccProfileData };
+        return new RasterImage(width, height, Format, pixels, DpiX, DpiY) { IccProfileData = IccProfileData, ExifProfileData = ExifProfileData, XmpProfileData = XmpProfileData };
     }
 
     /// <summary>
@@ -78,7 +78,7 @@ public sealed partial class RasterImage
     /// The limiting side becomes exactly its maximum and the other side is rounded (at least 1 pixel). When
     /// <paramref name="allowUpscale"/> is false and the image already fits, a copy of it is returned unchanged (pixels
     /// copied, with the padding bits at the end of each <see cref="PixelFormat.Mono1"/> row zeroed; format, resolution
-    /// and ICC profile kept). Otherwise this works as
+    /// and ICC, EXIF and XMP profiles kept). Otherwise this works as
     /// <see cref="Resize(int, int, ResizeFilter)"/>.
     /// </remarks>
     /// <param name="maxWidth">The largest allowed width in pixels (greater than zero).</param>
@@ -123,7 +123,7 @@ public sealed partial class RasterImage
     /// (<paramref name="x"/>, <paramref name="y"/>), in a newly allocated image.
     /// </summary>
     /// <remarks>
-    /// The result keeps <see cref="Format"/>, <see cref="DpiX"/>, <see cref="DpiY"/> and the ICC profile. For
+    /// The result keeps <see cref="Format"/>, <see cref="DpiX"/>, <see cref="DpiY"/> and the ICC, EXIF and XMP profiles. For
     /// <see cref="PixelFormat.Mono1"/>, any <paramref name="x"/> works (not just multiples of 8), and the padding bits
     /// at the end of each row of the result are zero.
     /// </remarks>
@@ -144,7 +144,7 @@ public sealed partial class RasterImage
         ArgumentOutOfRangeException.ThrowIfGreaterThan(width, Width - x);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(height, Height - y);
 
-        var result = new RasterImage(width, height, Format, DpiX, DpiY) { IccProfileData = IccProfileData };
+        var result = new RasterImage(width, height, Format, DpiX, DpiY) { IccProfileData = IccProfileData, ExifProfileData = ExifProfileData, XmpProfileData = XmpProfileData };
         if (Format == PixelFormat.Mono1)
         {
             CropMono1(x, y, result);
@@ -208,7 +208,7 @@ public sealed partial class RasterImage
     /// <para>
     /// When every pixel matches (a uniform image), a copy of the whole image is returned rather than an empty one
     /// (with the padding bits at the end of each <see cref="PixelFormat.Mono1"/> row zeroed, as in a cropped result).
-    /// The result keeps <see cref="Format"/>, <see cref="DpiX"/>, <see cref="DpiY"/> and the ICC profile.
+    /// The result keeps <see cref="Format"/>, <see cref="DpiX"/>, <see cref="DpiY"/> and the ICC, EXIF and XMP profiles.
     /// </para>
     /// </remarks>
     /// <param name="fuzzPercent">The color tolerance, from 0 (exact) to 100 (anything matches).</param>
@@ -303,7 +303,7 @@ public sealed partial class RasterImage
     }
 
     /// <summary>
-    /// Returns a copy of this image (pixels and ICC profile included) with its resolution metadata set to
+    /// Returns a copy of this image (pixels and the ICC, EXIF and XMP profiles included) with its resolution metadata set to
     /// <paramref name="dpiX"/> x <paramref name="dpiY"/>, without changing any pixel. The physical size in points
     /// changes accordingly.
     /// </summary>
@@ -315,7 +315,7 @@ public sealed partial class RasterImage
     {
         Guard.ThrowIfNotFinitePositive(dpiX);
         Guard.ThrowIfNotFinitePositive(dpiY);
-        return new RasterImage(Width, Height, Format, CopyPixels(), dpiX, dpiY) { IccProfileData = IccProfileData };
+        return new RasterImage(Width, Height, Format, CopyPixels(), dpiX, dpiY) { IccProfileData = IccProfileData, ExifProfileData = ExifProfileData, XmpProfileData = XmpProfileData };
     }
 
     /// <summary>
@@ -337,7 +337,7 @@ public sealed partial class RasterImage
     /// the width is scaled by <c>dpiX / DpiX</c> and the height by <c>dpiY / DpiY</c> (rounded, at least 1 pixel),
     /// the pixels are resized with <paramref name="filter"/> as in
     /// <see cref="Resize(int, int, ResizeFilter)"/>, and the result's resolution is <paramref name="dpiX"/> x
-    /// <paramref name="dpiY"/>. The format and ICC profile are kept.
+    /// <paramref name="dpiY"/>. The format and the ICC, EXIF and XMP profiles are kept.
     /// </summary>
     /// <param name="dpiX">The new horizontal resolution (finite, greater than zero).</param>
     /// <param name="dpiY">The new vertical resolution (finite, greater than zero).</param>
@@ -382,12 +382,11 @@ public sealed partial class RasterImage
     }
 
     /// <summary>
-    /// Returns a copy of this image without embedded metadata or profiles. The only
-    /// such data a <see cref="RasterImage"/> carries is its ICC profile, so this currently equals
-    /// <see cref="WithoutIccProfile"/>; pixels, format and resolution are kept.
+    /// Returns a copy of this image without embedded metadata or profiles: the ICC, EXIF and XMP profiles are all
+    /// dropped (so <see cref="Orientation"/> becomes null); pixels, format and resolution are kept.
     /// </summary>
     /// <returns>The stripped copy.</returns>
-    public RasterImage Strip() => WithoutIccProfile();
+    public RasterImage Strip() => CopyWithMetadata(icc: null, exif: null, xmp: null);
 
     /// <summary>
     /// Converts this image to <paramref name="targetFormat"/>, optionally dithering when the target is
@@ -404,7 +403,7 @@ public sealed partial class RasterImage
     /// and solid black stays exact for any positive threshold (<c>monoThreshold &gt; 0</c>); at
     /// <c>monoThreshold == 0</c> a luminance of 0 already meets <c>&gt;= 0</c>, so black pixels that have not received
     /// negative error (such as the top-left one) threshold to white. The
-    /// padding bits at the end of each row are zero, and the ICC profile is kept only for a gray source.
+    /// padding bits at the end of each row are zero, the ICC profile is kept only for a gray source, and the EXIF and XMP profiles are kept.
     /// </remarks>
     /// <param name="targetFormat">The pixel format to convert to.</param>
     /// <param name="dither">The dithering mode (used only for a <see cref="PixelFormat.Mono1"/> target).</param>
@@ -427,11 +426,13 @@ public sealed partial class RasterImage
         return new RasterImage(Width, Height, PixelFormat.Mono1, RasterDither.FloydSteinberg(this, monoThreshold), DpiX, DpiY)
         {
             IccProfileData = IsSameColorFamily(Format, PixelFormat.Mono1) ? IccProfileData : null,
+            ExifProfileData = ExifProfileData,
+            XmpProfileData = XmpProfileData,
         };
     }
 
     /// <summary>
-    /// A copy of this image (pixels copied; format, resolution and ICC profile kept) whose <see cref="PixelFormat.Mono1"/>
+    /// A copy of this image (pixels copied; format, resolution and ICC, EXIF and XMP profiles kept) whose <see cref="PixelFormat.Mono1"/>
     /// row padding bits are zero, like every other transform result. This image's buffer is not modified.
     /// </summary>
     private RasterImage CopyImageWithZeroPadding()
@@ -447,7 +448,7 @@ public sealed partial class RasterImage
             }
         }
 
-        return new RasterImage(Width, Height, Format, pixels, DpiX, DpiY) { IccProfileData = IccProfileData };
+        return new RasterImage(Width, Height, Format, pixels, DpiX, DpiY) { IccProfileData = IccProfileData, ExifProfileData = ExifProfileData, XmpProfileData = XmpProfileData };
     }
 
     /// <summary><c>Max(1, Round(size * factor))</c> (halves away from zero), rejecting results beyond <see cref="int.MaxValue"/>.</summary>

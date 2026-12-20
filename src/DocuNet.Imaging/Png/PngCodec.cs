@@ -18,6 +18,13 @@ namespace DocuNet.Imaging.Png;
 /// Encoding writes the first page of a document losslessly in its native pixel format, with adaptive
 /// per-row filtering and the page DPI stored in <c>pHYs</c>.
 /// </para>
+/// <para>
+/// Metadata: an <c>eXIf</c> chunk (raw EXIF, whose <c>Orientation</c> becomes <see cref="Core.Imaging.RasterImage.Orientation"/>)
+/// and an <c>iTXt</c> chunk with the keyword <c>XML:com.adobe.xmp</c> (XMP, compressed or not) are decoded within
+/// <see cref="ImageDecodeLimits.MaxExifProfileBytes"/> and <see cref="ImageDecodeLimits.MaxXmpProfileBytes"/>, and
+/// written back (<c>eXIf</c> and an uncompressed <c>iTXt</c>, both before the image data) when the page carries them.
+/// <see cref="Identify"/> reports the orientation of an <c>eXIf</c> chunk that precedes the image data.
+/// </para>
 /// </remarks>
 public sealed class PngCodec : IFormatCodec
 {

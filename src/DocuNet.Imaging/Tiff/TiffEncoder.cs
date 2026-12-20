@@ -242,6 +242,7 @@ internal sealed class TiffEncoder
         }
 
         AddIccProfile(entries, image, grayChannels: samples == 1);
+        AddMetadata(entries, image);
         entries.Sort((a, b) => a.Tag.CompareTo(b.Tag));
         return entries;
     }
@@ -255,6 +256,24 @@ internal sealed class TiffEncoder
         if (ImageIO.ShouldWriteIccProfile(image, grayChannels))
         {
             entries.Add(IfdEntry.Undefined(TiffTags.InterColorProfile, image.IccProfile.ToArray()));
+        }
+    }
+
+    /// <summary>
+    /// Adds the <c>Orientation</c> tag (274) when the image's EXIF profile states a valid orientation (so a page that was
+    /// auto-oriented or rotated is written with orientation 1), and the <c>XMP</c> tag (700, BYTE) when it carries an XMP
+    /// packet. The rest of an EXIF profile is not written to TIFF. Callers sort the entries by tag afterwards.
+    /// </summary>
+    private static void AddMetadata(List<IfdEntry> entries, RasterImage image)
+    {
+        if (image.Orientation is { } orientation)
+        {
+            entries.Add(IfdEntry.Shorts(TiffTags.Orientation, (ushort)orientation));
+        }
+
+        if (image.HasXmpProfile)
+        {
+            entries.Add(IfdEntry.Bytes(TiffTags.Xmp, image.XmpProfile.ToArray()));
         }
     }
 
@@ -288,6 +307,7 @@ internal sealed class TiffEncoder
         }
 
         AddIccProfile(entries, mono, grayChannels: true);
+        AddMetadata(entries, mono);
         entries.Sort((a, b) => a.Tag.CompareTo(b.Tag));
         return entries;
     }
@@ -501,6 +521,9 @@ internal sealed class TiffEncoder
 
         /// <summary>An UNDEFINED (opaque byte) field such as an embedded ICC profile.</summary>
         public static IfdEntry Undefined(ushort tag, byte[] bytes) => new(tag, TiffTags.TypeUndefined, (uint)bytes.Length, bytes);
+
+        /// <summary>A BYTE field such as an XMP packet.</summary>
+        public static IfdEntry Bytes(ushort tag, byte[] bytes) => new(tag, TiffTags.TypeByte, (uint)bytes.Length, bytes);
 
         public static IfdEntry Longs(ushort tag, uint[] values)
         {

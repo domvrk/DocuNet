@@ -84,6 +84,15 @@ public sealed record DocumentInfo
     /// </summary>
     public PixelFormat? PixelFormat { get; }
 
+    /// <summary>
+    /// The EXIF orientation of the first page as stated in the file's headers (a JPEG <c>APP1</c> EXIF segment, a PNG
+    /// <c>eXIf</c> chunk before the image data, or a TIFF <c>Orientation</c> tag), or null when the file states none or
+    /// it is malformed. <see cref="Width"/> and <see cref="Height"/> are the stored size; for orientations 5 to 8
+    /// (<see cref="ExifOrientation.LeftTop"/> to <see cref="ExifOrientation.LeftBottom"/>) the image is displayed, and
+    /// <see cref="RasterImage.AutoOrient"/> stores it, with width and height swapped.
+    /// </summary>
+    public ExifOrientation? Orientation { get; init; }
+
     /// <summary>Describes a document whose first page is a vector page of the given size, at a nominal 72 DPI.</summary>
     /// <param name="format">The file format.</param>
     /// <param name="widthPoints">Width of the first page in points.</param>
@@ -115,7 +124,10 @@ public sealed record DocumentInfo
         }
 
         RasterImage image = page.RenderToRaster();
-        return new DocumentInfo(format, image.Width, image.Height, image.DpiX, image.DpiY, document.PageCount, image.Format);
+        return new DocumentInfo(format, image.Width, image.Height, image.DpiX, image.DpiY, document.PageCount, image.Format)
+        {
+            Orientation = image.Orientation,
+        };
     }
 
     private static int ToPixels(double points) => (int)Math.Clamp(Math.Round(points), 1, int.MaxValue);

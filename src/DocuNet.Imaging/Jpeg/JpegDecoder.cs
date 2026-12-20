@@ -11,6 +11,7 @@ namespace DocuNet.Imaging.Jpeg;
 /// <code>
 /// SOI  FFD8                 start of image
 /// APP0 FFE0 "JFIF"          density (DPI); APP14 "Adobe" tells RGB from YCbCr, and CMYK from YCCK
+/// APP1 FFE1 "Exif\0\0"       EXIF profile (a TIFF structure, with the Orientation tag); or "http://ns.adobe.com/xap/1.0/\0": XMP
 /// APP2 FFE2 "ICC_PROFILE"   embedded ICC profile, split over numbered chunks
 /// DQT  FFDB                 quantization tables (zigzag order, 8 or 16 bit)
 /// SOF0 FFC0 / SOF1 FFC1     frame: size, components with sampling factors and table ids (SOF2 FFC2: progressive)
@@ -46,6 +47,9 @@ internal sealed partial class JpegDecoder
     /// <summary>The identifier that starts an APP2 segment carrying an ICC profile chunk.</summary>
     internal static ReadOnlySpan<byte> IccChunkHeader => "ICC_PROFILE\0"u8;
 
+    /// <summary>The identifier that starts an APP1 segment carrying an XMP packet (the standard, non-extended one).</summary>
+    internal static ReadOnlySpan<byte> XmpHeader => "http://ns.adobe.com/xap/1.0/\0"u8;
+
     private readonly byte[] _data;
     private readonly ImageDecodeLimits _limits;
     private readonly ushort[]?[] _quantTables = new ushort[]?[4]; // zigzag order
@@ -64,6 +68,12 @@ internal sealed partial class JpegDecoder
     private string? _recovery;
     private bool _keepCmyk;
     private byte[]? _cmykSamples;
+
+    /// <summary>The first APP1 EXIF profile (without its identifier) within the limits, or null.</summary>
+    private byte[]? _exif;
+
+    /// <summary>The first APP1 XMP packet within the limits, or null.</summary>
+    private byte[]? _xmp;
 
     private JpegDecoder(byte[] data, ImageDecodeLimits limits, int? colorTransform, bool lenient)
     {
@@ -190,10 +200,10 @@ internal sealed partial class JpegDecoder
             }
 
             // An embedded profile describes the CMYK samples, so it is never attached to the converted RGB pixels.
-            return IccColorConverter.AttachSourceProfile(BuildRgbFromCmyk(_frame), _icc.Assemble(), IccColorSpace.Cmyk);
+            return AttachMetadata(IccColorConverter.AttachSourceProfile(BuildRgbFromCmyk(_frame), _icc.Assemble(), IccColorSpace.Cmyk));
         }
 
-        return ImageIO.AttachIccProfile(BuildImage(_frame), _icc.Assemble());
+        return AttachMetadata(ImageIO.AttachIccProfile(BuildImage(_frame), _icc.Assemble()));
     }
 
     /// <summary>
@@ -279,6 +289,9 @@ internal sealed partial class JpegDecoder
             case 0xE2:
                 _icc.Add(segment);
                 break;
+            case 0xE1:
+                ReadApp1(segment);
+                break;
             case 0xE0:
                 ReadJfif(segment);
                 break;
@@ -296,6 +309,46 @@ internal sealed partial class JpegDecoder
         }
 
         return pos;
+    }
+
+    /// <summary>Attaches the EXIF and XMP metadata read from the file to the freshly decoded (so owned) image.</summary>
+    private RasterImage AttachMetadata(RasterImage image) => image.WithMetadataSharingBuffer(_exif, _xmp);
+
+    /// <summary>
+    /// Keeps the first EXIF profile and the first XMP packet carried by <c>APP1</c> segments, each when within its
+    /// <see cref="ImageDecodeLimits"/> budget; other <c>APP1</c> segments (such as extended XMP) are ignored.
+    /// </summary>
+    private void ReadApp1(ReadOnlySpan<byte> segment)
+    {
+        if (TryGetExifPayload(segment, _limits.MaxExifProfileBytes, out ReadOnlySpan<byte> exif))
+        {
+            _exif ??= exif.ToArray();
+        }
+        else if (segment.StartsWith(XmpHeader))
+        {
+            ReadOnlySpan<byte> xmp = segment[XmpHeader.Length..];
+            if (_xmp is null && !xmp.IsEmpty && xmp.Length <= _limits.MaxXmpProfileBytes)
+            {
+                _xmp = xmp.ToArray();
+            }
+        }
+    }
+
+    /// <summary>
+    /// True when an <c>APP1</c> segment is an EXIF one (<c>"Exif\0\0"</c> followed by a non-empty payload of at most
+    /// <paramref name="maxBytes"/> bytes); <paramref name="payload"/> is then the raw TIFF structure.
+    /// </summary>
+    internal static bool TryGetExifPayload(ReadOnlySpan<byte> segment, int maxBytes, out ReadOnlySpan<byte> payload)
+    {
+        payload = default;
+        if (!segment.StartsWith(ExifMetadata.JpegIdentifier) || segment.Length == ExifMetadata.JpegIdentifier.Length
+            || segment.Length - ExifMetadata.JpegIdentifier.Length > maxBytes)
+        {
+            return false;
+        }
+
+        payload = segment[ExifMetadata.JpegIdentifier.Length..];
+        return true;
     }
 
     /// <summary>

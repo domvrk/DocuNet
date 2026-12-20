@@ -134,6 +134,38 @@ public sealed record ImageDecodeLimits
         }
     }
 
+    /// <summary>
+    /// Largest embedded EXIF profile kept, in bytes (after decompression); defaults to 4 MiB. A larger profile is ignored
+    /// (the image decodes without it, and so without an EXIF orientation), and nothing beyond this budget is ever
+    /// allocated for it. Zero ignores every EXIF profile.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">The value is negative.</exception>
+    public int MaxExifProfileBytes
+    {
+        get => _maxExifProfileBytes;
+        init
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            _maxExifProfileBytes = value;
+        }
+    }
+
+    /// <summary>
+    /// Largest embedded XMP packet kept, in bytes (after decompression); defaults to 4 MiB. A larger packet is ignored
+    /// (the image decodes without it), and nothing beyond this budget is ever allocated for it. Zero ignores every XMP
+    /// packet.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">The value is negative.</exception>
+    public int MaxXmpProfileBytes
+    {
+        get => _maxXmpProfileBytes;
+        init
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            _maxXmpProfileBytes = value;
+        }
+    }
+
     private readonly int _maxWidth = 65_535;
     private readonly int _maxHeight = 65_535;
     private readonly long _maxPixelBufferBytes = 128L * 1024 * 1024;
@@ -142,4 +174,6 @@ public sealed record ImageDecodeLimits
     private readonly long _maxInputBytes = 256L * 1024 * 1024;
     private readonly int _maxIccProfileBytes = 4 * 1024 * 1024;
     private readonly long _maxTotalIccProfileBytes = 16L * 1024 * 1024;
+    private readonly int _maxExifProfileBytes = 4 * 1024 * 1024;
+    private readonly int _maxXmpProfileBytes = 4 * 1024 * 1024;
 }

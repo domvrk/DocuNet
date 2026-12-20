@@ -712,6 +712,131 @@ public sealed class CodecRegistry
         await codec.EncodeAsync(rotated, output, encodeOptions ?? EncodeOptions.Default, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Mirrors every page of a document along <paramref name="mode"/> and writes it back in the same format it was read
+    /// in, as <see cref="Rotate"/> does for rotations.
+    /// </summary>
+    /// <remarks>
+    /// The pages are flipped with <see cref="Document.Flip(FlipMode)"/> and encoded by the codec registered for
+    /// <see cref="Document.SourceFormat"/>; lazily decoded pages are rendered and flipped one at a time.
+    /// </remarks>
+    /// <param name="input">The document to flip.</param>
+    /// <param name="output">Receives the flipped document. Must not be <paramref name="input"/>.</param>
+    /// <param name="mode">The mirror axis.</param>
+    /// <param name="decodeOptions">Decoder options (a page range keeps only those pages).</param>
+    /// <param name="encodeOptions">Encoder options.</param>
+    /// <exception cref="ArgumentException"><paramref name="input"/> and <paramref name="output"/> are the same stream, or <paramref name="output"/> is not writable.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="mode"/> is not a defined <see cref="FlipMode"/>.</exception>
+    /// <exception cref="NotSupportedException">The input format is not recognised, or its codec cannot encode.</exception>
+    public void Flip(
+        Stream input,
+        Stream output,
+        FlipMode mode,
+        DecodeOptions? decodeOptions = null,
+        EncodeOptions? encodeOptions = null)
+    {
+        CheckRotateArguments(input, output, RotationAngle.None);
+        FlipModeHelpers.ThrowIfUndefined(mode);
+        Reencode(input, output, doc => doc.Flip(mode), decodeOptions, encodeOptions);
+    }
+
+    /// <summary>Asynchronous counterpart of <see cref="Flip"/> (see <see cref="RotateAsync"/>).</summary>
+    /// <param name="input">The document to flip.</param>
+    /// <param name="output">Receives the flipped document. Must not be <paramref name="input"/>.</param>
+    /// <param name="mode">The mirror axis.</param>
+    /// <param name="decodeOptions">Decoder options.</param>
+    /// <param name="encodeOptions">Encoder options.</param>
+    /// <param name="cancellationToken">Cancels the operation.</param>
+    /// <exception cref="ArgumentException"><paramref name="input"/> and <paramref name="output"/> are the same stream, or <paramref name="output"/> is not writable.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="mode"/> is not a defined <see cref="FlipMode"/>.</exception>
+    /// <exception cref="NotSupportedException">The input format is not recognised, or its codec cannot encode.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public Task FlipAsync(
+        Stream input,
+        Stream output,
+        FlipMode mode,
+        DecodeOptions? decodeOptions = null,
+        EncodeOptions? encodeOptions = null,
+        CancellationToken cancellationToken = default)
+    {
+        CheckRotateArguments(input, output, RotationAngle.None);
+        FlipModeHelpers.ThrowIfUndefined(mode);
+        return ReencodeAsync(input, output, doc => doc.Flip(mode), decodeOptions, encodeOptions, cancellationToken);
+    }
+
+    /// <summary>
+    /// Stores every page of a document upright according to its EXIF orientation (see <see cref="Document.AutoOrient"/>)
+    /// and writes it back in the same format it was read in, with the orientation reset to 1, so that the output
+    /// displays the same in viewers that honor the orientation and in those that ignore it.
+    /// </summary>
+    /// <remarks>
+    /// The orientation comes from a JPEG <c>APP1</c> EXIF segment, a PNG <c>eXIf</c> chunk or a TIFF
+    /// <c>Orientation</c> tag; pages without one are re-encoded unchanged. Lazily decoded pages are rendered and
+    /// reoriented one at a time.
+    /// </remarks>
+    /// <param name="input">The document to reorient.</param>
+    /// <param name="output">Receives the upright document. Must not be <paramref name="input"/>.</param>
+    /// <param name="decodeOptions">Decoder options (a page range keeps only those pages).</param>
+    /// <param name="encodeOptions">Encoder options.</param>
+    /// <exception cref="ArgumentException"><paramref name="input"/> and <paramref name="output"/> are the same stream, or <paramref name="output"/> is not writable.</exception>
+    /// <exception cref="NotSupportedException">The input format is not recognised, or its codec cannot encode.</exception>
+    public void AutoOrient(
+        Stream input,
+        Stream output,
+        DecodeOptions? decodeOptions = null,
+        EncodeOptions? encodeOptions = null)
+    {
+        CheckRotateArguments(input, output, RotationAngle.None);
+        Reencode(input, output, doc => doc.AutoOrient(), decodeOptions, encodeOptions);
+    }
+
+    /// <summary>Asynchronous counterpart of <see cref="AutoOrient"/> (see <see cref="RotateAsync"/>).</summary>
+    /// <param name="input">The document to reorient.</param>
+    /// <param name="output">Receives the upright document. Must not be <paramref name="input"/>.</param>
+    /// <param name="decodeOptions">Decoder options.</param>
+    /// <param name="encodeOptions">Encoder options.</param>
+    /// <param name="cancellationToken">Cancels the operation.</param>
+    /// <exception cref="ArgumentException"><paramref name="input"/> and <paramref name="output"/> are the same stream, or <paramref name="output"/> is not writable.</exception>
+    /// <exception cref="NotSupportedException">The input format is not recognised, or its codec cannot encode.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public Task AutoOrientAsync(
+        Stream input,
+        Stream output,
+        DecodeOptions? decodeOptions = null,
+        EncodeOptions? encodeOptions = null,
+        CancellationToken cancellationToken = default)
+    {
+        CheckRotateArguments(input, output, RotationAngle.None);
+        return ReencodeAsync(input, output, doc => doc.AutoOrient(), decodeOptions, encodeOptions, cancellationToken);
+    }
+
+    /// <summary>Decodes <paramref name="input"/>, maps the document and encodes it in its source format.</summary>
+    private void Reencode(
+        Stream input, Stream output, Func<Document, Document> map, DecodeOptions? decodeOptions, EncodeOptions? encodeOptions)
+    {
+        // The source document owns the backing resource the mapped document's lazy pages read from: it stays open
+        // until the mapped document is fully encoded.
+        using Document doc = Decode(input, decodeOptions);
+        IFormatCodec codec = FindEncoder(doc.SourceFormat);
+        using Document mapped = map(doc);
+        codec.Encode(mapped, output, encodeOptions ?? EncodeOptions.Default);
+    }
+
+    private async Task ReencodeAsync(
+        Stream input,
+        Stream output,
+        Func<Document, Document> map,
+        DecodeOptions? decodeOptions,
+        EncodeOptions? encodeOptions,
+        CancellationToken cancellationToken)
+    {
+        using Document doc = await DecodeAsync(input, decodeOptions, cancellationToken).ConfigureAwait(false);
+        IFormatCodec codec = FindEncoder(doc.SourceFormat);
+        using Document mapped = map(doc);
+        cancellationToken.ThrowIfCancellationRequested();
+        await codec.EncodeAsync(mapped, output, encodeOptions ?? EncodeOptions.Default, cancellationToken).ConfigureAwait(false);
+    }
+
     private static void CheckRotateArguments(Stream input, Stream output, RotationAngle angle)
     {
         ArgumentNullException.ThrowIfNull(input);

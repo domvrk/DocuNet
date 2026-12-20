@@ -37,6 +37,14 @@ namespace DocuNet.Imaging.Jpeg;
 /// quantization tables (<see cref="EncodeOptions.Quality"/>, default 90). <c>Gray8</c> pages become single-component files;
 /// everything else is converted to YCbCr, with alpha composited onto white.
 /// </para>
+/// <para>
+/// Metadata: the first <c>APP1 "Exif\0\0"</c> segment (raw EXIF, whose <c>Orientation</c> becomes
+/// <see cref="Core.Imaging.RasterImage.Orientation"/>) and the first <c>APP1 "http://ns.adobe.com/xap/1.0/\0"</c>
+/// segment (XMP) are decoded within <see cref="ImageDecodeLimits.MaxExifProfileBytes"/> and
+/// <see cref="ImageDecodeLimits.MaxXmpProfileBytes"/>, and written back when the page carries them. One segment holds at
+/// most 65533 bytes, so a larger EXIF profile (over 65527 bytes) or XMP packet (over 65504 bytes) is left out when
+/// encoding. <see cref="Identify"/> reports the EXIF orientation without decoding pixels.
+/// </para>
 /// </remarks>
 public sealed class JpegCodec : IFormatCodec
 {

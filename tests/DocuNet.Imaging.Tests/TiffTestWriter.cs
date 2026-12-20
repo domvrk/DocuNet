@@ -7,7 +7,7 @@ internal sealed class TiffTestPage
 {
     public required IReadOnlyList<byte[]> Strips { get; init; }
 
-    /// <summary>Fields other than StripOffsets/StripByteCounts: (tag, type, values). Types: 3 = SHORT, 4 = LONG, 5 = RATIONAL (pairs).</summary>
+    /// <summary>Fields other than StripOffsets/StripByteCounts: (tag, type, values). Types: 1 = BYTE, 7 = UNDEFINED, 3 = SHORT, 4 = LONG, 5 = RATIONAL (pairs).</summary>
     public List<(ushort Tag, ushort Type, uint[] Values)> Fields { get; } = [];
 
     public TiffTestPage Field(ushort tag, ushort type, params uint[] values)
@@ -92,13 +92,17 @@ internal static class TiffTestWriter
     }
 
     private static int ByteLength((ushort Tag, ushort Type, uint[] Values) field) =>
-        field.Values.Length * (field.Type == 3 ? 2 : 4);
+        field.Values.Length * field.Type switch { 1 or 7 => 1, 3 => 2, _ => 4 };
 
     private static void WriteValues(EndianWriter w, (ushort Tag, ushort Type, uint[] Values) field)
     {
         foreach (uint v in field.Values)
         {
-            if (field.Type == 3)
+            if (field.Type is 1 or 7)
+            {
+                w.Bytes([(byte)v]);
+            }
+            else if (field.Type == 3)
             {
                 w.U16((ushort)v);
             }

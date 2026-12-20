@@ -24,6 +24,14 @@ namespace DocuNet.Imaging.Tiff;
 /// <see cref="TiffCompression.CcittGroup3"/> or <see cref="TiffCompression.CcittRle"/> every page is thresholded to
 /// 1 bit and written as a WhiteIsZero fax page in one strip.
 /// </para>
+/// <para>
+/// Metadata: the <c>Orientation</c> tag (274) of each page is exposed as a minimal EXIF profile (so
+/// <see cref="Core.Imaging.RasterImage.Orientation"/>, <see cref="Core.Imaging.RasterImage.AutoOrient"/> and
+/// <see cref="Core.Documents.DocumentInfo.Orientation"/> work as for JPEG and PNG), and the <c>XMP</c> tag (700) is
+/// kept within <see cref="ImageDecodeLimits.MaxXmpProfileBytes"/>, read only when the page is rendered. Encoding writes
+/// the page's EXIF orientation as tag 274 (1 after an auto-orientation or rotation) and its XMP packet as tag 700; other
+/// EXIF tags are not written to TIFF.
+/// </para>
 /// </remarks>
 public sealed class TiffCodec : IFormatCodec
 {

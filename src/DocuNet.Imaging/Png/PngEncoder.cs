@@ -38,6 +38,17 @@ internal static class PngEncoder
             WriteChunk(output, "iCCP"u8, BuildIccpChunk(image.IccProfile));
         }
 
+        // eXIf before the image data, so that header-only readers (Identify) see the orientation.
+        if (image.HasExifProfile)
+        {
+            WriteChunk(output, "eXIf"u8, image.ExifProfile);
+        }
+
+        if (image.HasXmpProfile)
+        {
+            WriteChunk(output, "iTXt"u8, BuildXmpChunk(image.XmpProfile));
+        }
+
         Span<byte> phys = stackalloc byte[9];
         BinaryPrimitives.WriteUInt32BigEndian(phys, DpiToPixelsPerMetre(image.DpiX));
         BinaryPrimitives.WriteUInt32BigEndian(phys[4..], DpiToPixelsPerMetre(image.DpiY));
@@ -61,6 +72,19 @@ internal static class PngEncoder
         byte[] body = new byte[name.Length + 2 + compressed.Length];
         name.CopyTo(body);
         compressed.CopyTo(body.AsSpan(name.Length + 2)); // the NUL separator and method byte 0 are already zero
+        return body;
+    }
+
+    /// <summary>
+    /// The uncompressed <c>iTXt</c> chunk body of an XMP packet: keyword <c>XML:com.adobe.xmp</c>, NUL, compression flag
+    /// 0, method 0, empty language tag and translated keyword (each NUL-terminated), then the packet.
+    /// </summary>
+    private static byte[] BuildXmpChunk(ReadOnlySpan<byte> xmp)
+    {
+        ReadOnlySpan<byte> keyword = PngDecoder.XmpKeyword;
+        byte[] body = new byte[keyword.Length + 5 + xmp.Length];
+        keyword.CopyTo(body);
+        xmp.CopyTo(body.AsSpan(keyword.Length + 5)); // the separators, flag and method bytes are already zero
         return body;
     }
 

@@ -202,6 +202,41 @@ Check("resize, crop, trim, density, strip, dither and lazy document transforms",
     Require(onePage.Pages[0].RenderToRaster().Width == 4 && onePage.Pages[1] == lazy.Pages[1], "Document.TransformPage");
 });
 
+Check("flip, EXIF/XMP round trip and auto-orientation", () =>
+{
+    RasterImage mirrored = rgb.Flip(FlipMode.Horizontal);
+    Require(mirrored.GetPixel(0, 0) == rgb.GetPixel(63, 0) && mirrored.Flip(FlipMode.Horizontal).ReadOnlyData.SequenceEqual(rgb.ReadOnlyData), "Flip(Horizontal)");
+    RasterImage monoFlip = rgb.ConvertTo(PixelFormat.Mono1).Crop(0, 0, 21, 9).Flip(FlipMode.Vertical);
+    Require(monoFlip.Width == 21 && (monoFlip.GetReadOnlyRowSpan(0)[^1] & 0x07) == 0, "Mono1 Flip(Vertical) padding");
+
+    byte[] xmp = "<x:xmpmeta xmlns:x='adobe:ns:meta/'/>"u8.ToArray();
+    RasterImage tagged = rgb.WithOrientation(ExifOrientation.RightTop).WithXmpProfile(xmp);
+    foreach (DocumentFormat format in new[] { DocumentFormat.Jpeg, DocumentFormat.Png, DocumentFormat.Tiff })
+    {
+        byte[] encoded = Encode(Document.FromRaster(tagged), format);
+        DocumentInfo info = registry.Identify(new MemoryStream(encoded));
+        Require(info.Orientation == ExifOrientation.RightTop, $"{format} Identify orientation {info.Orientation}");
+        using Document decoded = registry.Decode(new MemoryStream(encoded));
+        RasterImage page = decoded.Pages[0].RenderToRaster();
+        Require(page.Orientation == ExifOrientation.RightTop && page.XmpProfile.SequenceEqual(xmp), $"{format} EXIF/XMP round trip");
+
+        using var upright = new MemoryStream();
+        registry.AutoOrient(new MemoryStream(encoded), upright);
+        DocumentInfo uprightInfo = registry.Identify(new MemoryStream(upright.ToArray()));
+        Require(uprightInfo.Width == 48 && uprightInfo.Height == 64 && uprightInfo.Orientation == ExifOrientation.TopLeft, $"{format} AutoOrient gave {uprightInfo.Width}x{uprightInfo.Height} {uprightInfo.Orientation}");
+    }
+
+    RasterImage oriented = tagged.AutoOrient();
+    Require(oriented.Width == 48 && oriented.GetPixel(47, 0) == rgb.GetPixel(0, 0) && oriented.Orientation == ExifOrientation.TopLeft, "RasterImage.AutoOrient");
+    Require(!tagged.Strip().HasExifProfile && !tagged.Strip().HasXmpProfile, "strip kept EXIF/XMP");
+    Require(ExifMetadata.TryGetOrientation(ExifMetadata.Create(ExifOrientation.LeftBottom, bigEndian: true), out ExifOrientation parsed) && parsed == ExifOrientation.LeftBottom, "ExifMetadata big-endian");
+
+    using var flippedTiff = new MemoryStream();
+    registry.FlipAsync(new MemoryStream(Encode(Document.FromRaster(rgb), DocumentFormat.Tiff)), flippedTiff, FlipMode.Vertical).GetAwaiter().GetResult();
+    using Document flipped = registry.Decode(new MemoryStream(flippedTiff.ToArray()));
+    Require(flipped.Pages[0].RenderToRaster().ReadOnlyData.SequenceEqual(rgb.Flip(FlipMode.Vertical).ReadOnlyData), "registry FlipAsync");
+});
+
 byte[] generated = [];
 Check("PdfDocumentBuilder text, vector and image pages", () =>
 {

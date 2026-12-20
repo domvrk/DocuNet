@@ -10,7 +10,8 @@ internal sealed partial class JpegDecoder
 {
     /// <summary>
     /// Walks the marker segments up to the frame header (SOF0, SOF1 or SOF2) and returns the size and component count it
-    /// states, with the density of a preceding JFIF segment. Nothing after the frame header is looked at.
+    /// states, with the density of a preceding JFIF segment and the orientation of a preceding EXIF <c>APP1</c> segment.
+    /// Nothing after the frame header is looked at.
     /// </summary>
     /// <exception cref="ImageCodecException">The header is malformed, truncated, unsupported or over the limits.</exception>
     public static async ValueTask<DocumentInfo> IdentifyAsync(HeaderReader reader, ImageDecodeLimits limits)
@@ -23,6 +24,8 @@ internal sealed partial class JpegDecoder
 
         double dpiX = 72.0;
         double dpiY = 72.0;
+        ExifOrientation? orientation = null;
+        bool sawExif = false;
         while (true)
         {
             byte marker = await ReadMarkerAsync(reader).ConfigureAwait(false);
@@ -58,11 +61,21 @@ internal sealed partial class JpegDecoder
                     byte[] frame = await reader.ReadAsync(length).ConfigureAwait(false);
                     (int width, int height, Component[] components) = ParseFrameHeader(frame, limits);
                     PixelFormat format = components.Length == 1 ? PixelFormat.Gray8 : PixelFormat.Rgb24;
-                    return new DocumentInfo(DocumentFormat.Jpeg, width, height, dpiX, dpiY, pageCount: 1, format);
+                    return new DocumentInfo(DocumentFormat.Jpeg, width, height, dpiX, dpiY, pageCount: 1, format) { Orientation = orientation };
                 case >= 0xC3 and <= 0xCF when marker is not (0xC4 or 0xC8 or 0xCC):
                     throw UnsupportedProcess(marker);
                 case 0xE0:
                     ReadJfif(await reader.ReadAsync(length).ConfigureAwait(false), ref dpiX, ref dpiY);
+                    break;
+                case 0xE1 when !sawExif && length <= (long)ExifMetadata.JpegIdentifier.Length + limits.MaxExifProfileBytes:
+                    // Only the first EXIF segment counts, as when decoding; an XMP or other APP1 segment is looked at and dropped.
+                    byte[] app1 = await reader.ReadAsync(length).ConfigureAwait(false);
+                    if (TryGetExifPayload(app1, limits.MaxExifProfileBytes, out ReadOnlySpan<byte> exif))
+                    {
+                        sawExif = true;
+                        orientation = ExifMetadata.TryGetOrientation(exif, out ExifOrientation value) ? value : null;
+                    }
+
                     break;
                 default:
                     await reader.SkipAsync(length).ConfigureAwait(false);

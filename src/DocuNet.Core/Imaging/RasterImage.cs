@@ -131,7 +131,7 @@ public sealed partial class RasterImage
     /// image's buffer. For callers that own a freshly decoded image and discard it afterwards.
     /// </summary>
     internal RasterImage WithResolutionSharingBuffer(double dpiX, double dpiY) =>
-        new(Width, Height, Format, _pixels, dpiX, dpiY) { IccProfileData = IccProfileData };
+        new(Width, Height, Format, _pixels, dpiX, dpiY) { IccProfileData = IccProfileData, ExifProfileData = ExifProfileData, XmpProfileData = XmpProfileData };
 
     /// <summary>
     /// Returns a copy of this image (pixels included) that carries <paramref name="iccProfile"/> as its ICC profile.
@@ -140,10 +140,10 @@ public sealed partial class RasterImage
     /// matches the pixel format (RGB for <c>Rgb24</c>/<c>Rgba32</c>, gray for <c>Gray8</c>/<c>Mono1</c>).
     /// </summary>
     public RasterImage WithIccProfile(ReadOnlySpan<byte> iccProfile) =>
-        new(Width, Height, Format, CopyPixels(), DpiX, DpiY) { IccProfileData = iccProfile.IsEmpty ? null : iccProfile.ToArray() };
+        CopyWithMetadata(iccProfile.IsEmpty ? null : iccProfile.ToArray(), ExifProfileData, XmpProfileData);
 
-    /// <summary>Returns a copy of this image (pixels included) without an ICC profile.</summary>
-    public RasterImage WithoutIccProfile() => new(Width, Height, Format, CopyPixels(), DpiX, DpiY);
+    /// <summary>Returns a copy of this image (pixels included) without an ICC profile; the EXIF and XMP profiles are kept.</summary>
+    public RasterImage WithoutIccProfile() => CopyWithMetadata(icc: null, ExifProfileData, XmpProfileData);
 
     /// <summary>
     /// Returns an image sharing this image's pixel buffer that carries <paramref name="iccProfile"/>, taking ownership
@@ -151,7 +151,12 @@ public sealed partial class RasterImage
     /// own a freshly decoded image.
     /// </summary>
     internal RasterImage WithIccProfileSharingBuffer(byte[]? iccProfile) =>
-        new(Width, Height, Format, _pixels, DpiX, DpiY) { IccProfileData = iccProfile is { Length: > 0 } ? iccProfile : null };
+        new(Width, Height, Format, _pixels, DpiX, DpiY)
+        {
+            IccProfileData = iccProfile is { Length: > 0 } ? iccProfile : null,
+            ExifProfileData = ExifProfileData,
+            XmpProfileData = XmpProfileData,
+        };
 
     /// <summary>
     /// Returns <paramref name="target"/> carrying this image's ICC profile when the profile is valid there (same color
@@ -261,7 +266,7 @@ public sealed partial class RasterImage
     /// Returns a fresh copy if the format already matches so callers own the returned buffer.
     /// </summary>
     /// <remarks>
-    /// The ICC profile is kept when the target stays in the same color family (<c>Rgba32</c> ↔ <c>Rgb24</c>,
+    /// The EXIF and XMP profiles are always kept. The ICC profile is kept when the target stays in the same color family (<c>Rgba32</c> ↔ <c>Rgb24</c>,
     /// <c>Gray8</c> ↔ <c>Mono1</c>) and dropped when the conversion crosses families (RGB ↔ gray), because an RGB
     /// profile cannot describe gray pixels and vice versa. The conversion itself is not color managed.
     /// </remarks>
@@ -269,12 +274,14 @@ public sealed partial class RasterImage
     {
         if (Format == targetFormat)
         {
-            return new RasterImage(Width, Height, Format, CopyPixels(), DpiX, DpiY) { IccProfileData = IccProfileData };
+            return new RasterImage(Width, Height, Format, CopyPixels(), DpiX, DpiY) { IccProfileData = IccProfileData, ExifProfileData = ExifProfileData, XmpProfileData = XmpProfileData };
         }
 
         var result = new RasterImage(Width, Height, targetFormat, DpiX, DpiY)
         {
             IccProfileData = IsSameColorFamily(Format, targetFormat) ? IccProfileData : null,
+            ExifProfileData = ExifProfileData,
+            XmpProfileData = XmpProfileData,
         };
 
         for (int y = 0; y < Height; y++)
@@ -392,7 +399,10 @@ public sealed partial class RasterImage
     /// result always has a newly allocated pixel buffer (also for <see cref="RotationAngle.None"/>), so callers own it.
     /// </summary>
     /// <remarks>
-    /// The pixel format and ICC profile are kept. For <see cref="RotationAngle.Clockwise90"/> and
+    /// The pixel format and the ICC, EXIF and XMP profiles are kept, except that for a rotation other than
+    /// <see cref="RotationAngle.None"/> an EXIF <c>Orientation</c> other than <see cref="ExifOrientation.TopLeft"/> is reset
+    /// to it: the stored pixels are physically reoriented, so a viewer must not apply the old orientation on top (call
+    /// <see cref="AutoOrient"/> first to rotate the image as it is displayed). For <see cref="RotationAngle.Clockwise90"/> and
     /// <see cref="RotationAngle.Clockwise270"/> the width and height swap, and so do <see cref="DpiX"/> and
     /// <see cref="DpiY"/>, so the physical size in points is rotated too. A pixel at (x, y) moves to
     /// (<c>Height - 1 - y</c>, x) for 90°, (<c>Width - 1 - x</c>, <c>Height - 1 - y</c>) for 180° and
@@ -415,6 +425,8 @@ public sealed partial class RasterImage
             swap ? DpiX : DpiY)
         {
             IccProfileData = IccProfileData,
+            ExifProfileData = angle == RotationAngle.None ? ExifProfileData : ReorientedExifProfile(),
+            XmpProfileData = XmpProfileData,
         };
 
         if (Format == PixelFormat.Mono1)
@@ -511,19 +523,11 @@ public sealed partial class RasterImage
 
         if (angle == RotationAngle.Clockwise180)
         {
-            // Mirroring a row = reversing its bytes and the bits within each byte; that puts the source padding bits
-            // first, so the reversed row is then shifted left by the padding width (shifting zeros in at the end).
             for (int dy = 0; dy < Height; dy++)
             {
-                ReadOnlySpan<byte> srcRow = src.Slice((Height - 1 - dy) * Stride, Stride);
-                Span<byte> dstRow = dst.Slice(dy * Stride, Stride);
-                for (int i = 0; i < Stride; i++)
-                {
-                    int current = ReverseBits(srcRow[Stride - 1 - i]);
-                    int next = i + 1 < Stride ? ReverseBits(srcRow[Stride - 2 - i]) : 0;
-                    dstRow[i] = (byte)((current << padBits) | (next >> (8 - padBits)));
-                }
+                MirrorMono1Row(src.Slice((Height - 1 - dy) * Stride, Stride), dst.Slice(dy * Stride, Stride), padBits);
             }
+
             return;
         }
 

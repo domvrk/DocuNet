@@ -10,6 +10,8 @@ internal static class TiffTags
     public const ushort PhotometricInterpretation = 262;
     public const ushort FillOrder = 266;
     public const ushort StripOffsets = 273;
+    /// <summary>Orientation (274): how the stored rows and columns map onto the displayed image (EXIF values 1 to 8).</summary>
+    public const ushort Orientation = 274;
     public const ushort SamplesPerPixel = 277;
     public const ushort RowsPerStrip = 278;
     public const ushort StripByteCounts = 279;
@@ -24,6 +26,9 @@ internal static class TiffTags
     public const ushort ColorMap = 320;
     public const ushort TileWidth = 322;
     public const ushort ExtraSamples = 338;
+
+    /// <summary>XMP (700): an embedded XMP packet (XMP Specification Part 3), BYTE or UNDEFINED values.</summary>
+    public const ushort Xmp = 700;
 
     /// <summary>InterColorProfile: an embedded ICC profile (TIFF/EP, ICC.1 Annex B.5), UNDEFINED or BYTE values.</summary>
     public const ushort InterColorProfile = 34675;

@@ -14,6 +14,8 @@ namespace DocuNet.Imaging.Png;
 /// tRNS  transparency: one gray/RGB key, or alpha per palette entry
 /// pHYs  pixels per metre                                    (DPI)
 /// iCCP  profile name, compression method 0, zlib ICC profile (color management; before PLTE and IDAT)
+/// eXIf  raw EXIF profile (a TIFF structure, with the Orientation tag)
+/// iTXt  keyword "XML:com.adobe.xmp": the XMP packet (UTF-8, optionally zlib-compressed)
 /// IDAT  zlib stream of filtered scanlines (may be split over several chunks)
 /// IEND  end of file
 /// </code>
@@ -40,6 +42,8 @@ internal static class PngDecoder
     private const uint ChunkTrns = 0x74524E53; // "tRNS"
     private const uint ChunkPhys = 0x70485973; // "pHYs"
     private const uint ChunkIccp = 0x69434350; // "iCCP"
+    private const uint ChunkExif = 0x65584966; // "eXIf"
+    private const uint ChunkItxt = 0x69545874; // "iTXt"
     private const uint ChunkIdat = 0x49444154; // "IDAT"
     private const uint ChunkIend = 0x49454E44; // "IEND"
 
@@ -71,7 +75,8 @@ internal static class PngDecoder
         // The profile describes the source samples: gray for color types 0 and 4 even when alpha or a tRNS key expands
         // them to RGBA, RGB for color types 2, 3 and 6.
         bool sourceGray = state.Header is { ColorType: 0 or 4 };
-        return ImageIO.AttachIccProfile(DecodePixels(state, limits), state.IccProfile, sourceGray);
+        return ImageIO.AttachIccProfile(DecodePixels(state, limits), state.IccProfile, sourceGray)
+            .WithMetadataSharingBuffer(state.Exif, state.Xmp);
     }
 
     /// <summary>
@@ -104,6 +109,28 @@ internal static class PngDecoder
                 break;
             }
 
+            if (type == ChunkExif)
+            {
+                if (!state.ExifSeen)
+                {
+                    if (length <= (long)limits.MaxExifProfileBytes + ExifMetadata.JpegIdentifier.Length && length + 4L <= Array.MaxLength)
+                    {
+                        byte[] exifChunk = await reader.ReadAsync((int)length + 4).ConfigureAwait(false);
+                        if (CheckCrc(prefix.AsSpan(4), BinaryPrimitives.ReadUInt32BigEndian(exifChunk.AsSpan((int)length)), Crc32.Append(Crc32.Compute(prefix.AsSpan(4)), exifChunk.AsSpan(0, (int)length))))
+                        {
+                            ReadExif(exifChunk.AsSpan(0, (int)length), state, limits);
+                        }
+
+                        continue;
+                    }
+
+                    state.ExifSeen = true;
+                }
+
+                await reader.SkipAsync(length + 4L).ConfigureAwait(false);
+                continue;
+            }
+
             if (type is not (ChunkIhdr or ChunkPlte or ChunkTrns or ChunkPhys))
             {
                 if (type == ChunkIend)
@@ -132,7 +159,10 @@ internal static class PngDecoder
         PngHeader header = state.Header ?? throw new ImageCodecException("PNG: missing IHDR chunk");
         ValidatePaletteAndTransparency(header, state);
         return new DocumentInfo(
-            DocumentFormat.Png, header.Width, header.Height, state.DpiX, state.DpiY, pageCount: 1, ChooseFormat(header, state));
+            DocumentFormat.Png, header.Width, header.Height, state.DpiX, state.DpiY, pageCount: 1, ChooseFormat(header, state))
+        {
+            Orientation = state.Exif is { } exif && ExifMetadata.TryGetOrientation(exif, out ExifOrientation orientation) ? orientation : null,
+        };
     }
 
     /// <summary>Checks and applies one <c>IHDR</c>, <c>PLTE</c>, <c>tRNS</c> or <c>pHYs</c> chunk while identifying.</summary>
@@ -240,6 +270,12 @@ internal static class PngDecoder
                     break;
                 case ChunkIccp:
                     ReadIccProfile(data.AsMemory(pos - 4 - (int)length, (int)length), state, limits);
+                    break;
+                case ChunkExif:
+                    ReadExif(body, state, limits);
+                    break;
+                case ChunkItxt:
+                    ReadXmp(data.AsMemory(pos - 4 - (int)length, (int)length), state, limits);
                     break;
                 case ChunkIdat:
                     state.CompressedData.Write(body);
@@ -423,6 +459,74 @@ internal static class PngDecoder
         }
 
         state.IccProfile = ImageIO.TryInflateBounded(body[(nul + 2)..], limits.MaxIccProfileBytes);
+    }
+
+    /// <summary>
+    /// Keeps the first <c>eXIf</c> chunk's EXIF profile when it is not empty and within
+    /// <see cref="ImageDecodeLimits.MaxExifProfileBytes"/> (later ones are ignored). A leading JPEG <c>"Exif\0\0"</c>
+    /// identifier, which some writers wrongly include, is dropped.
+    /// </summary>
+    private static void ReadExif(ReadOnlySpan<byte> body, PngState state, ImageDecodeLimits limits)
+    {
+        if (state.ExifSeen)
+        {
+            return;
+        }
+
+        state.ExifSeen = true;
+        ReadOnlySpan<byte> exif = ExifMetadata.SkipJpegIdentifier(body);
+        if (!exif.IsEmpty && exif.Length <= limits.MaxExifProfileBytes)
+        {
+            state.Exif = exif.ToArray();
+        }
+    }
+
+    /// <summary>The <c>iTXt</c> keyword under which XMP packets are stored.</summary>
+    internal static ReadOnlySpan<byte> XmpKeyword => "XML:com.adobe.xmp"u8;
+
+    /// <summary>
+    /// Keeps the XMP packet of the first well-formed <c>iTXt</c> chunk with the keyword <c>XML:com.adobe.xmp</c>
+    /// (keyword, NUL, compression flag, compression method, language tag, NUL, translated keyword, NUL, text), inflating
+    /// it when compressed, as long as it is within <see cref="ImageDecodeLimits.MaxXmpProfileBytes"/>; anything
+    /// malformed or over the limit is ignored.
+    /// </summary>
+    private static void ReadXmp(ReadOnlyMemory<byte> body, PngState state, ImageDecodeLimits limits)
+    {
+        ReadOnlySpan<byte> span = body.Span;
+        if (state.Xmp is not null || !span.StartsWith(XmpKeyword) || span.Length < XmpKeyword.Length + 5 || span[XmpKeyword.Length] != 0)
+        {
+            return;
+        }
+
+        int flagPos = XmpKeyword.Length + 1;
+        byte compressed = span[flagPos];
+        byte method = span[flagPos + 1];
+        int languageEnd = span[(flagPos + 2)..].IndexOf((byte)0);
+        if (languageEnd < 0)
+        {
+            return;
+        }
+
+        int translatedStart = flagPos + 2 + languageEnd + 1;
+        int translatedEnd = span[translatedStart..].IndexOf((byte)0);
+        if (translatedEnd < 0)
+        {
+            return;
+        }
+
+        int textStart = translatedStart + translatedEnd + 1;
+        ReadOnlyMemory<byte> text = body[textStart..];
+        if (compressed == 0)
+        {
+            if (!text.IsEmpty && text.Length <= limits.MaxXmpProfileBytes)
+            {
+                state.Xmp = text.ToArray();
+            }
+        }
+        else if (compressed == 1 && method == 0)
+        {
+            state.Xmp = ImageIO.TryInflateBounded(text, limits.MaxXmpProfileBytes);
+        }
     }
 
     /// <summary>
@@ -640,6 +744,15 @@ internal static class PngDecoder
 
         /// <summary>True once an <c>iCCP</c> chunk was seen (later ones are ignored).</summary>
         public bool IccChunkSeen { get; set; }
+
+        /// <summary>The <c>eXIf</c> EXIF profile, or null when absent or over budget.</summary>
+        public byte[]? Exif { get; set; }
+
+        /// <summary>True once an intact <c>eXIf</c> chunk was seen (later ones are ignored).</summary>
+        public bool ExifSeen { get; set; }
+
+        /// <summary>The XMP packet of an <c>iTXt</c> chunk, or null when absent, malformed or over budget.</summary>
+        public byte[]? Xmp { get; set; }
 
         /// <summary>The once-only ancillary/palette chunk types seen so far.</summary>
         public HashSet<uint> SeenChunks { get; } = [];

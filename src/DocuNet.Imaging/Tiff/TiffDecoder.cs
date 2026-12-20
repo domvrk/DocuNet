@@ -134,7 +134,10 @@ internal sealed class TiffDecoder : IDisposable
         PageLayout layout = PageLayout.Read(decoder, ifd);
         CheckCompression(layout.Compression);
         (double dpiX, double dpiY) = decoder.ReadResolution(ifd);
-        return new DocumentInfo(DocumentFormat.Tiff, layout.Width, layout.Height, dpiX, dpiY, ifdOffsets.Count, layout.OutputFormat);
+        return new DocumentInfo(DocumentFormat.Tiff, layout.Width, layout.Height, dpiX, dpiY, ifdOffsets.Count, layout.OutputFormat)
+        {
+            Orientation = decoder.ReadOrientation(ifd),
+        };
     }
 
     /// <summary>Checks the byte-order mark and creates a decoder owning <paramref name="source"/>, which is disposed on failure.</summary>
@@ -238,10 +241,11 @@ internal sealed class TiffDecoder : IDisposable
             }
 
             PageInfo info = ReadPageInfo(ifd, layout, pixelBytes);
-            pages.Add(DocumentPage.FromVector(
+            pages.Add(DocumentPage.FromOrientedVector(
                 layout.Width * 72.0 / info.DpiX,
                 layout.Height * 72.0 / info.DpiY,
-                _ => RenderPage(info)));
+                _ => RenderPage(info),
+                info.Orientation));
         }
 
         return pages;
@@ -304,7 +308,11 @@ internal sealed class TiffDecoder : IDisposable
         }
 
         (double dpiX, double dpiY) = ReadResolution(ifd);
-        return new PageInfo(page, offsets, byteCounts, colorMap, dpiX, dpiY, ReadIccProfile(ifd), pixelBytes);
+        return new PageInfo(page, offsets, byteCounts, colorMap, dpiX, dpiY, ReadIccProfile(ifd), pixelBytes)
+        {
+            Orientation = ReadOrientation(ifd),
+            Xmp = FindXmp(ifd),
+        };
     }
 
     /// <summary>
@@ -465,7 +473,57 @@ internal sealed class TiffDecoder : IDisposable
             new PixelConverter(page, planes, info.ColorMap, image).Convert();
         }
 
-        return ImageIO.AttachIccProfile(image, info.IccProfile, sourceGray: page.Photometric is 0 or 1);
+        // The Orientation tag is exposed as a minimal EXIF profile (in the file's byte order), so that RasterImage.Orientation
+        // and AutoOrient work as for JPEG and PNG; the XMP packet is read only now, so pages hold no metadata until rendered.
+        return ImageIO.AttachIccProfile(image, info.IccProfile, sourceGray: page.Photometric is 0 or 1)
+            .WithMetadataSharingBuffer(
+                info.Orientation is { } orientation ? ExifMetadata.Create(orientation, _bigEndian) : null,
+                ReadXmp(info.Xmp));
+    }
+
+    /// <summary>
+    /// Reads the <c>Orientation</c> tag (274) of a page, or null when it is absent, not a single integer, lies outside the
+    /// file or holds a value other than 1 to 8: the tag is optional metadata, so a malformed one never fails the page.
+    /// Also null when <see cref="ImageDecodeLimits.MaxExifProfileBytes"/> is below the size of the minimal EXIF profile
+    /// the orientation is exposed as, so TIFF honors that budget as JPEG and PNG do.
+    /// </summary>
+    private ExifOrientation? ReadOrientation(Dictionary<ushort, Entry> ifd)
+    {
+        if (_limits.MaxExifProfileBytes < ExifMetadata.MinimalProfileLength
+            || !ifd.TryGetValue(TiffTags.Orientation, out Entry entry)
+            || entry.Type is not (TiffTags.TypeByte or TiffTags.TypeShort or TiffTags.TypeLong)
+            || entry.Count != 1 || entry.Offset < 0 || entry.Offset + TiffTags.TypeSize(entry.Type) > _source.Length)
+        {
+            return null;
+        }
+
+        uint value = ReadValue(entry, 0);
+        return value is >= 1 and <= 8 ? (ExifOrientation)value : null;
+    }
+
+    /// <summary>
+    /// Finds the <c>XMP</c> tag (700, BYTE or UNDEFINED) of a page; null when absent, of another type, empty, outside the
+    /// file or over <see cref="ImageDecodeLimits.MaxXmpProfileBytes"/> (nothing is allocated for it here).
+    /// </summary>
+    private Entry? FindXmp(Dictionary<ushort, Entry> ifd) =>
+        ifd.TryGetValue(TiffTags.Xmp, out Entry entry)
+        && entry.Type is TiffTags.TypeUndefined or TiffTags.TypeByte
+        && entry.Count != 0 && entry.Count <= _limits.MaxXmpProfileBytes && entry.Count <= (uint)Array.MaxLength
+        && entry.Offset >= 0 && entry.Offset + entry.ByteLength <= _source.Length
+            ? entry
+            : null;
+
+    /// <summary>Reads an XMP packet located by <see cref="FindXmp"/>.</summary>
+    private byte[]? ReadXmp(Entry? xmp)
+    {
+        if (xmp is not { } entry)
+        {
+            return null;
+        }
+
+        byte[] bytes = new byte[(int)entry.ByteLength];
+        _source.Read(entry.Offset, bytes);
+        return bytes;
     }
 
     /// <summary>
@@ -946,7 +1004,14 @@ internal sealed class TiffDecoder : IDisposable
     /// <param name="IccProfile">The embedded ICC profile, or null.</param>
     /// <param name="PixelBytes">The size of the output pixel buffer (already charged against the budgets).</param>
     private sealed record PageInfo(
-        PageLayout Layout, Entry Offsets, Entry? ByteCounts, ushort[]? ColorMap, double DpiX, double DpiY, byte[]? IccProfile, int PixelBytes);
+        PageLayout Layout, Entry Offsets, Entry? ByteCounts, ushort[]? ColorMap, double DpiX, double DpiY, byte[]? IccProfile, int PixelBytes)
+    {
+        /// <summary>The <c>Orientation</c> tag, or null when absent or invalid.</summary>
+        public ExifOrientation? Orientation { get; init; }
+
+        /// <summary>The location of the XMP packet (read when the page is rendered), or null.</summary>
+        public Entry? Xmp { get; init; }
+    }
 
     /// <summary>The image structure described by one IFD.</summary>
     private sealed class PageLayout
