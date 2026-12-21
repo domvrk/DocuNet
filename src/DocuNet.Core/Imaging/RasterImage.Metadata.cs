@@ -56,11 +56,34 @@ public sealed partial class RasterImage
     /// </summary>
     /// <param name="exif">The raw EXIF profile.</param>
     /// <returns>The copy carrying the profile.</returns>
+    /// <remarks>
+    /// Preferred over <see cref="WithExifProfile(Imaging.ExifProfile)"/> for ambiguous arguments such as
+    /// <c>default</c> or <c>null</c>, which therefore remove the EXIF profile.
+    /// </remarks>
+    [System.Runtime.CompilerServices.OverloadResolutionPriority(1)]
     public RasterImage WithExifProfile(ReadOnlySpan<byte> exif)
     {
         ReadOnlySpan<byte> tiff = ExifMetadata.SkipJpegIdentifier(exif);
         return CopyWithMetadata(IccProfileData, tiff.IsEmpty ? null : tiff.ToArray(), XmpProfileData);
     }
+
+    /// <summary>
+    /// Returns a copy of this image (pixels included) carrying <paramref name="profile"/> serialized as its EXIF profile.
+    /// </summary>
+    /// <param name="profile">The typed EXIF profile.</param>
+    /// <returns>The copy carrying the serialized EXIF profile.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="profile"/> is null.</exception>
+    public RasterImage WithExifProfile(ExifProfile profile)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        return CopyWithMetadata(IccProfileData, profile.ToByteArray(), XmpProfileData);
+    }
+
+    /// <summary>
+    /// Parses this image's embedded EXIF bytes into a typed <see cref="ExifProfile"/>. Returns false when the image has
+    /// no EXIF profile or its header/IFD0 is malformed.
+    /// </summary>
+    public bool TryGetExifProfile(out ExifProfile? profile) => Imaging.ExifProfile.TryParse(ExifProfile, out profile);
 
     /// <summary>Returns a copy of this image (pixels included) without an EXIF profile.</summary>
     public RasterImage WithoutExifProfile() => CopyWithMetadata(IccProfileData, exif: null, XmpProfileData);

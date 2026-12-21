@@ -225,6 +225,29 @@ RasterImage tagged = photo
 bool ok = ExifMetadata.TryGetOrientation(exifBytes, out ExifOrientation orientation); // never throws
 ```
 
+`ExifProfile` reads and writes typed EXIF tags in IFD0, the Exif SubIFD and the GPS SubIFD (all twelve TIFF data
+types, scalar or array, little- or big-endian). `TryParse` never throws: it rejects a bad header or a truncated IFD0
+(including a missing next-IFD pointer) and skips individual entries with unknown types, a zero count, out-of-range
+offsets or duplicate tags, as well as sub-IFD pointers that loop back. Values are copied in and out, so callers cannot
+mutate a profile through an array. `ToByteArray()` writes a canonical, word-aligned TIFF structure (ASCII values as
+UTF-8 with one NUL; read back as UTF-8, or Latin-1 when not valid UTF-8). IFD1 thumbnails and the Interoperability IFD
+are not kept.
+
+```csharp
+var exif = new ExifProfile(bigEndian: false)
+    .SetString(ExifTag.Make, "Acme")
+    .SetUInt16(ExifTag.Orientation, (ushort)ExifOrientation.RightTop)
+    .SetRational(ExifTag.ExposureTime, new ExifRational(1, 250))
+    .SetGpsCoordinates(39.7392, -104.9903);                     // N/S + E/W refs, D/M/S rationals, GPSVersionID
+RasterImage withExif = photo.WithExifProfile(exif);              // serialized into RasterImage.ExifProfile
+
+if (withExif.TryGetExifProfile(out ExifProfile? parsed)          // or ExifProfile.TryParse(bytes, out ...)
+    && parsed!.TryGetGpsCoordinates(out double lat, out double lon))
+{
+    Console.WriteLine($"{lat}, {lon}");
+}
+```
+
 EXIF and XMP survive `Resize`, `Crop`, `Trim`, `EntropyCrop`, `Pad`, `PadBorders`, `Skew`, `Transform`, `WithResolution`, `Resample` and `ConvertTo`; `Rotate`, `Deskew` (when it rotates), `Flip` and
 `AutoOrient` keep them but reset the orientation to 1, because they store the pixels reoriented (`Rotate` turns the
 stored pixels, so call `AutoOrient` first to turn the image as it is displayed). `Strip()` drops ICC, EXIF and XMP.

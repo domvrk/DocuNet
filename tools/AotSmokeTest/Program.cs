@@ -284,6 +284,35 @@ Check("flip, EXIF/XMP round trip and auto-orientation", () =>
     Require(flipped.Pages[0].RenderToRaster().ReadOnlyData.SequenceEqual(rgb.Flip(FlipMode.Vertical).ReadOnlyData), "registry FlipAsync");
 });
 
+Check("typed ExifProfile round trip and GPS", () =>
+{
+    foreach (bool bigEndian in new[] { false, true })
+    {
+        ExifProfile profile = new ExifProfile(bigEndian)
+            .SetString(ExifTag.Make, "DocuNet")
+            .SetUInt16(ExifTag.Orientation, (ushort)ExifOrientation.RightTop)
+            .SetRational(ExifTag.ExposureTime, new ExifRational(1, 250))
+            .SetSignedRational(ExifTag.ExposureBiasValue, new ExifSignedRational(-1, 3))
+            .SetValue(ExifIfd.ExifSubIfd, 0xC000, ExifDataType.Double, new[] { 1.5, -2.25 })
+            .SetGpsCoordinates(-33.8568, 151.2153);
+        byte[] raw = profile.ToByteArray();
+        Require(ExifProfile.TryParse(raw, out ExifProfile? parsed) && parsed!.Count == profile.Count && parsed.BigEndian == bigEndian, "ExifProfile parse");
+        Require(parsed!.TryGetString(ExifTag.Make, out string? make) && make == "DocuNet", "ExifProfile Make");
+        Require(parsed.TryGetValue(ExifIfd.ExifSubIfd, 0xC000, out ExifEntry? doubles) && doubles!.Value is double[] { Length: 2 } d && Math.Abs(d[1] + 2.25) < 1e-12, "ExifProfile double[]");
+        Require(parsed.TryGetGpsCoordinates(out double lat, out double lon) && Math.Abs(lat + 33.8568) < 1e-6 && Math.Abs(lon - 151.2153) < 1e-6, $"ExifProfile GPS {lat}, {lon}");
+        Require(parsed.ToByteArray().SequenceEqual(raw), "ExifProfile canonical bytes");
+
+        foreach (DocumentFormat format in new[] { DocumentFormat.Jpeg, DocumentFormat.Png })
+        {
+            using Document decoded = registry.Decode(new MemoryStream(Encode(Document.FromRaster(rgb.WithExifProfile(profile)), format)));
+            RasterImage page = decoded.Pages[0].RenderToRaster();
+            Require(page.TryGetExifProfile(out ExifProfile? fromCodec) && fromCodec!.TryGetGpsCoordinates(out double cLat, out _) && Math.Abs(cLat + 33.8568) < 1e-6, $"{format} typed EXIF");
+        }
+    }
+
+    Require(!ExifProfile.TryParse("II\x2A\x00\x08\x00\x00\x00\x00\x00"u8, out _), "ExifProfile accepted a truncated next-IFD pointer");
+});
+
 Check("XMP orientation removal, single-pass transpose and GIF frames overhanging the screen", () =>
 {
     byte[] xmp = "<x:xmpmeta><rdf:Description tiff:Orientation=\"5\" tiff:Make=\"Docu\"/></x:xmpmeta>"u8.ToArray();
