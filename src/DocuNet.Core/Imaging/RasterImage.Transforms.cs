@@ -203,7 +203,10 @@ public sealed partial class RasterImage
     /// <c>sqrt((dR² + dG² + dB²) / (3 × 255²))</c> for <c>Rgb24</c>, and <c>|dGray| / 255</c> for <c>Gray8</c> and
     /// <c>Mono1</c>, where each d is the difference of 8-bit channel values. For <c>Rgba32</c>, any two fully
     /// transparent pixels (<c>A == 0</c>) always match regardless of their hidden RGB values. With a fuzz of 0 only
-    /// exact matches (and fully transparent pairs) count.
+    /// exact matches (and fully transparent pairs) count. The other formats follow the same rule with their own channels:
+    /// <c>Bgra32</c>/<c>Bgr24</c> as <c>Rgba32</c>/<c>Rgb24</c>, <c>GrayAlpha16</c> over gray and alpha, and the 16-bit
+    /// formats with 16-bit differences over <c>65535²</c> (the default background is then read at full precision with
+    /// <see cref="GetPixel64"/>, and a given 8-bit color is widened by × 257).
     /// </para>
     /// <para>
     /// When every pixel matches (a uniform image), a copy of the whole image is returned rather than an empty one
@@ -222,7 +225,7 @@ public sealed partial class RasterImage
             throw new ArgumentOutOfRangeException(nameof(fuzzPercent), fuzzPercent, "The fuzz must be a finite percentage from 0 to 100.");
         }
 
-        var matcher = new TrimMatcher(Format, backgroundColor ?? GetPixel(0, 0), fuzzPercent);
+        var matcher = new TrimMatcher(Format, backgroundColor is { } color ? Rgba64Color.FromRgbaColor(color) : GetPixel64(0, 0), fuzzPercent);
 
         int top = 0;
         while (top < Height && RowMatches(matcher, top))
@@ -502,45 +505,46 @@ public sealed partial class RasterImage
         }
     }
 
-    /// <summary>Compares pixels in an image's native format with a background color, within a fuzz tolerance.</summary>
+    /// <summary>
+    /// Compares pixels in an image's native format with a background color, within a fuzz tolerance measured on the
+    /// format's own channel scale (8 or 16 bits); gray formats compare the gray level (and alpha), and any two fully
+    /// transparent pixels match.
+    /// </summary>
     private readonly struct TrimMatcher
     {
         private readonly PixelFormat _format;
-        private readonly byte _r;
-        private readonly byte _g;
-        private readonly byte _b;
-        private readonly byte _a;
+        private readonly int _r;
+        private readonly int _g;
+        private readonly int _b;
+        private readonly int _a;
 
-        /// <summary>The largest matching sum of squared 8-bit channel differences.</summary>
+        /// <summary>The largest matching sum of squared channel differences.</summary>
         private readonly double _limit;
 
-        public TrimMatcher(PixelFormat format, RgbaColor background, double fuzzPercent)
+        public TrimMatcher(PixelFormat format, Rgba64Color background, double fuzzPercent)
         {
             _format = format;
-            _r = background.R;
-            _g = background.G;
-            _b = background.B;
-            _a = background.A;
-            int channels = 4;
-            switch (format)
+            bool wide = format.Is16Bit();
+            RgbaColor narrow = background.ToRgbaColor();
+            _r = wide ? background.R : narrow.R;
+            _g = wide ? background.G : narrow.G;
+            _b = wide ? background.B : narrow.B;
+            _a = wide ? background.A : narrow.A;
+            if (format.IsGrayFamily())
             {
-                case PixelFormat.Rgb24:
-                    channels = 3;
-                    break;
-                case PixelFormat.Gray8:
-                    channels = 1;
-                    _g = background.ToGray8();
-                    break;
-                case PixelFormat.Mono1:
-                    channels = 1;
-                    _g = background.ToGray8() >= 128 ? (byte)255 : (byte)0;
-                    break;
+                _g = format switch
+                {
+                    PixelFormat.Mono1 => narrow.ToGray8() >= 128 ? 255 : 0,
+                    PixelFormat.Gray16 => background.ToGray16(),
+                    _ => narrow.ToGray8(),
+                };
             }
 
-            // fuzz/100 >= sqrt(sum / (channels * 255²))  <=>  sum <= (fuzz/100)² * channels * 255². A relative slack
+            // fuzz/100 >= sqrt(sum / (channels * max²))  <=>  sum <= (fuzz/100)² * channels * max². A relative slack
             // absorbs the rounding of fuzz/100, so a tolerance that is exactly met still matches.
+            double max = wide ? 65535.0 : 255.0;
             double fraction = fuzzPercent / 100.0;
-            _limit = fraction * fraction * channels * 255.0 * 255.0 * (1 + 1e-12);
+            _limit = fraction * fraction * format.GetChannelCount() * max * max * (1 + 1e-12);
         }
 
         public bool Matches(ReadOnlySpan<byte> row, int x)
@@ -568,9 +572,48 @@ public sealed partial class RasterImage
                 case PixelFormat.Gray8:
                     sum = Square(row[x] - _g);
                     break;
-                default:
+                case PixelFormat.Mono1:
                     sum = Square((((row[x >> 3] >> (7 - (x & 7))) & 1) != 0 ? 255 : 0) - _g);
                     break;
+                case PixelFormat.Gray16:
+                    sum = Square(PixelAccess.ReadU16(row, x * 2) - _g);
+                    break;
+                case PixelFormat.GrayAlpha16:
+                {
+                    int gray = row[x * 2];
+                    int alpha = row[(x * 2) + 1];
+                    if (_a == 0 && alpha == 0)
+                    {
+                        return true;
+                    }
+
+                    sum = Square(gray - _g) + Square(alpha - _a);
+                    break;
+                }
+                case PixelFormat.Rgb48:
+                case PixelFormat.Rgba64:
+                {
+                    Rgba64Color c = PixelAccess.Read64(row, _format, x);
+                    if (_format == PixelFormat.Rgba64 && _a == 0 && c.A == 0)
+                    {
+                        return true;
+                    }
+
+                    sum = Square(c.R - _r) + Square(c.G - _g) + Square(c.B - _b) + (_format == PixelFormat.Rgba64 ? Square(c.A - _a) : 0);
+                    break;
+                }
+                default:
+                {
+                    // Bgra32, Bgr24: compared in R, G, B, A order.
+                    RgbaColor c = PixelAccess.Read(row, _format, x);
+                    if (_format == PixelFormat.Bgra32 && _a == 0 && c.A == 0)
+                    {
+                        return true;
+                    }
+
+                    sum = Square(c.R - _r) + Square(c.G - _g) + Square(c.B - _b) + (_format == PixelFormat.Bgra32 ? Square(c.A - _a) : 0);
+                    break;
+                }
             }
 
             return sum <= _limit;

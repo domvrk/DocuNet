@@ -201,11 +201,24 @@ internal sealed class TiffEncoder
             return BuildCcittPage(image, pageIndex, pageCount, strips);
         }
 
+        // BGR has no TIFF photometric interpretation: swap to RGB (lossless). The file is little-endian, as are the
+        // 16-bit RasterImage formats, so their rows are stored as they are.
+        image = image.Format switch
+        {
+            PixelFormat.Bgra32 => image.ConvertTo(PixelFormat.Rgba32),
+            PixelFormat.Bgr24 => image.ConvertTo(PixelFormat.Rgb24),
+            _ => image,
+        };
+
         (ushort samples, ushort bits, ushort photometric) = image.Format switch
         {
             PixelFormat.Rgba32 => ((ushort)4, (ushort)8, (ushort)2),
             PixelFormat.Rgb24 => ((ushort)3, (ushort)8, (ushort)2),
             PixelFormat.Gray8 => ((ushort)1, (ushort)8, (ushort)1),
+            PixelFormat.GrayAlpha16 => ((ushort)2, (ushort)8, (ushort)1),
+            PixelFormat.Rgba64 => ((ushort)4, (ushort)16, (ushort)2),
+            PixelFormat.Rgb48 => ((ushort)3, (ushort)16, (ushort)2),
+            PixelFormat.Gray16 => ((ushort)1, (ushort)16, (ushort)1),
             _ => ((ushort)1, (ushort)1, (ushort)1), // Mono1: BlackIsZero, so 1 = white as in RasterImage
         };
 
@@ -236,12 +249,12 @@ internal sealed class TiffEncoder
             entries.Add(IfdEntry.Shorts(TiffTags.Predictor, 2));
         }
 
-        if (samples == 4)
+        if (image.Format.HasAlpha())
         {
             entries.Add(IfdEntry.Shorts(TiffTags.ExtraSamples, 2)); // unassociated (straight) alpha
         }
 
-        AddIccProfile(entries, image, grayChannels: samples == 1);
+        AddIccProfile(entries, image, grayChannels: image.Format.IsGrayFamily());
         AddMetadata(entries, image);
         entries.Sort((a, b) => a.Tag.CompareTo(b.Tag));
         return entries;

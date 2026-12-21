@@ -252,8 +252,13 @@ internal static class GifPalettizer
                     keys[x] = row[x] * 0x010101;
                     break;
 
-                default: // Mono1
+                case PixelFormat.Mono1:
                     keys[x] = (row[x >> 3] & (0x80 >> (x & 7))) != 0 ? 0xFFFFFF : 0;
+                    break;
+
+                default: // Bgra32, Bgr24, GrayAlpha16 and the 16-bit formats (rounded to 8 bits)
+                    RgbaColor color = PixelAccess.Read(row, image.Format, x);
+                    keys[x] = color.A < 128 ? Transparent : (color.R << 16) | (color.G << 8) | color.B;
                     break;
             }
         }

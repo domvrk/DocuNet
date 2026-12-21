@@ -35,8 +35,19 @@ internal sealed partial class JpegEncoder
                 $"JPEG: a {image.Width}x{image.Height} image exceeds the 65535 x 65535 pixel limit of the SOF header");
         }
 
+        // JPEG samples are 8-bit: the other layouts are reduced to the four the encoder reads (alpha is composited over
+        // white from Rgba32 and, staying one gray component with its gray ICC profile, from GrayAlpha16; 16-bit channels
+        // are rounded to 8 bits).
+        image = image.Format switch
+        {
+            PixelFormat.Bgra32 or PixelFormat.Rgba64 => image.ConvertTo(PixelFormat.Rgba32),
+            PixelFormat.Bgr24 or PixelFormat.Rgb48 => image.ConvertTo(PixelFormat.Rgb24),
+            PixelFormat.Gray16 => image.ConvertTo(PixelFormat.Gray8),
+            _ => image,
+        };
+
         var encoder = new JpegEncoder(output);
-        bool gray = image.Format == PixelFormat.Gray8;
+        bool gray = image.Format is PixelFormat.Gray8 or PixelFormat.GrayAlpha16;
         (int h, int v) = gray
             ? (1, 1)
             : options.ChromaSubsampling switch
@@ -411,12 +422,28 @@ internal sealed partial class JpegEncoder
 
         public int Height => height;
 
+        /// <summary>The samples of a <c>Gray8</c> image, or of a <c>GrayAlpha16</c> image composited over white.</summary>
         public static Plane FromGray(RasterImage image)
         {
             byte[] samples = new byte[image.Width * image.Height];
             for (int y = 0; y < image.Height; y++)
             {
-                image.GetReadOnlyRowSpan(y).CopyTo(samples.AsSpan(y * image.Width));
+                ReadOnlySpan<byte> row = image.GetReadOnlyRowSpan(y);
+                Span<byte> dst = samples.AsSpan(y * image.Width, image.Width);
+                if (image.Format == PixelFormat.GrayAlpha16)
+                {
+                    for (int x = 0; x < dst.Length; x++)
+                    {
+                        // As the RGB path: g·α + 255·(1 − α), rounded.
+                        float alpha = row[(x * 2) + 1] / 255f;
+                        float g = (row[x * 2] * alpha) + (255f * (1 - alpha));
+                        dst[x] = (byte)Math.Clamp(MathF.Round(g), 0, 255);
+                    }
+                }
+                else
+                {
+                    row[..dst.Length].CopyTo(dst);
+                }
             }
 
             return new Plane(samples, image.Width, image.Height);

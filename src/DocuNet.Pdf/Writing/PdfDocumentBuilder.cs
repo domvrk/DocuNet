@@ -460,8 +460,19 @@ public sealed class PdfDocumentBuilder
             throw new ArgumentOutOfRangeException(nameof(options), options.JpegQuality, "JpegQuality must be between 1 and 100.");
         }
 
+        // PDF image samples are written at 8 bits: BGR is swapped to RGB and 16-bit channels are rounded to 8 bits
+        // (ConvertTo keeps the ICC profile within a color family). Gray + alpha keeps a DeviceGray color image.
+        image = image.Format switch
+        {
+            PixelFormat.Bgra32 or PixelFormat.Rgba64 => image.ConvertTo(PixelFormat.Rgba32),
+            PixelFormat.Bgr24 or PixelFormat.Rgb48 => image.ConvertTo(PixelFormat.Rgb24),
+            PixelFormat.Gray16 => image.ConvertTo(PixelFormat.Gray8),
+            _ => image,
+        };
+
         ImageEntry entry = image.Format switch
         {
+            PixelFormat.GrayAlpha16 => EncodeGrayAlpha(image, options),
             PixelFormat.Rgb24 => EncodeColor(image, image, options),
             PixelFormat.Gray8 => EncodeColor(image, image, options),
             PixelFormat.Mono1 => EncodeFlate(image, Pixels(image), "DeviceGray", bitsPerComponent: 1, colors: 1, options),
@@ -783,6 +794,26 @@ public sealed class PdfDocumentBuilder
         }
 
         var colorImage = new RasterImage(image.Width, image.Height, PixelFormat.Rgb24, rgb, image.DpiX, image.DpiY);
+        ImageEntry color = EncodeColor(image, colorImage, options);
+
+        // The alpha channel is always lossless: JPEG artefacts in a mask would show as halos.
+        ImageEntry softMask = EncodeFlate(image, alpha, "DeviceGray", bitsPerComponent: 8, colors: 1, options);
+        return color with { SoftMask = softMask };
+    }
+
+    private static ImageEntry EncodeGrayAlpha(RasterImage image, PdfImageEncodingOptions options)
+    {
+        int pixels = image.Width * image.Height;
+        byte[] gray = new byte[pixels];
+        byte[] alpha = new byte[pixels];
+        ReadOnlySpan<byte> source = image.ReadOnlyData;
+        for (int i = 0; i < pixels; i++)
+        {
+            gray[i] = source[i * 2];
+            alpha[i] = source[(i * 2) + 1];
+        }
+
+        var colorImage = new RasterImage(image.Width, image.Height, PixelFormat.Gray8, gray, image.DpiX, image.DpiY);
         ImageEntry color = EncodeColor(image, colorImage, options);
 
         // The alpha channel is always lossless: JPEG artefacts in a mask would show as halos.

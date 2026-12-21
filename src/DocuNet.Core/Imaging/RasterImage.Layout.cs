@@ -109,8 +109,8 @@ public sealed partial class RasterImage
     /// </summary>
     /// <remarks>
     /// The background is converted to this image's format as <see cref="SetPixel"/> would; null means
-    /// <see cref="RgbaColor.Transparent"/> for <see cref="PixelFormat.Rgba32"/> and <see cref="RgbaColor.White"/> for the
-    /// other formats. The result keeps <see cref="Format"/>, <see cref="DpiX"/>, <see cref="DpiY"/> and the ICC, EXIF and
+    /// <see cref="RgbaColor.Transparent"/> for the formats with alpha (<see cref="PixelFormatExtensions.HasAlpha"/>) and
+    /// <see cref="RgbaColor.White"/> for the other formats. The result keeps <see cref="Format"/>, <see cref="DpiX"/>, <see cref="DpiY"/> and the ICC, EXIF and
     /// XMP profiles (so its physical size grows with its pixel size). For <see cref="PixelFormat.Mono1"/> the image may
     /// land at any bit offset, and the padding bits at the end of each row of the result are zero. A target equal to
     /// the current size returns a copy.
@@ -198,7 +198,7 @@ public sealed partial class RasterImage
     }
 
     /// <summary>The default fill color: transparent for <see cref="PixelFormat.Rgba32"/>, white otherwise.</summary>
-    private RgbaColor DefaultBackground() => Format == PixelFormat.Rgba32 ? RgbaColor.Transparent : RgbaColor.White;
+    private RgbaColor DefaultBackground() => Format.HasAlpha() ? RgbaColor.Transparent : RgbaColor.White;
 
     /// <summary>The box of <paramref name="options"/>, with a 0 side derived from this image's aspect ratio.</summary>
     private (int Width, int Height) ResolveBox(ResizeOptions options)
@@ -387,7 +387,7 @@ public sealed partial class RasterImage
             case PixelFormat.Gray8:
                 pixels.Fill(background.ToGray8());
                 break;
-            default:
+            case PixelFormat.Mono1:
                 if (background.ToGray8() >= 128)
                 {
                     pixels.Fill(0xFF);
@@ -395,6 +395,15 @@ public sealed partial class RasterImage
                 }
 
                 break;
+            default:
+            {
+                // The other byte formats have no row padding, so the whole buffer is one run of pixels.
+                Span<byte> pattern = stackalloc byte[8];
+                int bytesPerPixel = canvas.Format.GetBytesPerPixel();
+                PixelAccess.EncodeColor(background, canvas.Format, pattern);
+                FillPattern(pixels, pattern[..bytesPerPixel]);
+                break;
+            }
         }
     }
 

@@ -66,7 +66,8 @@ public static class IccColorConverter
     ///   <item>A missing or structurally invalid profile, a source that is neither gray nor RGB (e.g. CMYK converted to
     ///   RGB), or a profile whose color space differs from the source's leaves the image without a profile.</item>
     ///   <item>When the output keeps the source's color family, the profile is attached (taking ownership of it).</item>
-    ///   <item>When gray samples were expanded to <c>Rgb24</c>/<c>Rgba32</c>, a supported gray TRC profile is applied
+    ///   <item>When gray samples were expanded to <c>Rgb24</c>/<c>Rgba32</c> (or, at 16 bits, <c>Rgb48</c>/<c>Rgba64</c>,
+    ///   converted at full 16-bit precision with alpha untouched), a supported gray TRC profile is applied
     ///   to the gray channels in place (so they become sRGB) and no profile is attached; an unsupported gray profile
     ///   (e.g. lookup-table-only) is dropped, since a gray profile cannot describe RGB pixels.</item>
     /// </list>
@@ -82,16 +83,16 @@ public static class IccColorConverter
         }
 
         bool sourceGray = sourceColorSpace == IccColorSpace.Gray;
-        bool outputGray = image.Format is PixelFormat.Gray8 or PixelFormat.Mono1;
+        bool outputGray = image.Format.IsGrayFamily();
         if (sourceGray == outputGray)
         {
             return bare.WithIccProfileSharingBuffer(profile);
         }
 
-        if (sourceGray && image.Format is PixelFormat.Rgb24 or PixelFormat.Rgba32
+        if (sourceGray && image.Format is PixelFormat.Rgb24 or PixelFormat.Rgba32 or PixelFormat.Rgb48 or PixelFormat.Rgba64
             && IccProfile.TryParse(profile, out IccProfile? parsed) && IccTransform.TryCreate(parsed) is { IsGray: true } transform)
         {
-            transform.ApplyGrayToExpandedRgbInPlace(bare);
+            transform.ApplyGrayToExpandedRgbInPlace(bare, parsed.GrayCurve);
         }
 
         return bare;

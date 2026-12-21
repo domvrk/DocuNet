@@ -16,7 +16,7 @@ namespace DocuNet.Core.Imaging;
 /// <para>
 /// Taps that fall outside the source read the background color, so the image edges blend smoothly into the
 /// background instead of being stair-stepped. Channels are handled as in <see cref="RasterResizer"/>: premultiplied
-/// alpha for <see cref="PixelFormat.Rgba32"/>, gray intensity thresholded at 128 for <see cref="PixelFormat.Mono1"/>
+/// alpha for the formats with alpha, 16-bit channels with their full precision, gray intensity thresholded at 128 for <see cref="PixelFormat.Mono1"/>
 /// (whose row padding bits stay zero).
 /// </para>
 /// </remarks>
@@ -50,7 +50,7 @@ internal static class RasterWarper
 
         // The background as encoded pixel bytes, for pixels that see no source at all.
         int bytesPerPixel = Math.Max(1, format.GetBitsPerPixel() / 8);
-        Span<byte> bgPixel = stackalloc byte[4];
+        Span<byte> bgPixel = stackalloc byte[8];
         bgPixel.Clear();
         RasterResizer.EncodePixel(bg[..channels], format, 0, bgPixel, 1.0);
         bool bgMonoWhite = format == PixelFormat.Mono1 && (bgPixel[0] & 0x80) != 0;
@@ -144,18 +144,38 @@ internal static class RasterWarper
         switch (format)
         {
             case PixelFormat.Rgba32:
+            case PixelFormat.Rgba64:
                 dst[0] = color.R * color.A;
                 dst[1] = color.G * color.A;
                 dst[2] = color.B * color.A;
                 dst[3] = color.A;
                 break;
+            case PixelFormat.Bgra32:
+                dst[0] = color.B * color.A;
+                dst[1] = color.G * color.A;
+                dst[2] = color.R * color.A;
+                dst[3] = color.A;
+                break;
             case PixelFormat.Rgb24:
+            case PixelFormat.Rgb48:
                 dst[0] = color.R;
                 dst[1] = color.G;
                 dst[2] = color.B;
                 break;
+            case PixelFormat.Bgr24:
+                dst[0] = color.B;
+                dst[1] = color.G;
+                dst[2] = color.R;
+                break;
             case PixelFormat.Gray8:
                 dst[0] = color.ToGray8();
+                break;
+            case PixelFormat.GrayAlpha16:
+                dst[0] = color.ToGray8() * color.A;
+                dst[1] = color.A;
+                break;
+            case PixelFormat.Gray16:
+                dst[0] = Rgba64Color.FromRgbaColor(color).ToGray16() / 257.0;
                 break;
             default:
                 dst[0] = color.ToGray8() >= 128 ? 255.0 : 0.0;
@@ -323,13 +343,25 @@ internal static class RasterWarper
                 case PixelFormat.Gray8:
                     accumulator[0] += weight * row[x];
                     break;
-                default:
+                case PixelFormat.Mono1:
                     if (((row[x >> 3] >> (7 - (x & 7))) & 1) != 0)
                     {
                         accumulator[0] += weight * 255.0;
                     }
 
                     break;
+                default:
+                {
+                    // The formats added later share RasterResizer's channel space (premultiplied, 8-bit scale).
+                    Span<double> channels = stackalloc double[4];
+                    RasterResizer.DecodePixel(row, _format, x, channels);
+                    for (int c = 0; c < _channels; c++)
+                    {
+                        accumulator[c] += weight * channels[c];
+                    }
+
+                    break;
+                }
             }
         }
 

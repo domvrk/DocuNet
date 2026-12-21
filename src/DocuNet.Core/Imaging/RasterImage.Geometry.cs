@@ -39,8 +39,8 @@ public sealed partial class RasterImage
     /// </para>
     /// <para>
     /// The background is converted to this image's format as <see cref="SetPixel"/> would; null means
-    /// <see cref="RgbaColor.Transparent"/> for <see cref="PixelFormat.Rgba32"/> and <see cref="RgbaColor.White"/>
-    /// otherwise. <see cref="PixelFormat.Rgba32"/> is filtered in premultiplied alpha; <see cref="PixelFormat.Mono1"/>
+    /// <see cref="RgbaColor.Transparent"/> for the formats with alpha (<see cref="PixelFormatExtensions.HasAlpha"/>) and
+    /// <see cref="RgbaColor.White"/> otherwise. <see cref="PixelFormat.Rgba32"/> is filtered in premultiplied alpha; <see cref="PixelFormat.Mono1"/>
     /// is filtered as gray and thresholded at 128, with zero row padding bits. The ICC, EXIF and XMP profiles are kept,
     /// except that, for any rotation other than 0°, the EXIF <c>Orientation</c> is reset to
     /// <see cref="ExifOrientation.TopLeft"/> and any XMP <c>tiff:Orientation</c> is removed, as for
@@ -658,13 +658,13 @@ public sealed partial class RasterImage
 
     /// <summary>
     /// Writes the BT.601 luminance of row <paramref name="y"/> into <paramref name="dst"/> (<see cref="Width"/> bytes),
-    /// compositing <see cref="PixelFormat.Rgba32"/> over white.
+    /// compositing the formats with alpha over white.
     /// </summary>
     private void LuminanceRow(int y, Span<byte> dst) => LuminanceRow(y, 0, dst[..Width]);
 
     /// <summary>
     /// Writes the BT.601 luminance of the <c>dst.Length</c> pixels of row <paramref name="y"/> starting at column
-    /// <paramref name="start"/> into <paramref name="dst"/>, compositing <see cref="PixelFormat.Rgba32"/> over white.
+    /// <paramref name="start"/> into <paramref name="dst"/>, compositing the formats with alpha over white.
     /// </summary>
     private void LuminanceRow(int y, int start, Span<byte> dst)
     {
@@ -690,7 +690,7 @@ public sealed partial class RasterImage
             case PixelFormat.Gray8:
                 row.Slice(start, dst.Length).CopyTo(dst);
                 break;
-            default:
+            case PixelFormat.Mono1:
                 for (int x = 0; x < dst.Length; x++)
                 {
                     int sx = start + x;
@@ -698,6 +698,29 @@ public sealed partial class RasterImage
                 }
 
                 break;
+            default:
+            {
+                // The formats added later: 8-bit luma (16-bit luma narrowed), alpha composited over white.
+                bool wide = Format.Is16Bit();
+                for (int x = 0; x < dst.Length; x++)
+                {
+                    int sx = start + x;
+                    if (wide)
+                    {
+                        Rgba64Color c = PixelAccess.Read64(row, Format, sx);
+                        long gray = c.ToGray16();
+                        dst[x] = Rgba64Color.To8((ushort)(((gray * c.A) + (65535L * (65535 - c.A)) + 32767) / 65535));
+                    }
+                    else
+                    {
+                        RgbaColor c = PixelAccess.Read(row, Format, sx);
+                        int gray = c.ToGray8();
+                        dst[x] = (byte)(((gray * c.A) + (255 * (255 - c.A)) + 127) / 255);
+                    }
+                }
+
+                break;
+            }
         }
     }
 

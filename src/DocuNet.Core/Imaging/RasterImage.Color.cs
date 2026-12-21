@@ -17,11 +17,13 @@ public sealed partial class RasterImage
     /// </summary>
     /// <remarks>
     /// <para>
-    /// <see cref="PixelFormat.Rgba32"/> pixels are transformed in straight (unpremultiplied) alpha, all four channels.
-    /// <see cref="PixelFormat.Rgb24"/> pixels enter with alpha 1 and the output alpha is discarded.
-    /// <see cref="PixelFormat.Gray8"/> pixels enter as <c>R = G = B = gray</c> with alpha 1, and the output color is reduced
-    /// back to gray with the BT.601 weights of <see cref="RgbaColor.ToGray8"/>; <see cref="PixelFormat.Mono1"/> works the
-    /// same with black = 0 and white = 1, and the output gray is white when it is at least 128.
+    /// The formats with alpha (<see cref="PixelFormat.Rgba32"/>, <see cref="PixelFormat.Bgra32"/>,
+    /// <see cref="PixelFormat.GrayAlpha16"/>, <see cref="PixelFormat.Rgba64"/>) are transformed in straight
+    /// (unpremultiplied) alpha, all four channels. The opaque formats enter with alpha 1 and the output alpha is discarded.
+    /// Gray pixels enter as <c>R = G = B = gray</c>, and the output color is reduced back to gray with the BT.601 weights of
+    /// <see cref="RgbaColor.ToGray8"/> (<see cref="Rgba64Color.ToGray16"/> for <see cref="PixelFormat.Gray16"/>);
+    /// <see cref="PixelFormat.Mono1"/> works the same with black = 0 and white = 1, and the output gray is white when it is
+    /// at least 128. 16-bit formats are computed and rounded at 16-bit precision.
     /// </para>
     /// <para>The result keeps <see cref="Format"/>, <see cref="DpiX"/>, <see cref="DpiY"/> and the ICC, EXIF and XMP profiles.</para>
     /// </remarks>
@@ -36,6 +38,12 @@ public sealed partial class RasterImage
         }
 
         RasterImage result = CreateSameShape();
+        if (Format.IsExtended())
+        {
+            ApplyColorMatrixPerPixel(result, matrix);
+            return result;
+        }
+
         if (Format is PixelFormat.Gray8 or PixelFormat.Mono1)
         {
             byte[] lut = new byte[256];
@@ -110,7 +118,7 @@ public sealed partial class RasterImage
 
     /// <summary>
     /// Returns this image with its alpha scaled by <paramref name="amount"/>; see <see cref="ColorMatrix.CreateOpacity"/> and
-    /// <see cref="ApplyColorMatrix"/>. Only <see cref="PixelFormat.Rgba32"/> has alpha: other formats are returned as an unchanged copy.
+    /// <see cref="ApplyColorMatrix"/>. Only the formats with alpha (see <see cref="PixelFormatExtensions.HasAlpha"/>) change: other formats are returned as an unchanged copy.
     /// </summary>
     /// <param name="amount">The opacity, from 0 to 1.</param>
     /// <returns>The adjusted image.</returns>
@@ -161,8 +169,19 @@ public sealed partial class RasterImage
             return CopyImageWithZeroPadding();
         }
 
-        byte[] lut = new byte[256];
         double exponent = 1.0 / gamma;
+        if (Format.Is16Bit())
+        {
+            ushort[] lut16 = new ushort[65536];
+            for (int v = 0; v < lut16.Length; v++)
+            {
+                lut16[v] = PixelAccess.ToU16(Math.Pow(v / 65535.0, exponent));
+            }
+
+            return ApplyLut16(lut16);
+        }
+
+        byte[] lut = new byte[256];
         for (int v = 0; v < 256; v++)
         {
             lut[v] = ToUnitByte(Math.Pow(v / 255.0, exponent));
@@ -201,9 +220,27 @@ public sealed partial class RasterImage
 
         Guard.ThrowIfNotFinitePositive(gamma);
 
-        byte[] lut = new byte[256];
         double exponent = 1.0 / gamma;
         double range = inputWhite - inputBlack;
+        if (Format.Is16Bit())
+        {
+            // The levels are on the 8-bit scale; 16-bit values are placed on it as v / 257 and mapped back × 257.
+            ushort[] lut16 = new ushort[65536];
+            for (int v = 0; v < lut16.Length; v++)
+            {
+                double t = Math.Clamp(((v / 257.0) - inputBlack) / range, 0.0, 1.0);
+                if (exponent is not 1.0)
+                {
+                    t = Math.Pow(t, exponent);
+                }
+
+                lut16[v] = (ushort)Math.Clamp(Math.Round((outputBlack + (t * (outputWhite - outputBlack))) * 257.0, MidpointRounding.AwayFromZero), 0, 65535);
+            }
+
+            return ApplyLut16(lut16);
+        }
+
+        byte[] lut = new byte[256];
         for (int v = 0; v < 256; v++)
         {
             double t = Math.Clamp((v - inputBlack) / range, 0.0, 1.0);
@@ -239,6 +276,11 @@ public sealed partial class RasterImage
     /// <returns>The equalized image.</returns>
     public RasterImage HistogramEqualize()
     {
+        if (Format.Is16Bit())
+        {
+            return HistogramEqualize16();
+        }
+
         long[] histogram = new long[256];
         byte[] gray = new byte[Math.Min(Width, LuminanceChunk)];
         for (int y = 0; y < Height; y++)
@@ -251,7 +293,7 @@ public sealed partial class RasterImage
                 GrayChunk(row, start, chunk);
                 for (int i = 0; i < count; i++)
                 {
-                    if (Format != PixelFormat.Rgba32 || row[((start + i) * 4) + 3] != 0)
+                    if (IsVisible(row, start + i))
                     {
                         histogram[chunk[i]]++;
                     }
@@ -264,6 +306,60 @@ public sealed partial class RasterImage
             }
         }
 
+        if (!TryEqualizationLut(histogram, 255, out long[] table))
+        {
+            return CopyImageWithZeroPadding(); // one gray level (or no visible pixel): nothing to spread
+        }
+
+        byte[] lut = new byte[256];
+        for (int v = 0; v < 256; v++)
+        {
+            lut[v] = (byte)table[v];
+        }
+
+        return ApplyLut(lut);
+    }
+
+    /// <summary>
+    /// <see cref="HistogramEqualize"/> for the 16-bit formats: the histogram has 65536 levels of the 16-bit luma
+    /// (<see cref="Rgba64Color.ToGray16"/>; pixels with zero alpha are not counted) and the table maps to 16-bit values.
+    /// </summary>
+    private RasterImage HistogramEqualize16()
+    {
+        long[] histogram = new long[65536];
+        for (int y = 0; y < Height; y++)
+        {
+            ReadOnlySpan<byte> row = GetReadOnlyRowSpan(y);
+            for (int x = 0; x < Width; x++)
+            {
+                Rgba64Color color = PixelAccess.Read64(row, Format, x);
+                if (color.A != 0)
+                {
+                    histogram[color.ToGray16()]++;
+                }
+            }
+        }
+
+        if (!TryEqualizationLut(histogram, 65535, out long[] table))
+        {
+            return CopyImageWithZeroPadding();
+        }
+
+        ushort[] lut = new ushort[65536];
+        for (int v = 0; v < lut.Length; v++)
+        {
+            lut[v] = (ushort)table[v];
+        }
+
+        return ApplyLut16(lut);
+    }
+
+    /// <summary>
+    /// The equalization table of <paramref name="histogram"/>: <c>round(max × (cdf(v) − cdfMin) / (count − cdfMin))</c>,
+    /// rounded half up in exact integer arithmetic. False when there is nothing to spread (one level, or no pixel).
+    /// </summary>
+    private static bool TryEqualizationLut(long[] histogram, int max, out long[] table)
+    {
         long total = 0;
         long cdfMin = 0;
         foreach (long count in histogram)
@@ -276,31 +372,84 @@ public sealed partial class RasterImage
             total += count;
         }
 
+        table = [];
         if (total == cdfMin)
         {
-            return CopyImageWithZeroPadding(); // one gray level (or no visible pixel): nothing to spread
+            return false;
         }
 
-        byte[] lut = new byte[256];
+        table = new long[histogram.Length];
         long cdf = 0;
         long span = total - cdfMin;
-        for (int v = 0; v < 256; v++)
+        for (int v = 0; v < histogram.Length; v++)
         {
             cdf += histogram[v];
 
-            // Exact integer rounding (half up) of (cdf − cdfMin) × 255 / span; in floating point a midpoint such as
+            // Exact integer rounding (half up) of (cdf − cdfMin) × max / span; in floating point a midpoint such as
             // 25 × 255 / 50 = 127.5 can land just below and round down. Int128 keeps the product exact for any count.
-            Int128 numerator = (Int128)Math.Max(0, cdf - cdfMin) * 255;
+            Int128 numerator = (Int128)Math.Max(0, cdf - cdfMin) * max;
             (Int128 quotient, Int128 remainder) = Int128.DivRem(numerator, span);
             if (remainder * 2 >= span)
             {
                 quotient++;
             }
 
-            lut[v] = (byte)Int128.Min(quotient, 255);
+            table[v] = (long)Int128.Min(quotient, max);
         }
 
-        return ApplyLut(lut);
+        return true;
+    }
+
+    /// <summary>False only for a pixel of a format with alpha whose alpha is 0.</summary>
+    private bool IsVisible(ReadOnlySpan<byte> row, int x) => Format switch
+    {
+        PixelFormat.Rgba32 or PixelFormat.Bgra32 => row[(x * 4) + 3] != 0,
+        PixelFormat.GrayAlpha16 => row[(x * 2) + 1] != 0,
+        PixelFormat.Rgba64 => PixelAccess.ReadU16(row, (x * 8) + 6) != 0,
+        _ => true,
+    };
+
+    /// <summary>
+    /// <see cref="ApplyColorMatrix"/> for the formats added after <see cref="PixelFormat.Mono1"/>, one pixel at a time in
+    /// normalized straight-alpha channels at the format's own precision.
+    /// </summary>
+    private void ApplyColorMatrixPerPixel(RasterImage result, ColorMatrix m)
+    {
+        bool hasAlpha = Format.HasAlpha();
+        for (int y = 0; y < Height; y++)
+        {
+            ReadOnlySpan<byte> src = GetReadOnlyRowSpan(y);
+            Span<byte> dst = result.GetRowSpan(y);
+            for (int x = 0; x < Width; x++)
+            {
+                PixelAccess.ReadUnit(src, Format, x, out double r, out double g, out double b, out double a);
+                PixelAccess.WriteUnit(
+                    dst,
+                    Format,
+                    x,
+                    (r * m.M11) + (g * m.M21) + (b * m.M31) + (a * m.M41) + m.M51,
+                    (r * m.M12) + (g * m.M22) + (b * m.M32) + (a * m.M42) + m.M52,
+                    (r * m.M13) + (g * m.M23) + (b * m.M33) + (a * m.M43) + m.M53,
+                    hasAlpha ? (r * m.M14) + (g * m.M24) + (b * m.M34) + (a * m.M44) + m.M54 : 1.0);
+            }
+        }
+    }
+
+    /// <summary>Returns a copy of this 16-bit image with <paramref name="lut"/> applied to every color channel (not alpha).</summary>
+    private RasterImage ApplyLut16(ushort[] lut)
+    {
+        RasterImage result = CreateSameShape();
+        int length = Format.CalculateBufferSize(Width, Height);
+        ReadOnlySpan<byte> src = _pixels.AsSpan(0, length);
+        Span<byte> dst = result._pixels;
+        bool alpha = Format == PixelFormat.Rgba64;
+        for (int i = 0, channel = 0; i < length; i += 2, channel++)
+        {
+            ushort value = PixelAccess.ReadU16(src, i);
+            PixelAccess.WriteU16(dst, i, alpha && (channel & 3) == 3 ? value : lut[value]);
+        }
+
+        return result;
     }
 
     /// <summary>Writes the BT.601 gray level (alpha ignored, as in <see cref="ConvertTo(PixelFormat, byte)"/>) of <c>dst.Length</c> pixels from column <paramref name="start"/>.</summary>
@@ -325,11 +474,18 @@ public sealed partial class RasterImage
             case PixelFormat.Gray8:
                 row.Slice(start, dst.Length).CopyTo(dst);
                 break;
-            default:
+            case PixelFormat.Mono1:
                 for (int x = 0; x < dst.Length; x++)
                 {
                     int sx = start + x;
                     dst[x] = ((row[sx >> 3] >> (7 - (sx & 7))) & 1) != 0 ? (byte)255 : (byte)0;
+                }
+
+                break;
+            default:
+                for (int x = 0; x < dst.Length; x++)
+                {
+                    dst[x] = PixelAccess.Gray8(row, Format, start + x);
                 }
 
                 break;
@@ -360,6 +516,7 @@ public sealed partial class RasterImage
         switch (Format)
         {
             case PixelFormat.Rgba32:
+            case PixelFormat.Bgra32:
                 for (int i = 0; i < length; i += 4)
                 {
                     dst[i] = lut[src[i]];
@@ -369,7 +526,16 @@ public sealed partial class RasterImage
                 }
 
                 break;
+            case PixelFormat.GrayAlpha16:
+                for (int i = 0; i < length; i += 2)
+                {
+                    dst[i] = lut[src[i]];
+                    dst[i + 1] = src[i + 1];
+                }
+
+                break;
             case PixelFormat.Rgb24:
+            case PixelFormat.Bgr24:
             case PixelFormat.Gray8:
                 for (int i = 0; i < length; i++)
                 {
@@ -377,7 +543,7 @@ public sealed partial class RasterImage
                 }
 
                 break;
-            default:
+            case PixelFormat.Mono1:
             {
                 // Each bit maps independently: white bits become lut[255] >= 128, black bits lut[0] >= 128.
                 bool whiteStaysWhite = lut[255] >= 128;
@@ -391,6 +557,8 @@ public sealed partial class RasterImage
                 ZeroMono1Padding(result);
                 break;
             }
+            default:
+                throw new InvalidOperationException($"An 8-bit lookup table does not apply to {Format}.");
         }
     }
 

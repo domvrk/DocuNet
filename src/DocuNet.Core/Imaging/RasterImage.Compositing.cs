@@ -199,7 +199,7 @@ public sealed partial class RasterImage
     {
         if (color.A == 0)
         {
-            color = Format == PixelFormat.Rgba32 ? RgbaColor.Transparent : color with { A = 255 };
+            color = Format.HasAlpha() ? RgbaColor.Transparent : color with { A = 255 };
         }
 
         if (Format == PixelFormat.Mono1)

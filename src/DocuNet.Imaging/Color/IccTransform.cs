@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using DocuNet.Core.Imaging;
 
 namespace DocuNet.Imaging.Color;
@@ -115,10 +116,36 @@ internal sealed class IccTransform
 
     /// <summary>
     /// Returns a new image with the pixels converted to sRGB and no ICC profile. Supports <c>Rgb24</c> and
-    /// <c>Rgba32</c> (alpha copied unchanged) for RGB transforms, <c>Gray8</c> for gray ones.
+    /// <c>Rgba32</c> (alpha copied unchanged) for RGB transforms, <c>Gray8</c> and <c>GrayAlpha16</c> for gray ones; the
+    /// other formats of the same family keep their format but are converted at 8-bit precision (BGR through RGB, 16-bit
+    /// channels rounded to 8 bits and widened back).
     /// </summary>
     public RasterImage Apply(RasterImage source)
     {
+        if (source.Format == PixelFormat.GrayAlpha16 && IsGray)
+        {
+            return ApplyGrayAlpha(source);
+        }
+
+        if (source.Format.IsExtended())
+        {
+            // The transform works on 8-bit samples: BGR is swapped through RGB (lossless), and 16-bit channels are
+            // rounded to 8 bits, converted, and widened back (× 257) so the result keeps the source's format.
+            PixelFormat working = source.Format switch
+            {
+                PixelFormat.Bgra32 or PixelFormat.Rgba64 => PixelFormat.Rgba32,
+                PixelFormat.Gray16 => PixelFormat.Gray8,
+                _ => PixelFormat.Rgb24,
+            };
+            RasterImage converted = Apply(source.ConvertTo(working)).ConvertTo(source.Format);
+            if (source.Format == PixelFormat.Rgba64)
+            {
+                CopyAlpha64(source, converted);
+            }
+
+            return converted;
+        }
+
         var result = new RasterImage(source.Width, source.Height, source.Format, source.DpiX, source.DpiY);
         if (IsGray)
         {
@@ -145,16 +172,41 @@ internal sealed class IccTransform
         return result;
     }
 
-    /// <summary>
-    /// Converts, in place, an <c>Rgb24</c> or <c>Rgba32</c> image whose color channels all hold the same gray value
-    /// (gray samples expanded to RGB, e.g. for an alpha channel) through this gray transform; alpha is untouched.
-    /// For callers that own a freshly decoded image.
-    /// </summary>
-    public void ApplyGrayToExpandedRgbInPlace(RasterImage image)
+    /// <summary>Converts the gray samples of a <c>GrayAlpha16</c> image through this gray transform; alpha is copied.</summary>
+    private RasterImage ApplyGrayAlpha(RasterImage source)
     {
-        if (!IsGray || image.Format is not (PixelFormat.Rgb24 or PixelFormat.Rgba32))
+        var result = new RasterImage(source.Width, source.Height, source.Format, source.DpiX, source.DpiY);
+        byte[] table = GrayTable();
+        for (int y = 0; y < source.Height; y++)
+        {
+            ReadOnlySpan<byte> src = source.GetReadOnlyRowSpan(y);
+            Span<byte> dst = result.GetRowSpan(y);
+            for (int i = 0; i < source.Width * 2; i += 2)
+            {
+                dst[i] = table[src[i]];
+                dst[i + 1] = src[i + 1];
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Converts, in place, an <c>Rgb24</c> or <c>Rgba32</c> image (or, at 16 bits, <c>Rgb48</c>/<c>Rgba64</c>) whose color
+    /// channels all hold the same gray value (gray samples expanded to RGB, e.g. for an alpha channel) through this gray
+    /// transform; alpha is untouched. For callers that own a freshly decoded image.
+    /// </summary>
+    public void ApplyGrayToExpandedRgbInPlace(RasterImage image, IccCurve? exactGrayCurve = null)
+    {
+        if (!IsGray || image.Format is not (PixelFormat.Rgb24 or PixelFormat.Rgba32 or PixelFormat.Rgb48 or PixelFormat.Rgba64))
         {
             throw new InvalidOperationException("Only a gray transform applies to gray samples expanded to RGB.");
+        }
+
+        if (image.Format.Is16Bit())
+        {
+            ApplyGrayToExpandedRgb16InPlace(image, exactGrayCurve);
+            return;
         }
 
         byte[] table = GrayTable();
@@ -167,6 +219,58 @@ internal sealed class IccTransform
                 row[i] = table[row[i]];
                 row[i + 1] = table[row[i + 1]];
                 row[i + 2] = table[row[i + 2]];
+            }
+        }
+    }
+
+    /// <summary>
+    /// The 16-bit variant of <see cref="ApplyGrayToExpandedRgbInPlace"/> for <c>Rgb48</c>/<c>Rgba64</c>: each gray sample
+    /// goes directly through the profile's gray curve (when provided) and the sRGB encoding at full precision; 16-bit
+    /// alpha is untouched.
+    /// </summary>
+    private void ApplyGrayToExpandedRgb16InPlace(RasterImage image, IccCurve? exactGrayCurve)
+    {
+        int bpp = image.Format.GetBytesPerPixel();
+        ushort[] table = new ushort[65536];
+        for (int v = 0; v < table.Length; v++)
+        {
+            table[v] = Gray16ToSrgb16((ushort)v, exactGrayCurve);
+        }
+
+        for (int y = 0; y < image.Height; y++)
+        {
+            Span<byte> row = image.GetRowSpan(y);
+            for (int x = 0, i = 0; x < image.Width; x++, i += bpp)
+            {
+                for (int c = i; c < i + 6; c += 2)
+                {
+                    Span<byte> sample = row.Slice(c, 2);
+                    BinaryPrimitives.WriteUInt16LittleEndian(sample, table[BinaryPrimitives.ReadUInt16LittleEndian(sample)]);
+                }
+            }
+        }
+    }
+
+    /// <summary>One 16-bit gray sample through this gray transform to a 16-bit sRGB value, at full precision.</summary>
+    private ushort Gray16ToSrgb16(ushort value, IccCurve? exactGrayCurve)
+    {
+        double input = value / 65535.0;
+        double raw = exactGrayCurve is not null ? exactGrayCurve.Evaluate(input) : Evaluate(_samples[0], input);
+        double v = Encode(GrayToLuminance(raw));
+        return (ushort)((v * 65535.0) + 0.5);
+    }
+
+    /// <summary>Copies the 16-bit alpha samples of an <c>Rgba64</c> image into another of the same size, bit-exactly.</summary>
+    private static void CopyAlpha64(RasterImage source, RasterImage destination)
+    {
+        for (int y = 0; y < source.Height; y++)
+        {
+            ReadOnlySpan<byte> src = source.GetReadOnlyRowSpan(y);
+            Span<byte> dst = destination.GetRowSpan(y);
+            for (int i = 6; i < source.Width * 8; i += 8)
+            {
+                dst[i] = src[i];
+                dst[i + 1] = src[i + 1];
             }
         }
     }

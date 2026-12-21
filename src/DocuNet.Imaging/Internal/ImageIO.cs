@@ -295,7 +295,7 @@ internal static class ImageIO
     /// of its pixel format (see <see cref="AttachIccProfile(RasterImage, byte[], bool)"/>).
     /// </summary>
     public static RasterImage AttachIccProfile(RasterImage image, byte[]? profile) =>
-        AttachIccProfile(image, profile, sourceGray: image.Format is PixelFormat.Gray8 or PixelFormat.Mono1);
+        AttachIccProfile(image, profile, sourceGray: image.Format.IsGrayFamily());
 
     /// <summary>
     /// Attaches a decoded ICC profile to a freshly decoded (so owned) image, validating it structurally and against the

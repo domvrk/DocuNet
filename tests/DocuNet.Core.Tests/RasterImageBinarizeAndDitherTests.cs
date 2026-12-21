@@ -159,7 +159,7 @@ public sealed class RasterImageBinarizeAndDitherTests
             Assert.Equal((150.0, 300.0), (result.DpiX, result.DpiY));
             Assert.Equal(source.ExifProfile.ToArray(), result.ExifProfile.ToArray());
             Assert.Equal(source.XmpProfile.ToArray(), result.XmpProfile.ToArray());
-            Assert.Equal(format is PixelFormat.Gray8 or PixelFormat.Mono1, result.HasIccProfile);
+            Assert.Equal(format.IsGrayFamily(), result.HasIccProfile);
             RasterImageLayoutTests.AssertMono1PaddingIsZero(result);
         }
     }
@@ -415,7 +415,7 @@ public sealed class RasterImageBinarizeAndDitherTests
                 RasterImage source = FilterTestSupport.Tagged(RasterImageRotationTests.CreateRandom(w, h, format, seed: w + h));
                 RasterImage result = source.ConvertTo(PixelFormat.Mono1, mode);
                 Assert.Equal((w, h, PixelFormat.Mono1), (result.Width, result.Height, result.Format));
-                Assert.Equal(format is PixelFormat.Gray8 or PixelFormat.Mono1, result.HasIccProfile);
+                Assert.Equal(format.IsGrayFamily(), result.HasIccProfile);
                 Assert.Equal(source.ExifProfile.ToArray(), result.ExifProfile.ToArray());
                 Assert.Equal(source.XmpProfile.ToArray(), result.XmpProfile.ToArray());
                 Assert.Equal((150.0, 300.0), (result.DpiX, result.DpiY));

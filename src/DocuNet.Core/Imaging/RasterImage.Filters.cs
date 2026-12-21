@@ -129,34 +129,31 @@ public sealed partial class RasterImage
 
         RasterImage result = CreateSameShape();
         int channels = RasterFilters.Channels(Format);
-        if (Format == PixelFormat.Rgba32)
+        if (Format.HasAlpha())
         {
+            int alphaIndex = channels - 1;
+            double[] straight = new double[Width * channels];
+            double[] sharpenedStraight = new double[Width * channels];
             RasterFilters.Separable(this, RasterFilters.GaussianKernel(sigma), (y, blurred) =>
             {
-                ReadOnlySpan<byte> src = GetReadOnlyRowSpan(y);
-                Span<byte> dst = result.GetRowSpan(y);
-                for (int i = 0; i < src.Length; i += 4)
+                RasterFilters.DecodeStraightRow(this, y, straight);
+                for (int i = 0; i < straight.Length; i += channels)
                 {
-                    byte alpha = src[i + 3];
-                    if (alpha == 0)
-                    {
-                        continue; // transparent black
-                    }
-
-                    double blurredAlpha = blurred[i + 3];
-                    for (int c = 0; c < 3; c++)
+                    double blurredAlpha = blurred[i + alphaIndex];
+                    for (int c = 0; c < alphaIndex; c++)
                     {
                         // Straight color against the straight (un-premultiplied) blur, so an alpha edge over a flat
                         // color is not mistaken for a color edge.
-                        double value = src[i + c];
+                        double value = straight[i + c];
                         double difference = blurredAlpha > 0 ? value - (blurred[i + c] * 255.0 / blurredAlpha) : 0.0;
-                        dst[i + c] = Math.Abs(difference) >= threshold
-                            ? RasterFilters.ToByte(value + (amount * difference))
-                            : src[i + c];
+                        sharpenedStraight[i + c] = Math.Abs(difference) >= threshold ? value + (amount * difference) : value;
                     }
 
-                    dst[i + 3] = alpha;
+                    sharpenedStraight[i + alphaIndex] = straight[i + alphaIndex]; // alpha is kept
                 }
+
+                // A transparent pixel stays transparent black.
+                RasterFilters.EncodeStraightRow(sharpenedStraight, Format, result.GetRowSpan(y), Width);
             });
 
             return result;
@@ -205,7 +202,8 @@ public sealed partial class RasterImage
 
         RasterImage result = CreateSameShape();
         int channels = RasterFilters.Channels(Format);
-        int colors = Format == PixelFormat.Rgba32 ? 3 : channels;
+        int colors = Format.HasAlpha() ? channels - 1 : channels;
+        double[] straight = Format.HasAlpha() ? new double[Width * channels] : [];
         int rowLength = Width * channels;
         float[] above = new float[rowLength];
         float[] current = new float[rowLength];
@@ -249,22 +247,17 @@ public sealed partial class RasterImage
             }
 
             Span<byte> dst = result.GetRowSpan(y);
-            if (Format == PixelFormat.Rgba32)
+            if (Format.HasAlpha())
             {
-                // Straight colors with the source alpha (not an un-premultiplication of the magnitudes).
-                ReadOnlySpan<byte> src = GetReadOnlyRowSpan(y);
-                for (int i = 0; i < rowLength; i += 4)
+                // Straight colors with the source alpha (not an un-premultiplication of the magnitudes); a transparent
+                // source pixel stays transparent black.
+                RasterFilters.DecodeStraightRow(this, y, straight);
+                for (int i = colors; i < rowLength; i += channels)
                 {
-                    if (src[i + 3] == 0)
-                    {
-                        continue; // transparent black
-                    }
-
-                    dst[i] = RasterFilters.ToByte(output[i]);
-                    dst[i + 1] = RasterFilters.ToByte(output[i + 1]);
-                    dst[i + 2] = RasterFilters.ToByte(output[i + 2]);
-                    dst[i + 3] = src[i + 3];
+                    output[i] = straight[i];
                 }
+
+                RasterFilters.EncodeStraightRow(output, Format, dst, Width);
             }
             else
             {
@@ -296,7 +289,7 @@ public sealed partial class RasterImage
         }
 
         RasterImage result = CreateSameShape();
-        int channels = RasterFilters.Channels(Format);
+        int channels = RasterFilters.IntegerLanes(Format);
         int blocksX = (int)(((long)Width + blockSize - 1) / blockSize);
         long[] ints = new long[Width * channels];
         long[] blockSums = new long[blocksX * channels];
@@ -420,7 +413,7 @@ public sealed partial class RasterImage
                     case PixelFormat.Gray8:
                         dst[x] = RasterFilters.ToByte(src[x] + ((tintGray - src[x]) * opacity));
                         break;
-                    default:
+                    case PixelFormat.Mono1:
                     {
                         double gray = ((src[x >> 3] >> (7 - (x & 7))) & 1) != 0 ? 255.0 : 0.0;
                         if (RasterFilters.ToByte(gray + ((tintGray - gray) * opacity)) >= 128)
@@ -430,11 +423,49 @@ public sealed partial class RasterImage
 
                         break;
                     }
+                    default:
+                        VignettePixel(src, dst, x, tint, opacity);
+                        break;
                 }
             }
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// Vignettes pixel <paramref name="x"/> of a format added after <see cref="PixelFormat.Mono1"/> in normalized
+    /// straight-alpha channels at the format's own precision: source-over of the tint for the formats with alpha (a result
+    /// whose alpha rounds to 0 stays transparent black), a blend toward it otherwise.
+    /// </summary>
+    private void VignettePixel(ReadOnlySpan<byte> src, Span<byte> dst, int x, RgbaColor tint, double opacity)
+    {
+        PixelAccess.ReadUnit(src, Format, x, out double r, out double g, out double b, out double a);
+        double tr = tint.R / 255.0;
+        double tg = tint.G / 255.0;
+        double tb = tint.B / 255.0;
+        if (!Format.HasAlpha())
+        {
+            PixelAccess.WriteUnit(dst, Format, x, r + ((tr - r) * opacity), g + ((tg - g) * opacity), b + ((tb - b) * opacity), 1.0);
+            return;
+        }
+
+        double outAlpha = opacity + (a * (1 - opacity));
+        bool transparent = Format.Is16Bit() ? PixelAccess.ToU16(outAlpha) == 0 : PixelAccess.ToU8(outAlpha) == 0;
+        if (transparent)
+        {
+            return; // (nearly) transparent: transparent black
+        }
+
+        double under = a * (1 - opacity);
+        PixelAccess.WriteUnit(
+            dst,
+            Format,
+            x,
+            ((tr * opacity) + (r * under)) / outAlpha,
+            ((tg * opacity) + (g * under)) / outAlpha,
+            ((tb * opacity) + (b * under)) / outAlpha,
+            outAlpha);
     }
 
     /// <summary>

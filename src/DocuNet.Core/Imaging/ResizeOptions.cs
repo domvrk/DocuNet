@@ -75,8 +75,8 @@ public sealed record ResizeOptions
 
     /// <summary>
     /// The color of the padding added by <see cref="ResizeMode.Pad"/> and <see cref="ResizeMode.BoxPad"/>, or null for
-    /// the default: <see cref="RgbaColor.Transparent"/> for <see cref="PixelFormat.Rgba32"/> images and
-    /// <see cref="RgbaColor.White"/> for <c>Rgb24</c>, <c>Gray8</c> and <c>Mono1</c>. The color is converted to the
+    /// the default: <see cref="RgbaColor.Transparent"/> for images with alpha (<c>Rgba32</c>, <c>Bgra32</c>,
+    /// <c>GrayAlpha16</c>, <c>Rgba64</c>) and <see cref="RgbaColor.White"/> for the other formats. The color is converted to the
     /// image's format as <see cref="RasterImage.SetPixel"/> would.
     /// </summary>
     public RgbaColor? PadColor { get; init; }

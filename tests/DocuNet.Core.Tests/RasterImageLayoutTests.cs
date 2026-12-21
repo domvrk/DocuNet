@@ -498,7 +498,7 @@ public sealed class RasterImageLayoutTests
         Assert.Throws<ArgumentOutOfRangeException>(() => image.Resize(new ResizeOptions { Width = 1_000_000_000, Height = 1_000, Mode = ResizeMode.Pad }));
     }
 
-    internal static RgbaColor DefaultBackground(PixelFormat format) => format == PixelFormat.Rgba32 ? RgbaColor.Transparent : RgbaColor.White;
+    internal static RgbaColor DefaultBackground(PixelFormat format) => format.HasAlpha() ? RgbaColor.Transparent : RgbaColor.White;
 
     /// <summary>The color <paramref name="color"/> reads back as after <see cref="RasterImage.SetPixel"/> in <paramref name="format"/>.</summary>
     internal static RgbaColor Converted(RgbaColor color, PixelFormat format)

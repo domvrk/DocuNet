@@ -37,10 +37,10 @@ dotnet add package DocuNet.Imaging
 | Format | Read | Write | Highlights |
 |---|---|---|---|
 | **PDF** | Yes | Yes | PDF 1.4/1.5+, strict & lenient modes, 2D rendering, image extraction (incl. CCITT Group 3 & 4 fax), text/vector/image generation, lossless merge |
-| **PNG** | Yes | Yes | `Rgba32`, `Rgb24`, `Gray8`, `Mono1`, Adam7 interlacing, DPI, embedded ICC profiles, EXIF (`eXIf`) & XMP (`iTXt`) |
+| **PNG** | Yes | Yes | `Rgba32`, `Rgb24`, `Gray8`, `Mono1`, native 16-bit (`Rgba64`, `Rgb48`, `Gray16`; opt-in full-precision decode) and gray + alpha (`GrayAlpha16`) write, Adam7 interlacing, DPI, embedded ICC profiles, EXIF (`eXIf`) & XMP (`iTXt`) |
 | **JPEG** | Yes | Yes | 8-bit Baseline, Extended Sequential & Progressive decode, incl. CMYK & YCCK (converted to `Rgb24`); Baseline or Progressive JFIF encode with quality, chroma subsampling & DPI; ICC profiles, EXIF & XMP (`APP1`) |
-| **TIFF** | Yes | Yes | Multi-page, Uncompressed, PackBits, LZW, Deflate, CCITT fax (Modified Huffman RLE, Group 3 1D/2D, Group 4), lazy page decoding, forward-only streaming write, `Orientation` & XMP tags |
-| **BMP** | Yes | Yes | 1/4/8/16/24/32-bit decode; `Rgb24`, `Gray8`, `Mono1`, and alpha-preserving `Rgba32` encode |
+| **TIFF** | Yes | Yes | Multi-page, native 16-bit and gray + alpha write, Uncompressed, PackBits, LZW, Deflate, CCITT fax (Modified Huffman RLE, Group 3 1D/2D, Group 4), lazy page decoding, forward-only streaming write, `Orientation` & XMP tags |
+| **BMP** | Yes | Yes | 1/4/8/16/24/32-bit decode; `Rgb24`, `Gray8`, `Mono1`, and alpha-preserving `Rgba32` encode (`Bgra32`/`Bgr24` rows are written as stored) |
 | **GIF** | Yes | Yes | GIF87a & GIF89a, still and animated: every frame as a complete `Rgba32` page with its delay and disposal method, repeat count, interlacing, transparency; exact palettes up to 256 colors, otherwise color reduction with optional dithering |
 | **HTML** | Yes (to PDF) | — | HTML5-style lenient parsing, CSS cascade (`<style>`, inline styles, `@page`, `@media print`), text, lists, tables with repeating headers, `data:` images, automatic and forced page breaks |
 
@@ -260,7 +260,7 @@ downscaling is anti-aliased and `Rgba32` is resampled in premultiplied alpha, so
 `BoxPad` (no scaling: pad smaller axes, crop larger ones). For `Stretch`, `Max` and `Min` one side may be 0 to derive
 it from the aspect ratio, and `AllowUpscale = false` stops `Max`, `Min`, `Crop` and `Pad` from enlarging small images.
 `Pad` and `PadBorders` grow the canvas without resampling (any `Mono1` bit offset works). The default fill color is
-transparent for `Rgba32` and white otherwise:
+transparent for every format with alpha (`Rgba32`, `Bgra32`, `GrayAlpha16`, `Rgba64`) and white otherwise:
 
 ```csharp
 RasterImage square = photo.Resize(new ResizeOptions { Width = 256, Height = 256, Mode = ResizeMode.Crop, Anchor = AnchorPosition.Top });
@@ -359,6 +359,55 @@ RasterImage local = scan.Binarize(ThresholdMode.Bradley, windowSize: 41, sensiti
 smoother), or ordered dithering with the `Bayer4x4` / `Bayer8x8` matrices. Solid white always stays exact, and solid
 black stays exact for any positive threshold (`monoThreshold > 0`).
 The GIF encoder accepts every `DitherMode` (`GifEncoderOptions.Dither`) when it has to reduce a page to 256 colors.
+
+### Pixel Formats & Color Spaces
+
+`RasterImage` supports ten `PixelFormat`s. The original four keep their values (`Rgba32 = 0`, `Rgb24 = 1`,
+`Gray8 = 2`, `Mono1 = 3`); six were added after them:
+
+| Format | Bits | Layout |
+|---|---|---|
+| `Bgra32` / `Bgr24` | 32 / 24 | 8-bit channels in B, G, R(, A) order (Windows / GDI layout) |
+| `GrayAlpha16` | 16 | 8-bit gray, then 8-bit straight alpha |
+| `Rgba64` / `Rgb48` / `Gray16` | 64 / 48 / 16 | 16-bit little-endian channels |
+
+`GetBitsPerPixel()`, `CalculateStride(width)`, `CalculateBufferSize(width, height)`, `Is16Bit()`, `HasAlpha()` and
+`IsGrayFamily()` describe each format. `ConvertTo` converts between any two formats. Widening is exact (`v × 257`) and
+narrowing rounds (`(v + 128) / 257`). Gray uses the integer BT.601 luma at the precision of the wider side. Alpha is
+kept when both formats have it. An ICC profile is kept when both formats are gray or both are RGB.
+
+Every operation works on every format and keeps it. 16-bit images keep their full precision through resizing,
+rotation, warps, filters, color adjustments, `DrawImage` and `Draw`. `GetPixel64`/`SetPixel64` read and write
+`Rgba64Color` values (`FromRgbaColor`/`ToRgbaColor`/`ToGray16`).
+
+```csharp
+RasterImage deep = scan.ConvertTo(PixelFormat.Rgb48).Levels(12, 240).Resize(2000, 1500);   // no 8-bit banding
+deep.SetPixel64(0, 0, new Rgba64Color(65535, 32768, 1));
+
+var png = new PngCodec { PreserveHighBitDepth = true };   // decode 16-bit PNGs to Gray16 / Rgb48 / Rgba64
+```
+
+PNG and TIFF write 16-bit and gray + alpha natively. BMP writes `Bgra32`/`Bgr24` rows as stored. JPEG, GIF and PDF
+reduce other formats to their 8-bit equivalents. By default, 16-bit PNGs still decode to 8 bits (the high byte of each
+sample), as before.
+
+`ColorSpaceConverter` converts `RgbaColor` and `Rgba64Color` to and from these color types:
+- `LinearRgbColor`
+- `HslColor`, `HsvColor`
+- `CmykColor` (naive, K = 1 − max)
+- `CieXyzColor` (D65)
+- `CieLabColor`, `CieLchColor`
+- `YCbCrColor` (full-range JFIF / BT.601, on a 0–255 scale)
+
+It also computes the ΔE*76 and CIEDE2000 color differences. CIEDE2000 matches the test data of Sharma, Wu & Dalal
+(2005).
+
+```csharp
+CieLabColor a = ColorSpaceConverter.ToCieLab(new RgbaColor(200, 30, 40));
+CieLabColor b = ColorSpaceConverter.ToCieLab(new RgbaColor(205, 28, 45));
+double deltaE = ColorSpaceConverter.DeltaE2000(a, b);          // ~1.51: barely perceptible
+RgbaColor pastel = ColorSpaceConverter.ToRgba(ColorSpaceConverter.ToHsl(new RgbaColor(200, 30, 40)) with { L = 0.8 });
+```
 
 ### Compositing & 2D Raster Drawing
 
@@ -565,6 +614,7 @@ RasterImage srgb = IccColorConverter.ConvertToSrgb(photo);
 - **JPEG** supports the 8-bit Huffman-coded Baseline, Extended Sequential, and Progressive processes; lossless, hierarchical, arithmetic-coded, and 12-bit JPEGs are not supported. CMYK and YCCK files are read only, and converted to RGB with a simple device-independent formula rather than their ICC profile (which is dropped).
 - **Single-image formats** (PNG, JPEG, BMP) write only the first page when given a multi-page `Document`. Use `ConvertPages`/`EncodePages` for one file per page, TIFF or PDF (or GIF, as an animation) to keep all pages in one file, or `DecodeOptions.StartPage`/`PageCount` to pick a page.
 - **GIF** stores at most 256 colors per frame and no partial transparency (alpha below 128 becomes transparent, the rest opaque), resolution, or ICC profile. A multi-frame GIF without a repeat count plays once and decodes with a null `Document.Animation`; re-encoding it (also after `Rotate` or `Transform`) keeps it playing once. Other multi-page documents without an `Animation` are written to loop forever, unless `GifEncoderOptions.RepeatCount` or `GifEncoderOptions.PlayOnce` says otherwise. The encoder writes whole frames, so re-encoding an animation stored as small sub-frames can make it larger.
+- **16-bit images** are decoded at full precision only from PNG (with `PngCodec.PreserveHighBitDepth`); TIFF reads 16-bit samples as 8 bits. ICC conversion of 16-bit images and dithering to `Mono1` work at 8-bit precision.
 - **CCITT uncompressed mode** (TIFF `T4Options`/`T6Options` bit 1) is not supported; the TIFF encoder writes Group 3 as one-dimensional T.4 only (two-dimensional Group 3 is read, and written by `CcittGroup3.Encode`).
 - **PDF text rendering** uses a built-in scalable vector fallback font rather than rasterizing embedded font programs.
 - **Raster text** (`RasterCanvas.DrawText`) covers printable ASCII in one built-in stroke font; TrueType/OpenType fonts, kerning and shaping are not supported.

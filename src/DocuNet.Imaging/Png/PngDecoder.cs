@@ -63,14 +63,20 @@ internal static class PngDecoder
 
     private static readonly (int X, int Y, int Dx, int Dy)[] SinglePass = [(0, 0, 1, 1)];
 
-    public static RasterImage Decode(byte[] data, ImageDecodeLimits limits)
+    public static RasterImage Decode(byte[] data, ImageDecodeLimits limits) => Decode(data, limits, preserveHighBitDepth: false);
+
+    /// <summary>
+    /// Decodes a PNG; with <paramref name="preserveHighBitDepth"/>, 16-bit images decode to <c>Gray16</c>, <c>Rgb48</c> or
+    /// (with alpha or <c>tRNS</c>) <c>Rgba64</c> at full precision instead of keeping the high byte of every sample.
+    /// </summary>
+    public static RasterImage Decode(byte[] data, ImageDecodeLimits limits, bool preserveHighBitDepth)
     {
         if (!data.AsSpan().StartsWith(Signature))
         {
             throw new ImageCodecException("PNG: missing PNG signature");
         }
 
-        var state = new PngState();
+        var state = new PngState { PreserveHighBitDepth = preserveHighBitDepth };
         ReadChunks(data, state, limits);
         // The profile describes the source samples: gray for color types 0 and 4 even when alpha or a tRNS key expands
         // them to RGBA, RGB for color types 2, 3 and 6.
@@ -85,7 +91,15 @@ internal static class PngDecoder
     /// a file cut off between chunks ends.
     /// </summary>
     /// <exception cref="ImageCodecException">A header chunk is malformed or truncated, or the image is over the limits.</exception>
-    public static async ValueTask<DocumentInfo> IdentifyAsync(HeaderReader reader, ImageDecodeLimits limits)
+    public static ValueTask<DocumentInfo> IdentifyAsync(HeaderReader reader, ImageDecodeLimits limits) =>
+        IdentifyAsync(reader, limits, preserveHighBitDepth: false);
+
+    /// <summary>
+    /// As <see cref="IdentifyAsync(HeaderReader, ImageDecodeLimits)"/>; with <paramref name="preserveHighBitDepth"/> the
+    /// reported pixel format of a 16-bit image is the one <see cref="Decode(byte[], ImageDecodeLimits, bool)"/> returns
+    /// (<c>Gray16</c>, <c>Rgb48</c> or <c>Rgba64</c>).
+    /// </summary>
+    public static async ValueTask<DocumentInfo> IdentifyAsync(HeaderReader reader, ImageDecodeLimits limits, bool preserveHighBitDepth)
     {
         byte[] prefix = new byte[8];
         if (!await reader.TryReadAsync(prefix).ConfigureAwait(false) || !prefix.AsSpan().SequenceEqual(Signature))
@@ -93,7 +107,7 @@ internal static class PngDecoder
             throw new ImageCodecException("PNG: missing PNG signature");
         }
 
-        var state = new PngState();
+        var state = new PngState { PreserveHighBitDepth = preserveHighBitDepth };
         while (await reader.TryReadAsync(prefix).ConfigureAwait(false))
         {
             uint length = BinaryPrimitives.ReadUInt32BigEndian(prefix);
@@ -660,6 +674,16 @@ internal static class PngDecoder
     private static PixelFormat ChooseFormat(PngHeader header, PngState state)
     {
         bool hasKey = state.Transparency is not null;
+        if (state.PreserveHighBitDepth && header.BitDepth == 16)
+        {
+            return header.ColorType switch
+            {
+                0 when !hasKey => PixelFormat.Gray16,
+                2 when !hasKey => PixelFormat.Rgb48,
+                _ => PixelFormat.Rgba64,
+            };
+        }
+
         return header.ColorType switch
         {
             0 when hasKey => PixelFormat.Rgba32,
@@ -736,6 +760,9 @@ internal static class PngDecoder
         public byte[]? Palette { get; set; }
         public byte[]? Transparency { get; set; }
         public double DpiX { get; set; } = 72.0;
+
+        /// <summary>True to decode 16-bit samples to the 16-bit pixel formats instead of keeping their high byte.</summary>
+        public bool PreserveHighBitDepth { get; init; }
         public double DpiY { get; set; } = 72.0;
         public MemoryStream CompressedData { get; } = new();
 
@@ -773,8 +800,12 @@ internal static class PngDecoder
         private readonly byte[]? _trns;
         private readonly RasterImage _image;
 
+        /// <summary>True when the output keeps 16-bit samples (<c>Gray16</c>, <c>Rgb48</c>, <c>Rgba64</c>).</summary>
+        private readonly bool _wide;
+
         public PixelEmitter(PngHeader header, PngState state, RasterImage image)
         {
+            _wide = image.Format.Is16Bit();
             _bitDepth = header.BitDepth;
             _colorType = header.ColorType;
             _palette = state.Palette ?? [];
@@ -798,6 +829,26 @@ internal static class PngDecoder
                     case 3:
                         EmitIndexed(row, output, i, x);
                         break;
+                    case 4 when _wide:
+                    {
+                        int g = SampleReader.Read(row, i * 2, _bitDepth);
+                        Put16(output, x, g, g, g, SampleReader.Read(row, (i * 2) + 1, _bitDepth));
+                        break;
+                    }
+
+                    case 6 when _wide:
+                    {
+                        int s = i * 4;
+                        Put16(
+                            output,
+                            x,
+                            SampleReader.Read(row, s, _bitDepth),
+                            SampleReader.Read(row, s + 1, _bitDepth),
+                            SampleReader.Read(row, s + 2, _bitDepth),
+                            SampleReader.Read(row, s + 3, _bitDepth));
+                        break;
+                    }
+
                     case 4:
                     {
                         byte g = SampleReader.To8Bit(SampleReader.Read(row, i * 2, _bitDepth), _bitDepth);
@@ -835,6 +886,13 @@ internal static class PngDecoder
                 return;
             }
 
+            if (_wide)
+            {
+                int key16 = _trns is null ? -1 : (_trns[0] << 8) | _trns[1];
+                Put16(output, x, sample, sample, sample, sample == key16 ? 0 : 65535);
+                return;
+            }
+
             byte g = SampleReader.To8Bit(sample, _bitDepth);
             if (_trns is null)
             {
@@ -860,7 +918,41 @@ internal static class PngDecoder
                 alpha = 0;
             }
 
+            if (_wide)
+            {
+                Put16(output, x, r, g, b, alpha == 0 ? 0 : 65535);
+                return;
+            }
+
             Put(output, x, SampleReader.To8Bit(r, _bitDepth), SampleReader.To8Bit(g, _bitDepth), SampleReader.To8Bit(b, _bitDepth), alpha);
+        }
+
+        /// <summary>Writes 16-bit samples to pixel <paramref name="x"/> of a <c>Gray16</c>, <c>Rgb48</c> or <c>Rgba64</c> row.</summary>
+        private void Put16(Span<byte> output, int x, int r, int g, int b, int a)
+        {
+            switch (_image.Format)
+            {
+                case PixelFormat.Gray16:
+                    BinaryPrimitives.WriteUInt16LittleEndian(output[(x * 2)..], (ushort)g);
+                    break;
+                case PixelFormat.Rgb48:
+                {
+                    int d = x * 6;
+                    BinaryPrimitives.WriteUInt16LittleEndian(output[d..], (ushort)r);
+                    BinaryPrimitives.WriteUInt16LittleEndian(output[(d + 2)..], (ushort)g);
+                    BinaryPrimitives.WriteUInt16LittleEndian(output[(d + 4)..], (ushort)b);
+                    break;
+                }
+                default:
+                {
+                    int d = x * 8;
+                    BinaryPrimitives.WriteUInt16LittleEndian(output[d..], (ushort)r);
+                    BinaryPrimitives.WriteUInt16LittleEndian(output[(d + 2)..], (ushort)g);
+                    BinaryPrimitives.WriteUInt16LittleEndian(output[(d + 4)..], (ushort)b);
+                    BinaryPrimitives.WriteUInt16LittleEndian(output[(d + 6)..], (ushort)a);
+                    break;
+                }
+            }
         }
 
         private void EmitIndexed(ReadOnlySpan<byte> row, Span<byte> output, int i, int x)

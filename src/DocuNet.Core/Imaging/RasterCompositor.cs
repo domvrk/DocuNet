@@ -8,12 +8,13 @@ namespace DocuNet.Core.Imaging;
 /// single pixels of every <see cref="PixelFormat"/> in that space.
 /// </summary>
 /// <remarks>
-/// Formats without alpha (<see cref="PixelFormat.Rgb24"/>, <see cref="PixelFormat.Gray8"/>,
-/// <see cref="PixelFormat.Mono1"/>) are read as opaque. When a result is not opaque there, it is flattened onto white
-/// (the library's default background for these formats): <c>C = co + (1 − αo)</c>. Gray pixels are composited as
-/// <c>R = G = B = gray</c> and reduced back with the BT.601 weights of <see cref="RgbaColor.ToGray8"/>;
-/// <see cref="PixelFormat.Mono1"/> stores white when that gray is at least 128. On <see cref="PixelFormat.Rgba32"/> a
-/// result whose rounded alpha is 0 is stored as transparent black.
+/// Formats without alpha (<see cref="PixelFormat.Rgb24"/>, <see cref="PixelFormat.Bgr24"/>, <see cref="PixelFormat.Rgb48"/>,
+/// <see cref="PixelFormat.Gray8"/>, <see cref="PixelFormat.Gray16"/>, <see cref="PixelFormat.Mono1"/>) are read as opaque.
+/// When a result is not opaque there, it is flattened onto white (the library's default background for these formats):
+/// <c>C = co + (1 − αo)</c>. Gray pixels are composited as <c>R = G = B = gray</c> and reduced back with the BT.601
+/// weights of <see cref="RgbaColor.ToGray8"/> (<see cref="Rgba64Color.ToGray16"/> for 16-bit gray);
+/// <see cref="PixelFormat.Mono1"/> stores white when that gray is at least 128. On the formats with alpha a result whose
+/// rounded alpha is 0 is stored as transparent black. 16-bit formats are read and written at 16-bit precision.
 /// </remarks>
 internal static class RasterCompositor
 {
@@ -127,34 +128,37 @@ internal static class RasterCompositor
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void Read(ReadOnlySpan<byte> row, PixelFormat format, int x, out double r, out double g, out double b, out double a)
     {
-        const double Scale = 1.0 / 255.0;
+        const double Scale = 255.0; // divided by, not multiplied by its reciprocal, so exact midpoints stay exact
         switch (format)
         {
             case PixelFormat.Rgba32:
             {
                 int i = x * 4;
-                r = row[i] * Scale;
-                g = row[i + 1] * Scale;
-                b = row[i + 2] * Scale;
-                a = row[i + 3] * Scale;
+                r = row[i] / Scale;
+                g = row[i + 1] / Scale;
+                b = row[i + 2] / Scale;
+                a = row[i + 3] / Scale;
                 return;
             }
             case PixelFormat.Rgb24:
             {
                 int i = x * 3;
-                r = row[i] * Scale;
-                g = row[i + 1] * Scale;
-                b = row[i + 2] * Scale;
+                r = row[i] / Scale;
+                g = row[i + 1] / Scale;
+                b = row[i + 2] / Scale;
                 a = 1;
                 return;
             }
             case PixelFormat.Gray8:
-                r = g = b = row[x] * Scale;
+                r = g = b = row[x] / Scale;
+                a = 1;
+                return;
+            case PixelFormat.Mono1:
+                r = g = b = (row[x >> 3] >> (7 - (x & 7))) & 1;
                 a = 1;
                 return;
             default:
-                r = g = b = (row[x >> 3] >> (7 - (x & 7))) & 1;
-                a = 1;
+                PixelAccess.ReadUnit(row, format, x, out r, out g, out b, out a);
                 return;
         }
     }
@@ -165,6 +169,12 @@ internal static class RasterCompositor
     /// </summary>
     public static void Write(Span<byte> row, PixelFormat format, int x, double pr, double pg, double pb, double alpha)
     {
+        if (format.IsExtended())
+        {
+            WriteExtended(row, format, x, pr, pg, pb, alpha);
+            return;
+        }
+
         if (format == PixelFormat.Rgba32)
         {
             int i = x * 4;
@@ -215,6 +225,29 @@ internal static class RasterCompositor
                 return;
             }
         }
+    }
+
+    /// <summary>
+    /// <see cref="Write"/> for the formats added after <see cref="PixelFormat.Mono1"/>, at the format's own precision:
+    /// with alpha, un-premultiplied (transparent black when the alpha rounds to 0); without, flattened onto white.
+    /// </summary>
+    private static void WriteExtended(Span<byte> row, PixelFormat format, int x, double pr, double pg, double pb, double alpha)
+    {
+        if (format.HasAlpha())
+        {
+            bool transparent = format.Is16Bit() ? PixelAccess.ToU16(alpha) == 0 : PixelAccess.ToU8(alpha) == 0;
+            if (transparent)
+            {
+                row.Slice(x * format.GetBytesPerPixel(), format.GetBytesPerPixel()).Clear();
+                return;
+            }
+
+            PixelAccess.WriteUnit(row, format, x, pr / alpha, pg / alpha, pb / alpha, alpha);
+            return;
+        }
+
+        double white = 1 - alpha;
+        PixelAccess.WriteUnit(row, format, x, pr + white, pg + white, pb + white, 1.0);
     }
 
     /// <summary>

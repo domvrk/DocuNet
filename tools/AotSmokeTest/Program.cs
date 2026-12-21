@@ -629,6 +629,79 @@ Check("RasterImage.Draw renders shapes, gradients and vector text", () =>
     }
 });
 
+Check("extended pixel formats convert, resize and round-trip", () =>
+{
+    foreach (PixelFormat format in new[] { PixelFormat.Bgra32, PixelFormat.Bgr24, PixelFormat.GrayAlpha16, PixelFormat.Rgb48, PixelFormat.Rgba64, PixelFormat.Gray16 })
+    {
+        RasterImage image = rgba.ConvertTo(format);
+        Require(image.Format == format && image.Stride == format.CalculateStride(image.Width), $"{format}: layout");
+        foreach (PixelFormat target in Enum.GetValues<PixelFormat>())
+        {
+            Require(image.ConvertTo(target).Format == target, $"{format} -> {target}");
+        }
+
+        RasterImage resized = image.Resize(23, 17, ResizeFilter.Lanczos3).Rotate(15).GaussianBlur(1.2);
+        Require(resized.Format == format, $"{format}: resize/rotate/blur changed the format");
+        Require(image.ConvertTo(format.Is16Bit() ? PixelFormat.Rgba64 : PixelFormat.Rgba32).ConvertTo(format).ReadOnlyData.SequenceEqual(image.ReadOnlyData),
+            $"{format}: widening round trip changed pixels");
+
+        foreach (DocumentFormat codec in new[] { DocumentFormat.Png, DocumentFormat.Tiff })
+        {
+            using Document decoded = registry.Decode(new MemoryStream(Encode(Document.FromRaster(image), codec)));
+            RasterImage page = decoded.Pages[0].RenderToRaster();
+            RasterImage expected = image.ConvertTo(PixelFormat.Rgba32);
+            RasterImage actual = page.ConvertTo(PixelFormat.Rgba32);
+            for (int i = 0; i < expected.ReadOnlyData.Length; i++)
+            {
+                Require(Math.Abs(expected.ReadOnlyData[i] - actual.ReadOnlyData[i]) <= 1, $"{format} via {codec}: byte {i} differs");
+            }
+        }
+    }
+
+    // 16-bit precision: PNG keeps every bit when asked to.
+    var deep = new RasterImage(300, 2, PixelFormat.Rgba64);
+    for (int x = 0; x < 300; x++)
+    {
+        deep.SetPixel64(x, 0, new Rgba64Color((ushort)(x * 211), (ushort)(65535 - (x * 97)), (ushort)(x * 13), (ushort)(65535 - x)));
+        deep.SetPixel64(x, 1, new Rgba64Color((ushort)(x * 7), (ushort)(x * 3), 1, 65535));
+    }
+
+    using var deepPng = new MemoryStream();
+    new DocuNet.Imaging.Png.PngCodec().Encode(Document.FromRaster(deep), deepPng);
+    using Document exact = new DocuNet.Imaging.Png.PngCodec { PreserveHighBitDepth = true }.Decode(new MemoryStream(deepPng.ToArray()));
+    Require(exact.Pages[0].RenderToRaster().ReadOnlyData.SequenceEqual(deep.ReadOnlyData), "16-bit PNG did not round-trip exactly");
+
+    // 1000 and 1003 are the same 8-bit level: a 16-bit bilinear upscale interpolates between them.
+    var ramp = new RasterImage(2, 1, PixelFormat.Gray16);
+    ramp.SetPixel64(0, 0, new Rgba64Color(1000, 1000, 1000));
+    ramp.SetPixel64(1, 0, new Rgba64Color(1003, 1003, 1003));
+    RasterImage up = ramp.Resize(4, 1, ResizeFilter.Bilinear);
+    ushort[] values = [up.GetPixel64(0, 0).R, up.GetPixel64(1, 0).R, up.GetPixel64(2, 0).R, up.GetPixel64(3, 0).R];
+    Require(values.SequenceEqual(new ushort[] { 1000, 1001, 1002, 1003 }), $"16-bit resize gave {string.Join(",", values)}");
+});
+
+Check("color space conversions and CIEDE2000", () =>
+{
+    var red = new RgbaColor(255, 0, 0);
+    CieLabColor lab = ColorSpaceConverter.ToCieLab(red);
+    Require(Math.Abs(lab.L - 53.2408) < 1e-3 && Math.Abs(lab.A - 80.0925) < 1e-3 && Math.Abs(lab.B - 67.2032) < 1e-3, $"red Lab {lab}");
+    Require(ColorSpaceConverter.ToRgba(lab) == red, "Lab round trip");
+    Require(ColorSpaceConverter.ToRgba(ColorSpaceConverter.ToHsl(red)) == red, "HSL round trip");
+    Require(ColorSpaceConverter.ToRgba(ColorSpaceConverter.ToHsv(red)) == red, "HSV round trip");
+    Require(ColorSpaceConverter.ToRgba(ColorSpaceConverter.ToCmyk(red)) == red, "CMYK round trip");
+    Require(ColorSpaceConverter.ToRgba(ColorSpaceConverter.ToYCbCr(red)) == red, "YCbCr round trip");
+    Require(ColorSpaceConverter.ToRgba(ColorSpaceConverter.ToCieLch(red)) == red, "LCh round trip");
+    var wide = new Rgba64Color(12345, 54321, 999, 40000);
+    Require(ColorSpaceConverter.ToRgba64(ColorSpaceConverter.ToCieLab(wide), wide.A) == wide, "16-bit Lab round trip");
+
+    // Sharma, Wu & Dalal (2005) test pairs 1, 17 and 34.
+    double d1 = ColorSpaceConverter.DeltaE2000(new CieLabColor(50, 2.6772, -79.7751), new CieLabColor(50, 0, -82.7485));
+    double d17 = ColorSpaceConverter.DeltaE2000(new CieLabColor(50, 2.5, 0), new CieLabColor(73, 25, -18));
+    double d34 = ColorSpaceConverter.DeltaE2000(new CieLabColor(2.0776, 0.0795, -1.1350), new CieLabColor(0.9033, -0.0636, -0.5514));
+    Require(Math.Abs(d1 - 2.0425) < 1e-4 && Math.Abs(d17 - 27.1492) < 1e-4 && Math.Abs(d34 - 0.9082) < 1e-4, $"CIEDE2000 {d1} {d17} {d34}");
+    Require(Math.Abs(ColorSpaceConverter.DeltaE76(new CieLabColor(50, 0, 0), new CieLabColor(53, 4, 0)) - 5) < 1e-12, "DeltaE76");
+});
+
 Check("limits are enforced", () =>
 {
     try

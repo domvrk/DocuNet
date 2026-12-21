@@ -137,7 +137,8 @@ public sealed partial class RasterImage
     /// Returns a copy of this image (pixels included) that carries <paramref name="iccProfile"/> as its ICC profile.
     /// The bytes are copied, so later changes to the caller's buffer do not affect the image. An empty span returns a
     /// copy without a profile. The profile is stored as given: callers should only attach a profile whose color space
-    /// matches the pixel format (RGB for <c>Rgb24</c>/<c>Rgba32</c>, gray for <c>Gray8</c>/<c>Mono1</c>).
+    /// matches the pixel format (RGB for <c>Rgb24</c>/<c>Rgba32</c>/<c>Bgr24</c>/<c>Bgra32</c>/<c>Rgb48</c>/<c>Rgba64</c>,
+    /// gray for <c>Gray8</c>/<c>Mono1</c>/<c>GrayAlpha16</c>/<c>Gray16</c>; see <see cref="PixelFormatExtensions.IsGrayFamily"/>).
     /// </summary>
     public RasterImage WithIccProfile(ReadOnlySpan<byte> iccProfile) =>
         CopyWithMetadata(iccProfile.IsEmpty ? null : iccProfile.ToArray(), ExifProfileData, XmpProfileData);
@@ -168,12 +169,13 @@ public sealed partial class RasterImage
             : target;
 
     /// <summary>
-    /// True when both formats belong to the same color family, RGB (<c>Rgb24</c>, <c>Rgba32</c>) or gray
-    /// (<c>Gray8</c>, <c>Mono1</c>), so that a color profile valid for one is valid for the other.
+    /// True when both formats belong to the same color family, RGB (<c>Rgb24</c>, <c>Rgba32</c>, <c>Bgr24</c>,
+    /// <c>Bgra32</c>, <c>Rgb48</c>, <c>Rgba64</c>) or gray (<c>Gray8</c>, <c>Mono1</c>, <c>GrayAlpha16</c>, <c>Gray16</c>),
+    /// so that a color profile valid for one is valid for the other.
     /// </summary>
     internal static bool IsSameColorFamily(PixelFormat a, PixelFormat b) => IsGrayFamily(a) == IsGrayFamily(b);
 
-    private static bool IsGrayFamily(PixelFormat format) => format is PixelFormat.Gray8 or PixelFormat.Mono1;
+    private static bool IsGrayFamily(PixelFormat format) => format.IsGrayFamily();
 
     private byte[] CopyPixels()
     {
@@ -199,6 +201,10 @@ public sealed partial class RasterImage
     }
 
     /// <summary>Reads a single pixel at (x, y) as an <see cref="RgbaColor"/> regardless of underlying format.</summary>
+    /// <remarks>
+    /// 16-bit channels are rounded to 8 bits (<c>(v + 128) / 257</c>); use <see cref="GetPixel64"/> to read them at full
+    /// precision. Formats without alpha read as opaque.
+    /// </remarks>
     public RgbaColor GetPixel(int x, int y)
     {
         ValidateCoordinates(x, y);
@@ -210,11 +216,42 @@ public sealed partial class RasterImage
             PixelFormat.Rgb24 => new RgbaColor(row[x * 3], row[(x * 3) + 1], row[(x * 3) + 2], 255),
             PixelFormat.Gray8 => new RgbaColor(row[x], row[x], row[x], 255),
             PixelFormat.Mono1 => ((row[x >> 3] >> (7 - (x & 7))) & 1) != 0 ? RgbaColor.White : RgbaColor.Black,
-            _ => throw new InvalidOperationException($"Unsupported pixel format: {Format}")
+            _ => PixelAccess.Read(row, Format, x),
         };
     }
 
+    /// <summary>
+    /// Reads a single pixel at (x, y) as a 16-bit <see cref="Rgba64Color"/> regardless of underlying format: 16-bit
+    /// formats are read exactly, 8-bit channels are widened exactly (<c>v × 257</c>).
+    /// </summary>
+    /// <param name="x">The column, from 0 to <see cref="Width"/> − 1.</param>
+    /// <param name="y">The row, from 0 to <see cref="Height"/> − 1.</param>
+    /// <returns>The pixel's color; formats without alpha read as opaque.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">The coordinates are outside the image.</exception>
+    public Rgba64Color GetPixel64(int x, int y)
+    {
+        ValidateCoordinates(x, y);
+        return PixelAccess.Read64(GetReadOnlyRowSpan(y), Format, x);
+    }
+
+    /// <summary>
+    /// Writes a single pixel at (x, y) from a 16-bit <see cref="Rgba64Color"/>: stored exactly in 16-bit formats and
+    /// rounded to the nearest 8-bit value (<c>(v + 128) / 257</c>) in 8-bit formats. Gray formats store the BT.601 luma
+    /// (<see cref="Rgba64Color.ToGray16"/>), formats without alpha drop it, and <see cref="PixelFormat.Mono1"/> stores
+    /// white when the 8-bit gray level is at least 128.
+    /// </summary>
+    /// <param name="x">The column, from 0 to <see cref="Width"/> − 1.</param>
+    /// <param name="y">The row, from 0 to <see cref="Height"/> − 1.</param>
+    /// <param name="color">The color.</param>
+    /// <exception cref="ArgumentOutOfRangeException">The coordinates are outside the image.</exception>
+    public void SetPixel64(int x, int y, Rgba64Color color)
+    {
+        ValidateCoordinates(x, y);
+        PixelAccess.Write64(GetRowSpan(y), Format, x, color);
+    }
+
     /// <summary>Writes a single pixel at (x, y), converting from <see cref="RgbaColor"/> to the image's native format.</summary>
+    /// <remarks>16-bit formats store each channel widened exactly (<c>v × 257</c>).</remarks>
     public void SetPixel(int x, int y, RgbaColor color)
     {
         ValidateCoordinates(x, y);
@@ -242,22 +279,9 @@ public sealed partial class RasterImage
             case PixelFormat.Gray8:
                 row[x] = color.ToGray8();
                 break;
-            case PixelFormat.Mono1:
-            {
-                int byteIndex = x >> 3;
-                byte mask = (byte)(1 << (7 - (x & 7)));
-                if (color.ToGray8() >= 128)
-                {
-                    row[byteIndex] |= mask;
-                }
-                else
-                {
-                    row[byteIndex] &= (byte)~mask;
-                }
-                break;
-            }
             default:
-                throw new InvalidOperationException($"Unsupported pixel format: {Format}");
+                PixelAccess.Write(row, Format, x, color);
+                break;
         }
     }
 
@@ -266,9 +290,21 @@ public sealed partial class RasterImage
     /// Returns a fresh copy if the format already matches so callers own the returned buffer.
     /// </summary>
     /// <remarks>
-    /// The EXIF and XMP profiles are always kept. The ICC profile is kept when the target stays in the same color family (<c>Rgba32</c> ↔ <c>Rgb24</c>,
-    /// <c>Gray8</c> ↔ <c>Mono1</c>) and dropped when the conversion crosses families (RGB ↔ gray), because an RGB
-    /// profile cannot describe gray pixels and vice versa. The conversion itself is not color managed.
+    /// <para>
+    /// The EXIF and XMP profiles are always kept. The ICC profile is kept when the target stays in the same color family
+    /// (RGB: <c>Rgba32</c>, <c>Rgb24</c>, <c>Bgra32</c>, <c>Bgr24</c>, <c>Rgb48</c>, <c>Rgba64</c>; gray: <c>Gray8</c>,
+    /// <c>Mono1</c>, <c>GrayAlpha16</c>, <c>Gray16</c>) and dropped when the conversion crosses families (RGB ↔ gray),
+    /// because an RGB profile cannot describe gray pixels and vice versa. The conversion itself is not color managed.
+    /// </para>
+    /// <para>
+    /// Channel precision converts exactly: 8-bit values widen to 16 bits as <c>v × 257</c> (0 → 0, 255 → 65535) and
+    /// 16-bit values narrow to the nearest 8-bit value, <c>(v + 128) / 257</c>, so 8 → 16 → 8 is lossless. BGR formats
+    /// swap the channel order. Gray targets store the BT.601 luma (<see cref="RgbaColor.ToGray8"/>, or
+    /// <see cref="Rgba64Color.ToGray16"/> when either side is 16-bit). Alpha is kept between formats that have it, is
+    /// dropped (not composited) when the target has none, and is opaque when the source has none.
+    /// <see cref="PixelFormat.Mono1"/> targets are white where the 8-bit gray level is at least
+    /// <paramref name="monoThreshold"/>.
+    /// </para>
     /// </remarks>
     public RasterImage ConvertTo(PixelFormat targetFormat, byte monoThreshold = 128)
     {
@@ -354,6 +390,12 @@ public sealed partial class RasterImage
             return;
         }
 
+        if (srcFormat.IsExtended() || dstFormat.IsExtended())
+        {
+            ConvertExtendedScanline(src, srcFormat, dst, dstFormat, width, monoThreshold);
+            return;
+        }
+
         // General path: decode each pixel to RgbaColor, then encode to dstFormat.
         for (int x = 0; x < width; x++)
         {
@@ -391,6 +433,73 @@ public sealed partial class RasterImage
                 default:
                     throw new InvalidOperationException($"Unsupported destination format: {dstFormat}");
             }
+        }
+    }
+
+    /// <summary>
+    /// Converts one scanline where either side is one of the formats added after <see cref="PixelFormat.Mono1"/>
+    /// (into a zeroed destination). Channel swaps and 8 ↔ 16-bit widening of the same layout have fast paths; the rest
+    /// go pixel by pixel through <see cref="Rgba64Color"/> when either side is 16-bit, and <see cref="RgbaColor"/> otherwise.
+    /// </summary>
+    private static void ConvertExtendedScanline(
+        ReadOnlySpan<byte> src, PixelFormat srcFormat, Span<byte> dst, PixelFormat dstFormat, int width, byte monoThreshold)
+    {
+        switch ((srcFormat, dstFormat))
+        {
+            case (PixelFormat.Rgba32, PixelFormat.Bgra32):
+            case (PixelFormat.Bgra32, PixelFormat.Rgba32):
+                for (int i = 0; i < width * 4; i += 4)
+                {
+                    dst[i] = src[i + 2];
+                    dst[i + 1] = src[i + 1];
+                    dst[i + 2] = src[i];
+                    dst[i + 3] = src[i + 3];
+                }
+
+                return;
+            case (PixelFormat.Rgb24, PixelFormat.Bgr24):
+            case (PixelFormat.Bgr24, PixelFormat.Rgb24):
+                for (int i = 0; i < width * 3; i += 3)
+                {
+                    dst[i] = src[i + 2];
+                    dst[i + 1] = src[i + 1];
+                    dst[i + 2] = src[i];
+                }
+
+                return;
+            case (PixelFormat.Rgba32, PixelFormat.Rgba64):
+            case (PixelFormat.Rgb24, PixelFormat.Rgb48):
+            case (PixelFormat.Gray8, PixelFormat.Gray16):
+                for (int i = 0; i < width * dstFormat.GetChannelCount(); i++)
+                {
+                    PixelAccess.WriteU16(dst, i * 2, Rgba64Color.To16(src[i]));
+                }
+
+                return;
+            case (PixelFormat.Rgba64, PixelFormat.Rgba32):
+            case (PixelFormat.Rgb48, PixelFormat.Rgb24):
+            case (PixelFormat.Gray16, PixelFormat.Gray8):
+                for (int i = 0; i < width * dstFormat.GetChannelCount(); i++)
+                {
+                    dst[i] = Rgba64Color.To8(PixelAccess.ReadU16(src, i * 2));
+                }
+
+                return;
+        }
+
+        if (srcFormat.Is16Bit() || dstFormat.Is16Bit())
+        {
+            for (int x = 0; x < width; x++)
+            {
+                PixelAccess.Write64(dst, dstFormat, x, PixelAccess.Read64(src, srcFormat, x), monoThreshold);
+            }
+
+            return;
+        }
+
+        for (int x = 0; x < width; x++)
+        {
+            PixelAccess.Write(dst, dstFormat, x, PixelAccess.Read(src, srcFormat, x), monoThreshold);
         }
     }
 

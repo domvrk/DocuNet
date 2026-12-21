@@ -4,19 +4,35 @@ using DocuNet.Imaging.Internal;
 
 namespace DocuNet.Imaging.Png;
 
-/// <summary>Writes a <see cref="RasterImage"/> as a non-interlaced PNG in its native pixel format.</summary>
+/// <summary>
+/// Writes a <see cref="RasterImage"/> as a non-interlaced PNG in its native pixel format: <c>Rgb48</c>, <c>Rgba64</c>
+/// and <c>Gray16</c> as 16-bit color types 2, 6 and 0, <c>GrayAlpha16</c> as 8-bit gray + alpha (color type 4), and
+/// <c>Bgra32</c>/<c>Bgr24</c> as 8-bit RGBA/RGB.
+/// </summary>
 internal static class PngEncoder
 {
     private const int MaxIdatChunk = 256 * 1024;
 
     public static void Encode(RasterImage image, Stream output)
     {
+        // BGR has no PNG color type: swap to RGB (lossless, metadata kept).
+        image = image.Format switch
+        {
+            PixelFormat.Bgra32 => image.ConvertTo(PixelFormat.Rgba32),
+            PixelFormat.Bgr24 => image.ConvertTo(PixelFormat.Rgb24),
+            _ => image,
+        };
+
         (byte colorType, byte bitDepth, int bytesPerPixel) = image.Format switch
         {
             PixelFormat.Rgba32 => ((byte)6, (byte)8, 4),
             PixelFormat.Rgb24 => ((byte)2, (byte)8, 3),
             PixelFormat.Gray8 => ((byte)0, (byte)8, 1),
             PixelFormat.Mono1 => ((byte)0, (byte)1, 1),
+            PixelFormat.GrayAlpha16 => ((byte)4, (byte)8, 2),
+            PixelFormat.Rgba64 => ((byte)6, (byte)16, 8),
+            PixelFormat.Rgb48 => ((byte)2, (byte)16, 6),
+            PixelFormat.Gray16 => ((byte)0, (byte)16, 2),
             _ => throw new ArgumentException($"PNG: unsupported pixel format {image.Format}", nameof(image)),
         };
 
@@ -33,7 +49,7 @@ internal static class PngEncoder
         WriteChunk(output, "IHDR"u8, ihdr);
 
         // iCCP must precede PLTE and IDAT; an image with an iCCP chunk must not also carry sRGB (never written here).
-        if (ImageIO.ShouldWriteIccProfile(image, grayChannels: colorType == 0))
+        if (ImageIO.ShouldWriteIccProfile(image, grayChannels: colorType is 0 or 4))
         {
             WriteChunk(output, "iCCP"u8, BuildIccpChunk(image.IccProfile));
         }
@@ -55,13 +71,27 @@ internal static class PngEncoder
         phys[8] = 1; // unit: metre
         WriteChunk(output, "pHYs"u8, phys);
 
-        byte[] compressed = ImageIO.ZlibCompress(FilterRows(image, bytesPerPixel, adaptive: bitDepth == 8));
+        // PNG stores 16-bit samples big-endian; the RasterImage formats are little-endian, so the rows are byte-swapped.
+        RasterImage samples = bitDepth == 16 ? SwapSampleBytes(image) : image;
+        byte[] compressed = ImageIO.ZlibCompress(FilterRows(samples, bytesPerPixel, adaptive: bitDepth >= 8));
         for (int offset = 0; offset < compressed.Length; offset += MaxIdatChunk)
         {
             WriteChunk(output, "IDAT"u8, compressed.AsSpan(offset, Math.Min(MaxIdatChunk, compressed.Length - offset)));
         }
 
         WriteChunk(output, "IEND"u8, []);
+    }
+
+    /// <summary>A pixel-only copy of a 16-bit image with the two bytes of every sample swapped (little- to big-endian).</summary>
+    private static RasterImage SwapSampleBytes(RasterImage image)
+    {
+        byte[] swapped = image.ReadOnlyData[..image.Format.CalculateBufferSize(image.Width, image.Height)].ToArray();
+        for (int i = 0; i + 1 < swapped.Length; i += 2)
+        {
+            (swapped[i], swapped[i + 1]) = (swapped[i + 1], swapped[i]);
+        }
+
+        return new RasterImage(image.Width, image.Height, image.Format, swapped, image.DpiX, image.DpiY);
     }
 
     /// <summary>The <c>iCCP</c> chunk body: profile name, NUL, compression method 0 (zlib), compressed profile.</summary>
@@ -91,7 +121,7 @@ internal static class PngEncoder
     private static uint DpiToPixelsPerMetre(double dpi) => (uint)Math.Clamp(Math.Round(dpi / 0.0254), 1, uint.MaxValue);
 
     /// <summary>
-    /// Prefixes every row with a filter type. For 8-bit data each row uses whichever of the five filters gives the
+    /// Prefixes every row with a filter type. For 8- and 16-bit data each row uses whichever of the five filters gives the
     /// smallest sum of absolute (signed) residuals, the heuristic recommended by the PNG specification; sub-byte
     /// images use filter 0, which compresses best for them.
     /// </summary>

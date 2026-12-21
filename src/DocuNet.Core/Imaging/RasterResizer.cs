@@ -6,9 +6,12 @@ namespace DocuNet.Core.Imaging;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Filtered resampling works on 64-bit float channels. <see cref="PixelFormat.Rgba32"/> is resampled in premultiplied
-/// alpha (and un-premultiplied on output) so fully transparent pixels contribute no color; <see cref="PixelFormat.Mono1"/>
-/// is resampled as gray intensity (0 or 255) and thresholded at 128 on output.
+/// Filtered resampling works on 64-bit float channels in storage order. The formats with alpha
+/// (<see cref="PixelFormat.Rgba32"/>, <see cref="PixelFormat.Bgra32"/>, <see cref="PixelFormat.GrayAlpha16"/>,
+/// <see cref="PixelFormat.Rgba64"/>) are resampled in premultiplied alpha (and un-premultiplied on output) so fully
+/// transparent pixels contribute no color; <see cref="PixelFormat.Mono1"/> is resampled as gray intensity (0 or 255) and
+/// thresholded at 128 on output. 16-bit channels are carried on the 8-bit scale as <c>v / 257</c> with their fraction,
+/// and written back as <c>round(v × 257)</c>, so 16-bit precision is kept.
 /// </para>
 /// <para>
 /// <see cref="ResizeFilter.Box"/> weights are the exact integer overlaps of source and destination pixel footprints
@@ -267,12 +270,7 @@ internal static class RasterResizer
         }
     }
 
-    internal static int ChannelCount(PixelFormat format) => format switch
-    {
-        PixelFormat.Rgba32 => 4,
-        PixelFormat.Rgb24 => 3,
-        _ => 1,
-    };
+    internal static int ChannelCount(PixelFormat format) => format.GetChannelCount();
 
     /// <summary>
     /// Unpacks pixel <paramref name="x"/> of a source row to float channels: RGBA as premultiplied <c>(R·A, G·A, B·A, A)</c>
@@ -283,6 +281,7 @@ internal static class RasterResizer
         switch (format)
         {
             case PixelFormat.Rgba32:
+            case PixelFormat.Bgra32:
             {
                 int i = x * 4;
                 int alpha = row[i + 3];
@@ -293,6 +292,7 @@ internal static class RasterResizer
                 break;
             }
             case PixelFormat.Rgb24:
+            case PixelFormat.Bgr24:
             {
                 int i = x * 3;
                 dst[0] = row[i];
@@ -302,6 +302,35 @@ internal static class RasterResizer
             }
             case PixelFormat.Gray8:
                 dst[0] = row[x];
+                break;
+            case PixelFormat.GrayAlpha16:
+            {
+                int i = x * 2;
+                int alpha = row[i + 1];
+                dst[0] = row[i] * alpha;
+                dst[1] = alpha;
+                break;
+            }
+            case PixelFormat.Rgb48:
+            {
+                int i = x * 6;
+                dst[0] = PixelAccess.ReadU16(row, i) / 257.0;
+                dst[1] = PixelAccess.ReadU16(row, i + 2) / 257.0;
+                dst[2] = PixelAccess.ReadU16(row, i + 4) / 257.0;
+                break;
+            }
+            case PixelFormat.Rgba64:
+            {
+                int i = x * 8;
+                double alpha = PixelAccess.ReadU16(row, i + 6) / 257.0;
+                dst[0] = PixelAccess.ReadU16(row, i) / 257.0 * alpha;
+                dst[1] = PixelAccess.ReadU16(row, i + 2) / 257.0 * alpha;
+                dst[2] = PixelAccess.ReadU16(row, i + 4) / 257.0 * alpha;
+                dst[3] = alpha;
+                break;
+            }
+            case PixelFormat.Gray16:
+                dst[0] = PixelAccess.ReadU16(row, x * 2) / 257.0;
                 break;
             default:
                 dst[0] = ((row[x >> 3] >> (7 - (x & 7))) & 1) != 0 ? 255.0 : 0.0;
@@ -344,6 +373,7 @@ internal static class RasterResizer
         switch (format)
         {
             case PixelFormat.Rgba32:
+            case PixelFormat.Bgra32:
             {
                 // Keep the raw (unclamped) alpha sum: un-premultiplying by it recovers the weighted average color even
                 // where Bicubic/Lanczos ringing overshoots alpha past 255, instead of brightening the color.
@@ -363,6 +393,7 @@ internal static class RasterResizer
                 break;
             }
             case PixelFormat.Rgb24:
+            case PixelFormat.Bgr24:
             {
                 int i = x * 3;
                 dstRow[i] = ToByte(src[0] / norm);
@@ -372,6 +403,47 @@ internal static class RasterResizer
             }
             case PixelFormat.Gray8:
                 dstRow[x] = ToByte(src[0] / norm);
+                break;
+            case PixelFormat.GrayAlpha16:
+            {
+                double rawAlpha = src[1];
+                byte alphaByte = ToByte(rawAlpha / norm);
+                if (alphaByte == 0 || rawAlpha <= 0)
+                {
+                    return;
+                }
+
+                int i = x * 2;
+                dstRow[i] = ToByte(src[0] / rawAlpha);
+                dstRow[i + 1] = alphaByte;
+                break;
+            }
+            case PixelFormat.Rgb48:
+            {
+                int i = x * 6;
+                PixelAccess.WriteU16(dstRow, i, PixelAccess.ScaledToU16(src[0] / norm));
+                PixelAccess.WriteU16(dstRow, i + 2, PixelAccess.ScaledToU16(src[1] / norm));
+                PixelAccess.WriteU16(dstRow, i + 4, PixelAccess.ScaledToU16(src[2] / norm));
+                break;
+            }
+            case PixelFormat.Rgba64:
+            {
+                double rawAlpha = src[3];
+                ushort alpha = PixelAccess.ScaledToU16(rawAlpha / norm);
+                if (alpha == 0 || rawAlpha <= 0)
+                {
+                    return;
+                }
+
+                int i = x * 8;
+                PixelAccess.WriteU16(dstRow, i, PixelAccess.ScaledToU16(src[0] / rawAlpha));
+                PixelAccess.WriteU16(dstRow, i + 2, PixelAccess.ScaledToU16(src[1] / rawAlpha));
+                PixelAccess.WriteU16(dstRow, i + 4, PixelAccess.ScaledToU16(src[2] / rawAlpha));
+                PixelAccess.WriteU16(dstRow, i + 6, alpha);
+                break;
+            }
+            case PixelFormat.Gray16:
+                PixelAccess.WriteU16(dstRow, x * 2, PixelAccess.ScaledToU16(src[0] / norm));
                 break;
             default:
                 // The destination is zeroed, so only white bits are set and the row padding stays zero.

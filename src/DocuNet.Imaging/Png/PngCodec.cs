@@ -12,11 +12,15 @@ namespace DocuNet.Imaging.Png;
 /// Decoding supports every standard color type and bit depth (grayscale 1/2/4/8/16, RGB 8/16, indexed 1/2/4/8
 /// with optional <c>tRNS</c> transparency, grayscale+alpha 8/16, RGBA 8/16), all five scanline filters, Adam7
 /// interlacing and <c>pHYs</c> resolution. Results map to <c>Mono1</c> (1-bit gray), <c>Gray8</c>, <c>Rgb24</c>
-/// or <c>Rgba32</c> (whenever the image carries alpha or <c>tRNS</c>); 16-bit samples keep their high byte.
+/// or <c>Rgba32</c> (whenever the image carries alpha or <c>tRNS</c>); 16-bit samples keep their high byte, unless
+/// <see cref="PreserveHighBitDepth"/> is set, in which case 16-bit images decode to <c>Gray16</c>, <c>Rgb48</c> or
+/// (with alpha or <c>tRNS</c>) <c>Rgba64</c> at full precision.
 /// </para>
 /// <para>
 /// Encoding writes the first page of a document losslessly in its native pixel format, with adaptive
-/// per-row filtering and the page DPI stored in <c>pHYs</c>.
+/// per-row filtering and the page DPI stored in <c>pHYs</c>: <c>Rgb48</c>, <c>Rgba64</c> and <c>Gray16</c> as 16-bit
+/// PNG (color types 2, 6 and 0), <c>GrayAlpha16</c> as 8-bit gray + alpha (color type 4), and <c>Bgra32</c>/<c>Bgr24</c>
+/// as 8-bit RGBA/RGB.
 /// </para>
 /// <para>
 /// Metadata: an <c>eXIf</c> chunk (raw EXIF, whose <c>Orientation</c> becomes <see cref="Core.Imaging.RasterImage.Orientation"/>)
@@ -34,6 +38,14 @@ public sealed class PngCodec : IFormatCodec
 
     /// <summary>Creates a PNG codec with the given decode limits (or <see cref="ImageDecodeLimits.Default"/>).</summary>
     public PngCodec(ImageDecodeLimits? limits = null) => _limits = limits ?? ImageDecodeLimits.Default;
+
+    /// <summary>
+    /// When true, 16-bit PNGs decode at full precision to <c>Gray16</c> (gray), <c>Rgb48</c> (RGB) or <c>Rgba64</c>
+    /// (gray + alpha, RGBA, or gray/RGB with a <c>tRNS</c> color key). The default (false) keeps the established 8-bit
+    /// output (<c>Gray8</c>, <c>Rgb24</c>, <c>Rgba32</c>, each 16-bit sample reduced to its high byte), which every
+    /// consumer of decoded pages accepts. Images of 8 bits or fewer per sample decode the same either way.
+    /// </summary>
+    public bool PreserveHighBitDepth { get; init; }
 
     /// <inheritdoc />
     public DocumentFormat Format => DocumentFormat.Png;
@@ -62,7 +74,7 @@ public sealed class PngCodec : IFormatCodec
         }
 
         byte[] data = ImageIO.ReadAll(input, _limits, "PNG");
-        return Document.FromRaster(PngDecoder.Decode(data, _limits), DocumentFormat.Png);
+        return Document.FromRaster(PngDecoder.Decode(data, _limits, PreserveHighBitDepth), DocumentFormat.Png);
     }
 
     /// <inheritdoc />
@@ -89,7 +101,7 @@ public sealed class PngCodec : IFormatCodec
         }
 
         byte[] data = await ImageIO.ReadAllAsync(input, _limits, "PNG", cancellationToken).ConfigureAwait(false);
-        return Document.FromRaster(PngDecoder.Decode(data, _limits), DocumentFormat.Png);
+        return Document.FromRaster(PngDecoder.Decode(data, _limits, PreserveHighBitDepth), DocumentFormat.Png);
     }
 
     /// <inheritdoc />
@@ -112,7 +124,7 @@ public sealed class PngCodec : IFormatCodec
     /// </remarks>
     /// <exception cref="ImageCodecException">The headers are not those of a supported PNG, or exceed the decode limits.</exception>
     public DocumentInfo Identify(Stream input) =>
-        HeaderReader.Run(PngDecoder.IdentifyAsync(HeaderReader.ForSync(input, _limits, "PNG"), _limits));
+        HeaderReader.Run(PngDecoder.IdentifyAsync(HeaderReader.ForSync(input, _limits, "PNG"), _limits, PreserveHighBitDepth));
 
     /// <inheritdoc />
     /// <remarks>Reads the same headers as <see cref="Identify"/>, with asynchronous reads only.</remarks>
@@ -122,6 +134,6 @@ public sealed class PngCodec : IFormatCodec
     {
         ArgumentNullException.ThrowIfNull(input);
         cancellationToken.ThrowIfCancellationRequested();
-        return PngDecoder.IdentifyAsync(HeaderReader.ForAsync(input, _limits, "PNG", cancellationToken), _limits);
+        return PngDecoder.IdentifyAsync(HeaderReader.ForAsync(input, _limits, "PNG", cancellationToken), _limits, PreserveHighBitDepth);
     }
 }

@@ -740,7 +740,7 @@ public sealed class RasterImageTransformTests
 
         Assert.Equal("dither", Assert.Throws<ArgumentOutOfRangeException>(() => image.ConvertTo(PixelFormat.Mono1, (DitherMode)99)).ParamName);
         Assert.Equal("targetFormat", Assert.Throws<ArgumentOutOfRangeException>(
-            () => image.ConvertTo((PixelFormat)9, DitherMode.FloydSteinberg)).ParamName);
+            () => image.ConvertTo((PixelFormat)99, DitherMode.FloydSteinberg)).ParamName);
     }
 
     // ---------------------------------------------------------------- Review regressions

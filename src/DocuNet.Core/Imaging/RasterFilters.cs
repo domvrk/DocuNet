@@ -7,15 +7,25 @@ namespace DocuNet.Core.Imaging;
 internal delegate void FilteredRowHandler(int y, ReadOnlySpan<double> row);
 
 /// <summary>
-/// Neighborhood filters on rows of float channels, with clamp-to-edge borders: <see cref="PixelFormat.Rgba32"/> as
-/// premultiplied <c>(R·A/255, G·A/255, B·A/255, A)</c>, <see cref="PixelFormat.Rgb24"/> as RGB, and the gray formats as
-/// one gray channel (<see cref="PixelFormat.Mono1"/> as 0 or 255). Memory is bounded by the rows a kernel spans, not
-/// by the image.
+/// Neighborhood filters on rows of float channels in storage order, with clamp-to-edge borders: the formats with alpha
+/// as premultiplied colors (<c>C·A/255</c>) followed by <c>A</c>, the RGB/BGR formats as their three channels, and the
+/// gray formats as one gray channel (<see cref="PixelFormat.Mono1"/> as 0 or 255). Every channel is on the 8-bit scale
+/// <c>[0, 255]</c>: 16-bit channels enter as <c>v / 257</c> (keeping the fraction) and leave as <c>round(v × 257)</c>, so the
+/// same formulas and thresholds serve every format and 16-bit precision is kept. Memory is bounded by the rows a kernel
+/// spans, not by the image.
 /// </summary>
 internal static class RasterFilters
 {
     /// <summary>The number of float channels per pixel of <paramref name="format"/>.</summary>
     public static int Channels(PixelFormat format) => RasterResizer.ChannelCount(format);
+
+    /// <summary>
+    /// The number of integer lanes per pixel used by <see cref="DecodeIntegers"/> and <see cref="WritePixelAverage"/>:
+    /// the channel count, except for <see cref="PixelFormat.Rgba64"/>, whose exact premultiplied colors <c>C·A</c>
+    /// (up to 32 bits) are split into high and low 16-bit halves (7 lanes: <c>Ch₀..₂, A, Cl₀..₂</c>) so the 64-bit sums
+    /// of a <see cref="RasterImage.MaxBoxBlurRadius"/> window cannot overflow.
+    /// </summary>
+    public static int IntegerLanes(PixelFormat format) => format == PixelFormat.Rgba64 ? 7 : Channels(format);
 
     /// <summary>Decodes row <paramref name="y"/> of <paramref name="source"/> to float channels (premultiplied for <see cref="PixelFormat.Rgba32"/>).</summary>
     public static void DecodeRow(RasterImage source, int y, Span<float> dst)
@@ -25,6 +35,7 @@ internal static class RasterFilters
         switch (source.Format)
         {
             case PixelFormat.Rgba32:
+            case PixelFormat.Bgra32:
                 for (int i = 0; i < width * 4; i += 4)
                 {
                     float alpha = row[i + 3];
@@ -36,10 +47,40 @@ internal static class RasterFilters
 
                 break;
             case PixelFormat.Rgb24:
+            case PixelFormat.Bgr24:
             case PixelFormat.Gray8:
                 for (int i = 0; i < dst.Length; i++)
                 {
                     dst[i] = row[i];
+                }
+
+                break;
+            case PixelFormat.GrayAlpha16:
+                for (int i = 0; i < width * 2; i += 2)
+                {
+                    float alpha = row[i + 1];
+                    dst[i] = row[i] * alpha / 255f;
+                    dst[i + 1] = alpha;
+                }
+
+                break;
+            case PixelFormat.Rgb48:
+            case PixelFormat.Gray16:
+                for (int i = 0; i < dst.Length; i++)
+                {
+                    dst[i] = (float)(PixelAccess.ReadU16(row, i * 2) / 257.0);
+                }
+
+                break;
+            case PixelFormat.Rgba64:
+                for (int i = 0; i < width * 4; i += 4)
+                {
+                    double alpha = PixelAccess.ReadU16(row, (i + 3) * 2) / 257.0;
+                    double scale = alpha / 255.0 / 257.0;
+                    dst[i] = (float)(PixelAccess.ReadU16(row, i * 2) * scale);
+                    dst[i + 1] = (float)(PixelAccess.ReadU16(row, (i + 1) * 2) * scale);
+                    dst[i + 2] = (float)(PixelAccess.ReadU16(row, (i + 2) * 2) * scale);
+                    dst[i + 3] = (float)alpha;
                 }
 
                 break;
@@ -54,15 +95,90 @@ internal static class RasterFilters
     }
 
     /// <summary>
-    /// Encodes float channels into a zeroed destination row: values are clamped and rounded; <see cref="PixelFormat.Rgba32"/>
-    /// is un-premultiplied (a pixel whose alpha rounds to 0 stays transparent black), and <see cref="PixelFormat.Mono1"/>
-    /// is white when the rounded gray level is at least 128 (the padding bits stay zero).
+    /// Decodes row <paramref name="y"/> of <paramref name="source"/> to straight (not premultiplied) channels in storage
+    /// order on the 8-bit scale, alpha last for the formats that have it (<see cref="PixelFormat.Mono1"/> as 0 or 255).
+    /// </summary>
+    public static void DecodeStraightRow(RasterImage source, int y, Span<double> dst)
+    {
+        ReadOnlySpan<byte> row = source.GetReadOnlyRowSpan(y);
+        int width = source.Width;
+        switch (source.Format)
+        {
+            case PixelFormat.Mono1:
+                for (int x = 0; x < width; x++)
+                {
+                    dst[x] = ((row[x >> 3] >> (7 - (x & 7))) & 1) != 0 ? 255.0 : 0.0;
+                }
+
+                break;
+            case PixelFormat.Rgb48:
+            case PixelFormat.Rgba64:
+            case PixelFormat.Gray16:
+                for (int i = 0; i < width * source.Format.GetChannelCount(); i++)
+                {
+                    dst[i] = PixelAccess.ReadU16(row, i * 2) / 257.0;
+                }
+
+                break;
+            default:
+                for (int i = 0; i < width * source.Format.GetChannelCount(); i++)
+                {
+                    dst[i] = row[i];
+                }
+
+                break;
+        }
+    }
+
+    /// <summary>
+    /// Encodes straight channels (laid out as by <see cref="DecodeStraightRow"/>) into a zeroed destination row, clamped
+    /// and rounded to the format's precision; a pixel whose alpha rounds to 0 stays transparent black, and
+    /// <see cref="PixelFormat.Mono1"/> is white at a rounded gray level of at least 128.
+    /// </summary>
+    public static void EncodeStraightRow(ReadOnlySpan<double> src, PixelFormat format, Span<byte> dstRow, int width)
+    {
+        if (!format.HasAlpha())
+        {
+            EncodeRow(src, format, dstRow, width);
+            return;
+        }
+
+        int channels = format.GetChannelCount();
+        bool wide = format.Is16Bit();
+        for (int i = 0; i < width * channels; i += channels)
+        {
+            double alpha = src[i + channels - 1];
+            if (wide ? PixelAccess.ScaledToU16(alpha) == 0 : ToByte(alpha) == 0)
+            {
+                continue; // transparent black
+            }
+
+            for (int c = 0; c < channels; c++)
+            {
+                if (wide)
+                {
+                    PixelAccess.WriteU16(dstRow, (i + c) * 2, PixelAccess.ScaledToU16(src[i + c]));
+                }
+                else
+                {
+                    dstRow[i + c] = ToByte(src[i + c]);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Encodes float channels into a zeroed destination row: values are clamped and rounded (16-bit channels from the
+    /// 8-bit scale as <c>round(v × 257)</c>); the formats with alpha are un-premultiplied (a pixel whose alpha rounds to
+    /// 0 stays transparent black), and <see cref="PixelFormat.Mono1"/> is white when the rounded gray level is at least
+    /// 128 (the padding bits stay zero).
     /// </summary>
     public static void EncodeRow(ReadOnlySpan<double> src, PixelFormat format, Span<byte> dstRow, int width)
     {
         switch (format)
         {
             case PixelFormat.Rgba32:
+            case PixelFormat.Bgra32:
                 for (int i = 0; i < width * 4; i += 4)
                 {
                     double alpha = src[i + 3];
@@ -81,10 +197,52 @@ internal static class RasterFilters
 
                 break;
             case PixelFormat.Rgb24:
+            case PixelFormat.Bgr24:
             case PixelFormat.Gray8:
-                for (int i = 0; i < src.Length; i++)
+                for (int i = 0; i < width * format.GetChannelCount(); i++)
                 {
                     dstRow[i] = ToByte(src[i]);
+                }
+
+                break;
+            case PixelFormat.GrayAlpha16:
+                for (int i = 0; i < width * 2; i += 2)
+                {
+                    double alpha = src[i + 1];
+                    byte alphaByte = ToByte(alpha);
+                    if (alphaByte == 0)
+                    {
+                        continue;
+                    }
+
+                    dstRow[i] = ToByte(src[i] * 255.0 / alpha);
+                    dstRow[i + 1] = alphaByte;
+                }
+
+                break;
+            case PixelFormat.Rgb48:
+            case PixelFormat.Gray16:
+                for (int i = 0; i < width * format.GetChannelCount(); i++)
+                {
+                    PixelAccess.WriteU16(dstRow, i * 2, PixelAccess.ScaledToU16(src[i]));
+                }
+
+                break;
+            case PixelFormat.Rgba64:
+                for (int i = 0; i < width * 4; i += 4)
+                {
+                    double alpha = src[i + 3];
+                    ushort alpha16 = PixelAccess.ScaledToU16(alpha);
+                    if (alpha16 == 0)
+                    {
+                        continue;
+                    }
+
+                    double scale = 255.0 / alpha;
+                    PixelAccess.WriteU16(dstRow, i * 2, PixelAccess.ScaledToU16(src[i] * scale));
+                    PixelAccess.WriteU16(dstRow, (i + 1) * 2, PixelAccess.ScaledToU16(src[i + 1] * scale));
+                    PixelAccess.WriteU16(dstRow, (i + 2) * 2, PixelAccess.ScaledToU16(src[i + 2] * scale));
+                    PixelAccess.WriteU16(dstRow, (i + 3) * 2, alpha16);
                 }
 
                 break;
@@ -317,7 +475,7 @@ internal static class RasterFilters
         int width = source.Width;
         int height = source.Height;
         PixelFormat format = source.Format;
-        int channels = Channels(format);
+        int channels = IntegerLanes(format);
         int rowLength = width * channels;
         long[] ints = new long[rowLength];
         long[] horizontal = new long[rowLength];
@@ -389,13 +547,51 @@ internal static class RasterFilters
         }
     }
 
-    /// <summary>Decodes a row to integers: <see cref="PixelFormat.Rgba32"/> as <c>(R·A, G·A, B·A, A)</c>, others as their 8-bit values.</summary>
+    /// <summary>
+    /// Decodes a row to integers in storage order: the 8-bit formats with alpha as exact premultiplied <c>(C·A, ..., A)</c>,
+    /// <see cref="PixelFormat.Rgba64"/> as the exact products <c>C·A</c> split into high and low 16-bit halves (see
+    /// <see cref="IntegerLanes"/>), the others as their 8- or 16-bit values. <paramref name="dst"/> holds
+    /// <c>width × IntegerLanes(format)</c> values.
+    /// </summary>
     public static void DecodeIntegers(RasterImage source, int y, long[] dst)
     {
         ReadOnlySpan<byte> row = source.GetReadOnlyRowSpan(y);
         switch (source.Format)
         {
+            case PixelFormat.GrayAlpha16:
+                for (int i = 0; i < dst.Length; i += 2)
+                {
+                    int alpha = row[i + 1];
+                    dst[i] = row[i] * alpha;
+                    dst[i + 1] = alpha;
+                }
+
+                break;
+            case PixelFormat.Rgb48:
+            case PixelFormat.Gray16:
+                for (int i = 0; i < dst.Length; i++)
+                {
+                    dst[i] = PixelAccess.ReadU16(row, i * 2);
+                }
+
+                break;
+            case PixelFormat.Rgba64:
+                for (int i = 0, p = 0; i < dst.Length; i += 7, p += 8)
+                {
+                    long alpha = PixelAccess.ReadU16(row, p + 6);
+                    for (int c = 0; c < 3; c++)
+                    {
+                        long product = PixelAccess.ReadU16(row, p + (c * 2)) * alpha; // exact, < 2³²
+                        dst[i + c] = product >> 16;
+                        dst[i + 4 + c] = product & 0xFFFF;
+                    }
+
+                    dst[i + 3] = alpha;
+                }
+
+                break;
             case PixelFormat.Rgba32:
+            case PixelFormat.Bgra32:
                 for (int i = 0; i < dst.Length; i += 4)
                 {
                     int alpha = row[i + 3];
@@ -407,6 +603,7 @@ internal static class RasterFilters
 
                 break;
             case PixelFormat.Rgb24:
+            case PixelFormat.Bgr24:
             case PixelFormat.Gray8:
                 for (int i = 0; i < dst.Length; i++)
                 {
@@ -430,7 +627,7 @@ internal static class RasterFilters
     /// </summary>
     public static void WriteAverages(ReadOnlySpan<long> sums, PixelFormat format, long count, Span<byte> dstRow, int width)
     {
-        int channels = Channels(format);
+        int channels = IntegerLanes(format);
         for (int x = 0; x < width; x++)
         {
             WritePixelAverage(sums.Slice(x * channels, channels), format, count, dstRow, x);
@@ -443,6 +640,7 @@ internal static class RasterFilters
         switch (format)
         {
             case PixelFormat.Rgba32:
+            case PixelFormat.Bgra32:
             {
                 long alphaSum = sums[3];
                 byte alpha = (byte)((alphaSum + (count / 2)) / count);
@@ -459,6 +657,7 @@ internal static class RasterFilters
                 break;
             }
             case PixelFormat.Rgb24:
+            case PixelFormat.Bgr24:
             {
                 int i = x * 3;
                 dstRow[i] = (byte)((sums[0] + (count / 2)) / count);
@@ -469,6 +668,48 @@ internal static class RasterFilters
             case PixelFormat.Gray8:
                 dstRow[x] = (byte)((sums[0] + (count / 2)) / count);
                 break;
+            case PixelFormat.GrayAlpha16:
+            {
+                long alphaSum = sums[1];
+                byte alpha = (byte)((alphaSum + (count / 2)) / count);
+                if (alpha == 0)
+                {
+                    return; // transparent black
+                }
+
+                dstRow[x * 2] = (byte)((sums[0] + (alphaSum / 2)) / alphaSum);
+                dstRow[(x * 2) + 1] = alpha;
+                break;
+            }
+            case PixelFormat.Rgb48:
+            case PixelFormat.Gray16:
+                for (int c = 0; c < sums.Length; c++)
+                {
+                    PixelAccess.WriteU16(dstRow, ((x * sums.Length) + c) * 2, (ushort)((sums[c] + (count / 2)) / count));
+                }
+
+                break;
+            case PixelFormat.Rgba64:
+            {
+                long alphaSum = sums[3];
+                ushort alpha = (ushort)((alphaSum + (count / 2)) / count);
+                if (alpha == 0)
+                {
+                    return; // transparent black
+                }
+
+                int i = x * 8;
+                for (int c = 0; c < 3; c++)
+                {
+                    // Exact premultiplied sums: Σ(C·A) = Σhigh · 65536 + Σlow; C = Σ(C·A) / Σ A, rounded, in 128 bits.
+                    Int128 product = ((Int128)sums[c] << 16) + sums[4 + c];
+                    Int128 color = (product + (alphaSum / 2)) / alphaSum;
+                    PixelAccess.WriteU16(dstRow, i + (c * 2), (ushort)Int128.Min(color, 65535));
+                }
+
+                PixelAccess.WriteU16(dstRow, i + 6, alpha);
+                break;
+            }
             default:
                 if ((sums[0] + (count / 2)) / count >= 128)
                 {

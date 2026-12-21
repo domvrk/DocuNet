@@ -20,7 +20,9 @@ namespace DocuNet.Imaging.Tiff;
 /// <para>
 /// Encoding writes all pages of the document (vector pages rendered at <see cref="EncodeOptions.RenderDpi"/>)
 /// into one little-endian file, each page in its native pixel format with its DPI, using the configured
-/// compression (Deflate with the horizontal predictor by default). With <see cref="TiffCompression.CcittGroup4"/>,
+/// compression (Deflate with the horizontal predictor by default for 8-bit samples). <c>Rgb48</c>, <c>Rgba64</c> and
+/// <c>Gray16</c> are written with 16-bit samples, <c>GrayAlpha16</c> as BlackIsZero gray with an unassociated alpha
+/// sample, and <c>Bgra32</c>/<c>Bgr24</c> as RGB (decoding returns 8-bit pixels, 16-bit samples keeping their high byte). With <see cref="TiffCompression.CcittGroup4"/>,
 /// <see cref="TiffCompression.CcittGroup3"/> or <see cref="TiffCompression.CcittRle"/> every page is thresholded to
 /// 1 bit and written as a WhiteIsZero fax page in one strip.
 /// </para>
