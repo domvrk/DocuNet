@@ -360,6 +360,47 @@ smoother), or ordered dithering with the `Bayer4x4` / `Bayer8x8` matrices. Solid
 black stays exact for any positive threshold (`monoThreshold > 0`).
 The GIF encoder accepts every `DitherMode` (`GifEncoderOptions.Dither`) when it has to reduce a page to 256 colors.
 
+### Compositing & 2D Raster Drawing
+
+`DrawImage` layers one image onto another with any of 14 `BlendMode`s (W3C Compositing & Blending: `Multiply`,
+`Screen`, `Overlay`, `SoftLight`, `Difference`, … plus `Add`/`Subtract`) and 12 Porter–Duff `AlphaCompositionMode`s
+(`SrcOver` by default, `Src`, `SrcIn`, `DestOut`, `Xor`, `Clear`, …), at an `opacity` and a pixel offset or an
+`AnchorPosition`. Placement is clipped (negative or off-canvas offsets never throw), compositing is bounded to the
+overlay rectangle, and every pixel format works on both sides: images without alpha are opaque, and a non-opaque
+result on them is flattened onto white.
+
+```csharp
+// Stamp a semi-transparent logo in the bottom-right corner, then darken it into the paper texture.
+RasterImage stamped = scan.DrawImage(logo, AnchorPosition.BottomRight, opacity: 0.4);
+RasterImage inked = paper.DrawImage(signature, x: 120, y: 340, blendMode: BlendMode.Multiply);
+RasterImage cutout = photo.DrawImage(mask, alphaMode: AlphaCompositionMode.DestIn);   // keep photo where mask is
+```
+
+`Draw` runs anti-aliased vector drawing on one copy of the image (DPI, ICC, EXIF and XMP kept) through a
+`RasterCanvas`: rectangles, rounded rectangles, ellipses and circles (filled or stroked), round-capped lines and
+polylines, polygons with `EvenOdd` or `NonZero` fill rules, linear and radial gradients (`GradientStop`s in any order),
+image compositing and text. Curves and round strokes are rasterized analytically, so they are exact at any radius,
+and anything outside the canvas is discarded before it is built. Every call chains, clips to the canvas, and takes an
+optional `BlendMode`; the canvas is single-threaded (other threads get `InvalidOperationException`) and sealed when the
+callback returns, so the result can never change afterwards.
+
+```csharp
+RasterImage badge = photo.Draw(canvas => canvas
+    .FillLinearGradient(0, 0, 0, photo.Height, [new(0, RgbaColor.Transparent), new(1, new RgbaColor(0, 0, 0, 160))])
+    .FillRoundedRectangle(20, 20, 220, 64, cornerRadius: 12, new RgbaColor(255, 255, 255, 200))
+    .DrawRoundedRectangle(20, 20, 220, 64, cornerRadius: 12, RgbaColor.Black, strokeWidth: 2)
+    .DrawText("APPROVED\n2026-12-20", 36, 28, fontSize: 22, new RgbaColor(0, 128, 0))
+    .FillPolygon([(300, 40), (340, 120), (260, 120)], new RgbaColor(255, 0, 0, 128), FillRule.NonZero)
+    .DrawLine(0, 150.5, photo.Width, 150.5, RgbaColor.White, strokeWidth: 1)
+    .DrawImage(logo, AnchorPosition.TopRight, opacity: 0.8));
+
+(double width, double height) = RasterCanvas.MeasureText("APPROVED", fontSize: 22);  // lay text out before drawing
+```
+
+`DrawText` uses a built-in scalable vector stroke font (monoline sans-serif with Helvetica widths) covering printable
+ASCII (`' '`–`'~'`, other characters draw as a box) with `\n` line breaks. It needs no OS fonts, so output is
+identical on Windows, Linux, macOS and under Native AOT; custom `.ttf`/`.otf` fonts are not yet supported.
+
 ### Render Pages & Extract Images from a PDF
 
 ```csharp
@@ -526,6 +567,7 @@ RasterImage srgb = IccColorConverter.ConvertToSrgb(photo);
 - **GIF** stores at most 256 colors per frame and no partial transparency (alpha below 128 becomes transparent, the rest opaque), resolution, or ICC profile. A multi-frame GIF without a repeat count plays once and decodes with a null `Document.Animation`; re-encoding it (also after `Rotate` or `Transform`) keeps it playing once. Other multi-page documents without an `Animation` are written to loop forever, unless `GifEncoderOptions.RepeatCount` or `GifEncoderOptions.PlayOnce` says otherwise. The encoder writes whole frames, so re-encoding an animation stored as small sub-frames can make it larger.
 - **CCITT uncompressed mode** (TIFF `T4Options`/`T6Options` bit 1) is not supported; the TIFF encoder writes Group 3 as one-dimensional T.4 only (two-dimensional Group 3 is read, and written by `CcittGroup3.Encode`).
 - **PDF text rendering** uses a built-in scalable vector fallback font rather than rasterizing embedded font programs.
+- **Raster text** (`RasterCanvas.DrawText`) covers printable ASCII in one built-in stroke font; TrueType/OpenType fonts, kerning and shaping are not supported.
 - **Thread safety**: a single `PdfDocument` serializes object loading under an internal lock (open separate instances for parallel rendering), and `OpenStreaming` advances the caller's seekable stream `Position` while open.
 - **`RasterImage(…, byte[] pixelBuffer)`** aliases the caller's array directly without copying.
 - **HTML to PDF** implements a practical subset of HTML and CSS 2.1 for document layout, not a browser:

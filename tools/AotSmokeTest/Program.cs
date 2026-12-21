@@ -558,6 +558,77 @@ Check("HTML to PDF (string, streams, async, AddHtml)", () =>
     }
 });
 
+Check("DrawImage composites with blend modes, Porter-Duff operators and anchors", () =>
+{
+    var backdrop = new RasterImage(4, 4, PixelFormat.Rgba32);
+    backdrop.Data.Fill(200);
+    var overlay = new RasterImage(2, 2, PixelFormat.Rgb24);
+    overlay.Data.Fill(100);
+    foreach (BlendMode blend in Enum.GetValues<BlendMode>())
+    {
+        foreach (AlphaCompositionMode alpha in Enum.GetValues<AlphaCompositionMode>())
+        {
+            RasterImage result = backdrop.DrawImage(overlay, 1, 1, 0.75, blend, alpha);
+            Require(result.Width == 4 && result.GetPixel(0, 0) == backdrop.GetPixel(0, 0), $"{blend}/{alpha} touched pixels outside the overlay");
+        }
+    }
+
+    RgbaColor multiplied = backdrop.DrawImage(overlay, blendMode: BlendMode.Multiply).GetPixel(0, 0);
+    // (1 − αb)·Cs + αb·Cb·Cs with αb = 200/255, Cb = 200/255, Cs = 100/255, over an opaque source.
+    Require(multiplied == new RgbaColor(83, 83, 83, 255), $"multiply gave {multiplied}");
+    Require(backdrop.DrawImage(overlay, alphaMode: AlphaCompositionMode.Clear).GetPixel(1, 1) == RgbaColor.Transparent, "clear did not clear");
+
+    RasterImage watermarked = rgb.DrawImage(rgba, AnchorPosition.BottomRight, opacity: 0.5);
+    Require(watermarked.GetPixel(0, 0) == rgb.GetPixel(0, 0), "watermark moved");
+    Require(watermarked.GetPixel(rgb.Width - 1, rgb.Height - 1) != rgb.GetPixel(rgb.Width - 1, rgb.Height - 1), "watermark not drawn");
+});
+
+Check("RasterImage.Draw renders shapes, gradients and vector text", () =>
+{
+    RasterCanvas? kept = null;
+    var white = new RasterImage(160, 100, PixelFormat.Rgb24);
+    white.Data.Fill(255);
+    RasterImage drawn = white.Draw(canvas =>
+    {
+        kept = canvas;
+        canvas.FillLinearGradient(0, 0, 160, 0, [new GradientStop(0, new RgbaColor(230, 240, 255)), new GradientStop(1, new RgbaColor(255, 230, 240))])
+            .FillRadialGradient(130, 70, 25, [new GradientStop(0, new RgbaColor(255, 200, 0)), new GradientStop(1, new RgbaColor(255, 200, 0, 0))])
+            .FillRectangle(5, 5, 30, 20, new RgbaColor(200, 0, 0))
+            .DrawRectangle(40, 5, 30, 20, RgbaColor.Black, 2)
+            .FillRoundedRectangle(75, 5, 30, 20, 6, new RgbaColor(0, 120, 0))
+            .DrawRoundedRectangle(110, 5, 30, 20, 6, RgbaColor.Black, 1.5)
+            .FillEllipse(20, 45, 14, 9, new RgbaColor(0, 0, 200, 180))
+            .DrawEllipse(55, 45, 14, 9, RgbaColor.Black, 2)
+            .FillPolygon([(80, 35), (100, 55), (60, 55)], new RgbaColor(120, 0, 120), FillRule.NonZero)
+            .DrawPolygon([(110, 35), (130, 55), (90, 55)], RgbaColor.Black)
+            .DrawLine(5, 60, 150, 62, new RgbaColor(0, 0, 0, 160), 2)
+            .DrawPolyline([(5, 95), (25, 75), (45, 95)], RgbaColor.Black, 3)
+            .DrawText("DocuNet AOT\nHello!", 50, 66, 14, RgbaColor.Black);
+    });
+
+    Require(drawn.GetPixel(20, 15) == new RgbaColor(200, 0, 0), "rectangle not filled");
+    Require(CountDark(drawn) > 300, $"only {CountDark(drawn)} dark pixels");
+    (double w, double h) = RasterCanvas.MeasureText("DocuNet AOT\nHello!", 14);
+    Require(w > 60 && Math.Abs(h - 33.6) < 1e-9, $"measured {w}x{h}");
+    try
+    {
+        kept!.Clear(RgbaColor.Black);
+        Require(false, "a sealed canvas accepted a call");
+    }
+    catch (ObjectDisposedException)
+    {
+        // expected
+    }
+
+    using var png = new MemoryStream();
+    registry.Encode(Document.FromRaster(drawn), DocumentFormat.Png, png);
+    Require(png.Length > 0, "drawing did not encode");
+    if (Environment.GetEnvironmentVariable("DOCUNET_SMOKE_DRAWING_PNG") is { Length: > 0 } path)
+    {
+        File.WriteAllBytes(path, png.ToArray());
+    }
+});
+
 Check("limits are enforced", () =>
 {
     try
