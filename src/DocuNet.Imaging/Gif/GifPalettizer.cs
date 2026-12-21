@@ -88,11 +88,39 @@ internal static class GifPalettizer
         var colors = new NearestColorSearch(CutColors(groups, hasTransparency ? MaxColors - 1 : MaxColors));
         int transparentIndex = hasTransparency ? colors.Count : -1;
         byte[] indices = new byte[image.Width * image.Height];
+
+        if (dither is DitherMode.Bayer4x4 or DitherMode.Bayer8x8)
+        {
+            OrderedDither(image, colors, indices, transparentIndex, RasterDither.BayerMatrix(dither == DitherMode.Bayer4x4 ? 2 : 3), cancellationToken);
+        }
+        else
+        {
+            RasterDither.DiffusionKernel? kernel = dither == DitherMode.None ? null : RasterDither.DiffusionKernel.For(dither);
+            DiffuseErrors(image, colors, indices, transparentIndex, kernel, cancellationToken);
+        }
+
+        byte[] palette = new byte[(colors.Count + (hasTransparency ? 1 : 0)) * 3];
+        for (int i = 0; i < colors.Count; i++)
+        {
+            WriteColor(palette, i, colors[i]);
+        }
+
+        return new IndexedFrame(image.Width, image.Height, indices, palette, transparentIndex);
+    }
+
+    /// <summary>
+    /// Maps every pixel to its nearest palette color, spreading the error of each opaque pixel with
+    /// <paramref name="kernel"/> (none when null). Errors are kept as integer multiples of 1 / divisor per channel.
+    /// </summary>
+    private static void DiffuseErrors(
+        RasterImage image, NearestColorSearch colors, byte[] indices, int transparentIndex, RasterDither.DiffusionKernel? kernel, CancellationToken cancellationToken)
+    {
         int[] keys = new int[image.Width];
 
-        // Dithering errors (times 16) of the current and next row, three channels per pixel, with a margin of one pixel.
-        int[] current = new int[(image.Width + 2) * 3];
-        int[] next = new int[(image.Width + 2) * 3];
+        // Dithering errors (times the divisor) of the current and next two rows, three channels per pixel, with a margin of two pixels.
+        const int Margin = 2;
+        int rowLength = (image.Width + (2 * Margin)) * 3;
+        int[][] rows = [new int[rowLength], new int[rowLength], new int[rowLength]];
         for (int y = 0; y < image.Height; y++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -105,47 +133,88 @@ internal static class GifPalettizer
                 {
                     row[x] = (byte)transparentIndex; // neither takes nor passes on an error
                 }
-                else if (dither == DitherMode.None)
+                else if (kernel is null)
                 {
                     row[x] = (byte)colors.Find(key);
                 }
                 else
                 {
-                    int e = (x + 1) * 3;
-                    int r = AddError(Red(key), current[e]);
-                    int g = AddError(Green(key), current[e + 1]);
-                    int b = AddError(Blue(key), current[e + 2]);
+                    int e = (x + Margin) * 3;
+                    int[] current = rows[0];
+                    int r = AddError(Red(key), current[e], kernel.Divisor);
+                    int g = AddError(Green(key), current[e + 1], kernel.Divisor);
+                    int b = AddError(Blue(key), current[e + 2], kernel.Divisor);
                     int index = colors.Find((r << 16) | (g << 8) | b);
                     row[x] = (byte)index;
                     int chosen = colors[index];
-                    SpreadError(current, next, e, r - Red(chosen));
-                    SpreadError(current, next, e + 1, g - Green(chosen));
-                    SpreadError(current, next, e + 2, b - Blue(chosen));
+                    SpreadError(rows, kernel, e, r - Red(chosen), g - Green(chosen), b - Blue(chosen));
                 }
             }
 
-            (current, next) = (next, current);
-            Array.Clear(next);
+            (rows[0], rows[1], rows[2]) = (rows[1], rows[2], rows[0]);
+            Array.Clear(rows[2]);
         }
-
-        byte[] palette = new byte[(colors.Count + (hasTransparency ? 1 : 0)) * 3];
-        for (int i = 0; i < colors.Count; i++)
-        {
-            WriteColor(palette, i, colors[i]);
-        }
-
-        return new IndexedFrame(image.Width, image.Height, indices, palette, transparentIndex);
     }
 
-    private static int AddError(int value, int error) => Math.Clamp(value + ((error + 8) >> 4), 0, 255);
-
-    /// <summary>Spreads the error of one channel at <paramref name="position"/> with the Floyd–Steinberg weights.</summary>
-    private static void SpreadError(int[] current, int[] next, int position, int error)
+    /// <summary>
+    /// Maps every pixel to the palette color nearest to it after adding the offset of its Bayer matrix cell,
+    /// <c>((k + 0.5) / n² − 0.5) × spread</c> to each channel, where the spread is the median per-channel distance
+    /// between each palette color and its nearest neighbor in the palette.
+    /// </summary>
+    private static void OrderedDither(
+        RasterImage image, NearestColorSearch colors, byte[] indices, int transparentIndex, int[] matrix, CancellationToken cancellationToken)
     {
-        current[position + 3] += error * 7;
-        next[position - 3] += error * 3;
-        next[position] += error * 5;
-        next[position + 3] += error;
+        int n = (int)Math.Sqrt(matrix.Length);
+        double spread = colors.TypicalChannelSpread();
+        int[] offsets = Array.ConvertAll(matrix, k => (int)Math.Round((((k + 0.5) / matrix.Length) - 0.5) * spread));
+        int[] keys = new int[image.Width];
+        for (int y = 0; y < image.Height; y++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            ReadRow(image, y, keys);
+            Span<byte> row = indices.AsSpan(y * image.Width, image.Width);
+            ReadOnlySpan<int> rowOffsets = offsets.AsSpan((y % n) * n, n);
+            for (int x = 0; x < keys.Length; x++)
+            {
+                int key = keys[x];
+                if (key == Transparent)
+                {
+                    row[x] = (byte)transparentIndex;
+                    continue;
+                }
+
+                int offset = rowOffsets[x % n];
+                int r = Math.Clamp(Red(key) + offset, 0, 255);
+                int g = Math.Clamp(Green(key) + offset, 0, 255);
+                int b = Math.Clamp(Blue(key) + offset, 0, 255);
+                row[x] = (byte)colors.Find((r << 16) | (g << 8) | b);
+            }
+        }
+    }
+
+    /// <summary>Adds an accumulated error (in units of 1 / <paramref name="divisor"/>, rounded to nearest) to a channel and clamps it.</summary>
+    private static int AddError(int value, int error, int divisor) => Math.Clamp(value + FloorDivide(error + (divisor / 2), divisor), 0, 255);
+
+    private static int FloorDivide(int value, int divisor)
+    {
+        int quotient = value / divisor;
+        return (value % divisor != 0 && value < 0) ? quotient - 1 : quotient;
+    }
+
+    /// <summary>Spreads the error of the three channels of the pixel at <paramref name="position"/> with the kernel's integer weights.</summary>
+    private static void SpreadError(int[][] rows, RasterDither.DiffusionKernel kernel, int position, int red, int green, int blue)
+    {
+        (int Dx, int Dy)[] offsets = kernel.Offsets;
+        int[] numerators = kernel.Numerators;
+        for (int i = 0; i < offsets.Length; i++)
+        {
+            int[] target = rows[offsets[i].Dy];
+            int p = position + (offsets[i].Dx * 3);
+            int weight = numerators[i];
+            target[p] += red * weight;
+            target[p + 1] += green * weight;
+            target[p + 2] += blue * weight;
+        }
     }
 
     private static int Red(int color) => (color >> 16) & 0xFF;
@@ -377,6 +446,43 @@ internal static class GifPalettizer
         public int Count => _colors.Length;
 
         public int this[int index] => _colors[index];
+
+        /// <summary>
+        /// Median per-channel RMS distance from each palette entry to its nearest distinct neighbor, or 0 for a
+        /// single-color palette. Keeps ordered dithering proportional to the palette's actual density.
+        /// </summary>
+        public double TypicalChannelSpread()
+        {
+            if (_colors.Length <= 1)
+            {
+                return 0.0;
+            }
+
+            int[] nearestSq = new int[_colors.Length];
+            for (int i = 0; i < _colors.Length; i++)
+            {
+                int best = int.MaxValue;
+                int ci = _colors[i];
+                for (int j = 0; j < _colors.Length; j++)
+                {
+                    if (j == i)
+                    {
+                        continue;
+                    }
+
+                    int d = Distance(ci, _colors[j]);
+                    if (d < best)
+                    {
+                        best = d;
+                    }
+                }
+
+                nearestSq[i] = best;
+            }
+
+            Array.Sort(nearestSq);
+            return Math.Sqrt(nearestSq[nearestSq.Length / 2] / 3.0);
+        }
 
         public int Find(int color)
         {

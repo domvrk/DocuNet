@@ -393,17 +393,32 @@ public sealed partial class RasterImage
     /// <see cref="PixelFormat.Mono1"/>.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// With <see cref="DitherMode.None"/>, a target other than <see cref="PixelFormat.Mono1"/>, or a source that is
-    /// already <see cref="PixelFormat.Mono1"/>, this is exactly <see cref="ConvertTo(PixelFormat, byte)"/>. With
-    /// <see cref="DitherMode.FloydSteinberg"/> to <see cref="PixelFormat.Mono1"/>, each row is reduced to BT.601 gray
-    /// luminance (alpha is ignored, as in <see cref="ConvertTo(PixelFormat, byte)"/>) and the thresholding error of each
-    /// pixel is diffused to its neighbors with the Floyd–Steinberg weights 7/16 (right), 3/16 (below left), 5/16
-    /// (below) and 1/16 (below right), scanning each row left to right. A pixel becomes white when its gray value plus
-    /// the error it received is at least <paramref name="monoThreshold"/>. Solid white stays exact for every threshold,
-    /// and solid black stays exact for any positive threshold (<c>monoThreshold &gt; 0</c>); at
-    /// <c>monoThreshold == 0</c> a luminance of 0 already meets <c>&gt;= 0</c>, so black pixels that have not received
-    /// negative error (such as the top-left one) threshold to white. The
+    /// already <see cref="PixelFormat.Mono1"/>, this is exactly <see cref="ConvertTo(PixelFormat, byte)"/>. Otherwise each
+    /// row is reduced to BT.601 gray luminance (alpha is ignored, as in <see cref="ConvertTo(PixelFormat, byte)"/>) and:
+    /// </para>
+    /// <list type="bullet">
+    /// <item><description>
+    /// The error-diffusion modes (<see cref="DitherMode.FloydSteinberg"/>, <see cref="DitherMode.Atkinson"/>,
+    /// <see cref="DitherMode.JarvisJudiceNinke"/>, <see cref="DitherMode.Stucki"/>) scan each row left to right; a pixel
+    /// becomes white when its gray value plus the error it received is at least <paramref name="monoThreshold"/>, and its
+    /// thresholding error is spread to unprocessed neighbors with the mode's weights (Floyd–Steinberg: 7/16 right, 3/16
+    /// below left, 5/16 below and 1/16 below right).
+    /// </description></item>
+    /// <item><description>
+    /// The ordered modes (<see cref="DitherMode.Bayer4x4"/>, <see cref="DitherMode.Bayer8x8"/>) compare each pixel with
+    /// the cell of the n × n Bayer matrix at <c>(x mod n, y mod n)</c>: cell k (of n²) sits at
+    /// <c>u = (k + 0.5) / n²</c>, and its threshold rises linearly from 0 at u = 0 to <paramref name="monoThreshold"/> at
+    /// u = ½ and on to 255 at u = 1; a pixel is white when its gray value is at least its cell's threshold.
+    /// </description></item>
+    /// </list>
+    /// <para>
+    /// For every mode, solid white stays exact for every threshold, and solid black stays exact for any positive threshold
+    /// (<c>monoThreshold &gt; 0</c>); at <c>monoThreshold == 0</c> a luminance of 0 already meets <c>&gt;= 0</c>, so
+    /// black pixels that have not received negative error (such as the top-left one) threshold to white. The
     /// padding bits at the end of each row are zero, the ICC profile is kept only for a gray source, and the EXIF and XMP profiles are kept.
+    /// </para>
     /// </remarks>
     /// <param name="targetFormat">The pixel format to convert to.</param>
     /// <param name="dither">The dithering mode (used only for a <see cref="PixelFormat.Mono1"/> target).</param>
@@ -423,7 +438,7 @@ public sealed partial class RasterImage
             return ConvertTo(targetFormat, monoThreshold);
         }
 
-        return new RasterImage(Width, Height, PixelFormat.Mono1, RasterDither.FloydSteinberg(this, monoThreshold), DpiX, DpiY)
+        return new RasterImage(Width, Height, PixelFormat.Mono1, RasterDither.Dither(this, dither, monoThreshold), DpiX, DpiY)
         {
             IccProfileData = IsSameColorFamily(Format, PixelFormat.Mono1) ? IccProfileData : null,
             ExifProfileData = ExifProfileData,

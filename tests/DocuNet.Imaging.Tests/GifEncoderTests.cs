@@ -65,6 +65,11 @@ public sealed class GifEncoderTests
     [Theory]
     [InlineData(DitherMode.None, 6)]
     [InlineData(DitherMode.FloydSteinberg, 8)]
+    [InlineData(DitherMode.Atkinson, 8)]
+    [InlineData(DitherMode.JarvisJudiceNinke, 8)]
+    [InlineData(DitherMode.Stucki, 8)]
+    [InlineData(DitherMode.Bayer4x4, 12)]
+    [InlineData(DitherMode.Bayer8x8, 12)]
     public void More_Colors_Are_Reduced_With_A_Small_Error(DitherMode dither, double tolerance)
     {
         var codec = new GifCodec(encoderOptions: new GifEncoderOptions { Dither = dither });
@@ -106,6 +111,10 @@ public sealed class GifEncoderTests
 
         Assert.InRange(ErrorOfAverage(DitherMode.FloydSteinberg), 0, 1.5);
         Assert.True(ErrorOfAverage(DitherMode.FloydSteinberg) <= ErrorOfAverage(DitherMode.None) + 0.5);
+        foreach (DitherMode mode in new[] { DitherMode.JarvisJudiceNinke, DitherMode.Stucki }) // error-conserving diffusion
+        {
+            Assert.True(ErrorOfAverage(mode) <= ErrorOfAverage(DitherMode.None) + 0.5, $"{mode}");
+        }
     }
 
     [Fact]
@@ -127,6 +136,11 @@ public sealed class GifEncoderTests
     [Theory]
     [InlineData(DitherMode.None)]
     [InlineData(DitherMode.FloydSteinberg)]
+    [InlineData(DitherMode.Atkinson)]
+    [InlineData(DitherMode.JarvisJudiceNinke)]
+    [InlineData(DitherMode.Stucki)]
+    [InlineData(DitherMode.Bayer4x4)]
+    [InlineData(DitherMode.Bayer8x8)]
     public void Transparency_Is_Binary_With_A_Reduced_Palette_Too(DitherMode dither)
     {
         var codec = new GifCodec(encoderOptions: new GifEncoderOptions { Dither = dither });

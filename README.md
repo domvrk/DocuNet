@@ -313,6 +313,53 @@ using var output = File.Create("scans-small.tif");
 registry.Encode(small, DocumentFormat.Tiff, output); // keep `doc` undisposed until the transformed pages are encoded
 ```
 
+### Color Adjustments, Filters, Binarization & Dithering
+
+Color and tone adjustments, spatial filters and thresholding are `RasterImage` methods too: each returns a new image
+in the same pixel format (binarization returns `Mono1`), keeps DPI and EXIF/XMP metadata (and the ICC profile, except
+when an RGB image is binarized), and zeroes the `Mono1` row padding.
+
+```csharp
+// Color matrices (5x4: RGBA + translation in [0, 1]) compose with Then / *; the shortcuts build and apply one.
+RasterImage warm = photo.Brightness(1.1).Contrast(1.2).Saturation(0.8).Hue(-10);   // 1.0 = unchanged
+RasterImage faded = photo.ApplyColorMatrix(ColorMatrix.CreateSepia(0.6).Then(ColorMatrix.CreateOpacity(0.9)));
+RasterImage mono = photo.Grayscale(GrayscaleMode.Bt709);   // also Invert, Lightness, Opacity, Sepia
+
+// 256-entry lookup-table tone curves.
+RasterImage brighter = scan.Gamma(1.8);                    // out = in^(1/gamma)
+RasterImage cleaned = scan.Levels(inputBlack: 30, inputWhite: 220, gamma: 1.2);
+RasterImage spread = scan.HistogramEqualize();             // global CDF of the gray level; alpha kept
+
+// Spatial filters: clamp-to-edge borders, Rgba32 in premultiplied alpha (no halos at transparent edges).
+RasterImage soft = photo.GaussianBlur(sigma: 2.0);         // separable, radius ceil(3 sigma)
+RasterImage box = photo.BoxBlur(radius: 3);                // exact integer sliding sums, O(1) per pixel
+RasterImage crisp = scan.UnsharpMask(sigma: 1.0, amount: 0.8, threshold: 4);  // or GaussianSharpen
+RasterImage edges = photo.EdgeDetection(EdgeDetectorMode.Sobel);              // Prewitt, Scharr, Laplacian
+RasterImage censored = photo.Pixelate(blockSize: 12);
+RasterImage framed = photo.Vignette(RgbaColor.Black, radiusX: 0.6, radiusY: 0.6);
+RasterImage emboss = photo.Convolve([-2, -1, 0, -1, 1, 1, 0, 1, 2], kernelWidth: 3, kernelHeight: 3);
+```
+
+`Binarize` converts to `Mono1` with a global threshold (`Fixed`, or `Otsu`, the default, via
+`ComputeOtsuThreshold()`) or an adaptive one computed per pixel over a `windowSize` × `windowSize` neighborhood with
+64-bit integral sums (O(1) per pixel). Adaptive thresholds keep text legible on shaded or unevenly lit scans, where any
+single global threshold fails:
+
+- `Bradley`: a pixel is black when it is more than `sensitivity` (in (0, 1), typically 0.1–0.2) darker than its local mean.
+- `Sauvola`: threshold `mean × (1 + k × (stdDev / 128 − 1))` with `k = sensitivity` (≥ 0, typically 0.2–0.5).
+
+```csharp
+RasterImage fax = scan.Binarize();                                                        // Otsu
+RasterImage shaded = phonePhoto.Binarize(ThresholdMode.Sauvola, windowSize: 31, sensitivity: 0.3);
+RasterImage local = scan.Binarize(ThresholdMode.Bradley, windowSize: 41, sensitivity: 0.15);
+```
+
+`ConvertTo(PixelFormat.Mono1, DitherMode)` dithers instead of thresholding: error diffusion with `FloydSteinberg`,
+`Atkinson` (passes on only 3/4 of the error: crisper, more contrast), `JarvisJudiceNinke` or `Stucki` (12 neighbors,
+smoother), or ordered dithering with the `Bayer4x4` / `Bayer8x8` matrices. Solid white always stays exact, and solid
+black stays exact for any positive threshold (`monoThreshold > 0`).
+The GIF encoder accepts every `DitherMode` (`GifEncoderOptions.Dither`) when it has to reduce a page to 256 colors.
+
 ### Render Pages & Extract Images from a PDF
 
 ```csharp

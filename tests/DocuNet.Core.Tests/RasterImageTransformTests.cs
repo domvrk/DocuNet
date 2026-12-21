@@ -738,7 +738,7 @@ public sealed class RasterImageTransformTests
     {
         var image = new RasterImage(2, 2, PixelFormat.Gray8);
 
-        Assert.Equal("dither", Assert.Throws<ArgumentOutOfRangeException>(() => image.ConvertTo(PixelFormat.Mono1, (DitherMode)5)).ParamName);
+        Assert.Equal("dither", Assert.Throws<ArgumentOutOfRangeException>(() => image.ConvertTo(PixelFormat.Mono1, (DitherMode)99)).ParamName);
         Assert.Equal("targetFormat", Assert.Throws<ArgumentOutOfRangeException>(
             () => image.ConvertTo((PixelFormat)9, DitherMode.FloydSteinberg)).ParamName);
     }

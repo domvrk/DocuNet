@@ -320,6 +320,88 @@ Check("XMP orientation removal, single-pass transpose and GIF frames overhanging
     Require(gifInfo.Width == 4 && gifInfo.Height == 3, $"overhanging GIF Identify {gifInfo}");
 });
 
+Check("color matrices, tone curves and histogram equalization", () =>
+{
+    RasterImage tagged = rgba.WithIccProfile([1, 2, 3]).WithXmpProfile("<x:xmpmeta/>"u8);
+    Require(tagged.ApplyColorMatrix(ColorMatrix.Identity).ReadOnlyData.SequenceEqual(tagged.ReadOnlyData), "identity matrix changed pixels");
+    ColorMatrix chain = ColorMatrix.CreateBrightness(0.9).Then(ColorMatrix.CreateContrast(1.2)).Then(ColorMatrix.CreateHue(30))
+        * ColorMatrix.CreateSaturation(0.8) * ColorMatrix.CreateSepia(0.3) * ColorMatrix.CreateOpacity(0.9);
+    Require(chain.IsFinite, "matrix product not finite");
+    RasterImage adjusted = tagged.ApplyColorMatrix(chain);
+    Require(adjusted.HasIccProfile && adjusted.HasXmpProfile && adjusted.DpiX is 96.0, "color matrix lost metadata");
+    Require(tagged.Invert().Invert().ReadOnlyData.SequenceEqual(tagged.ReadOnlyData), "double inversion");
+    Require(rgb.Brightness(0).GetPixel(10, 10) == RgbaColor.Black && rgb.Contrast(0).GetPixel(3, 3) == new RgbaColor(128, 128, 128), "brightness/contrast extremes");
+    Require(rgb.Lightness(2).GetPixel(5, 5) == RgbaColor.White, "lightness 2");
+    Require(rgb.Saturation(0).ReadOnlyData.SequenceEqual(rgb.Grayscale().ReadOnlyData), "saturation 0 vs grayscale");
+    Require(rgb.Grayscale(GrayscaleMode.Bt601).Sepia().Hue(90).Opacity(0.5).Width == 64, "chained adjustments");
+    Require(rgb.Gamma(2.2).GetPixel(20, 20).G >= rgb.GetPixel(20, 20).G, "gamma > 1 brightens");
+    RasterImage levels = rgb.ConvertTo(PixelFormat.Gray8).Levels(30, 200, 1.1, 10, 245);
+    Require(levels.Format == PixelFormat.Gray8 && levels.ReadOnlyData.ToArray().Max() <= 245, "levels output range");
+    RasterImage equalized = rgb.ConvertTo(PixelFormat.Gray8).HistogramEqualize();
+    Require(equalized.ReadOnlyData.ToArray().Max() == 255 && equalized.ReadOnlyData.ToArray().Min() == 0, "equalization spreads tones");
+});
+
+Check("Otsu, Bradley and Sauvola binarization of an unevenly lit page", () =>
+{
+    var page = new RasterImage(240, 80, PixelFormat.Gray8, 300, 300);
+    int truth = 0;
+    int[] errors = new int[4];
+    var modes = new[] { ThresholdMode.Fixed, ThresholdMode.Otsu, ThresholdMode.Bradley, ThresholdMode.Sauvola };
+    for (int y = 0; y < page.Height; y++)
+    {
+        for (int x = 0; x < page.Width; x++)
+        {
+            bool text = y % 32 < 16 && (x % 12 is >= 2 and <= 4);
+            page.Data[(y * page.Width) + x] = (byte)Math.Max(0, 240 - (150 * x / (page.Width - 1)) - (text ? 70 : 0));
+        }
+    }
+
+    Require(page.ComputeOtsuThreshold() is > 0 and < 255, "Otsu threshold");
+    for (int m = 0; m < modes.Length; m++)
+    {
+        RasterImage binary = page.Binarize(modes[m], 128, 31, modes[m] == ThresholdMode.Sauvola ? 0.2 : 0.15);
+        Require(binary.Format == PixelFormat.Mono1 && binary.DpiX is 300.0, $"{modes[m]} result");
+        for (int y = 0; y < page.Height; y++)
+        {
+            for (int x = 0; x < page.Width; x++)
+            {
+                bool text = y % 32 < 16 && (x % 12 is >= 2 and <= 4);
+                truth += m == 0 && text ? 1 : 0;
+                errors[m] += (binary.GetPixel(x, y) == RgbaColor.Black) != text ? 1 : 0;
+            }
+        }
+    }
+
+    Require(truth > 0 && errors[2] < errors[1] && errors[3] < errors[1] && errors[2] < errors[0], $"errors {string.Join(", ", errors)}");
+});
+
+Check("blur, sharpen, edges, pixelate, vignette, convolve and every dither mode", () =>
+{
+    foreach (RasterImage source in new[] { rgb, rgba, rgb.ConvertTo(PixelFormat.Gray8), rgb.ConvertTo(PixelFormat.Mono1) })
+    {
+        foreach (RasterImage filtered in new[]
+        {
+            source.GaussianBlur(1.5), source.BoxBlur(2), source.GaussianSharpen(), source.UnsharpMask(1.2, 0.8, 3),
+            source.EdgeDetection(EdgeDetectorMode.Scharr), source.EdgeDetection(EdgeDetectorMode.Laplacian), source.Pixelate(4),
+            source.Vignette(new RgbaColor(20, 10, 0)), source.Convolve([0, -1, 0, -1, 5, -1, 0, -1, 0], 3, 3),
+        })
+        {
+            Require(filtered.Width == source.Width && filtered.Height == source.Height && filtered.Format == source.Format, $"{source.Format} filter shape");
+        }
+    }
+
+    Require(rgb.GaussianBlur(0).ReadOnlyData.SequenceEqual(rgb.ReadOnlyData) && rgb.BoxBlur(0).ReadOnlyData.SequenceEqual(rgb.ReadOnlyData), "zero blur");
+    RasterImage gray = rgb.ConvertTo(PixelFormat.Gray8);
+    foreach (DitherMode dither in Enum.GetValues<DitherMode>())
+    {
+        RasterImage mono = gray.ConvertTo(PixelFormat.Mono1, dither);
+        Require(mono.Format == PixelFormat.Mono1 && CountDark(mono) is > 0 and < 64 * 48, $"{dither} dither");
+        using var output = new MemoryStream();
+        new GifCodec(encoderOptions: new GifEncoderOptions { Dither = dither }).Encode(Document.FromRaster(rgb), output);
+        Require(registry.DetectFormat(output.ToArray()) == DocumentFormat.Gif, $"{dither} GIF");
+    }
+});
+
 Check("CMYK/YCCK JPEG decoding and PdfDocumentBuilder.AddJpegPage with a CMYK JPEG", () =>
 {
     // Inks of pure red (C 0, M 255, Y 255, K 0), stored inverted as Adobe writers do.

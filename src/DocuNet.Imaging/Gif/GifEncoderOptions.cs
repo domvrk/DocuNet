@@ -23,6 +23,14 @@ public sealed record GifEncoderOptions
     /// How pages with more colors than a GIF color table holds are mapped to a reduced palette. Pages with at most 256
     /// colors (including a transparent one) are always stored exactly.
     /// </summary>
+    /// <remarks>
+    /// Every <see cref="DitherMode"/> is supported. The error-diffusion modes (<see cref="DitherMode.FloydSteinberg"/>,
+    /// <see cref="DitherMode.Atkinson"/>, <see cref="DitherMode.JarvisJudiceNinke"/>, <see cref="DitherMode.Stucki"/>)
+    /// spread each opaque pixel's color error, per channel, to its neighbors with the mode's weights; the ordered modes
+    /// (<see cref="DitherMode.Bayer4x4"/>, <see cref="DitherMode.Bayer8x8"/>) offset each pixel by its Bayer matrix cell,
+    /// scaled to the typical distance between palette colors, before picking the nearest one. Transparent pixels neither
+    /// take nor pass on an error.
+    /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">The value is not a defined <see cref="DitherMode"/>.</exception>
     public DitherMode Dither
     {

@@ -274,7 +274,7 @@ public sealed partial class RasterImage
     {
         if (Format == targetFormat)
         {
-            return new RasterImage(Width, Height, Format, CopyPixels(), DpiX, DpiY) { IccProfileData = IccProfileData, ExifProfileData = ExifProfileData, XmpProfileData = XmpProfileData };
+            return CopyImageWithZeroPadding(); // Mono1 padding bits are cleared, as for every other conversion
         }
 
         var result = new RasterImage(Width, Height, targetFormat, DpiX, DpiY)
