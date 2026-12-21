@@ -127,6 +127,7 @@ internal sealed class HtmlImageLoader(HtmlToPdfOptions options, HtmlConversionBu
         IFormatCodec[] codecs =
         [
             new PngCodec(limits), new JpegCodec(limits), new BmpCodec(limits), new TiffCodec(limits), new GifCodec(limits),
+            new DocuNet.Imaging.Webp.WebpCodec(limits),
         ];
         foreach (IFormatCodec codec in codecs)
         {

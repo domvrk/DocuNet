@@ -31,6 +31,7 @@ public sealed class ImagingFuzzTests
     private static readonly IFormatCodec Tiff = new TiffCodec(FuzzLimits);
     private static readonly IFormatCodec Bmp = new Bmp.BmpCodec(FuzzLimits);
     private static readonly IFormatCodec Gif = new Gif.GifCodec(FuzzLimits);
+    private static readonly IFormatCodec Webp = new Webp.WebpCodec(FuzzLimits);
 
     [Fact]
     public void Fuzz_Mutated_Png_Files()
@@ -196,6 +197,34 @@ public sealed class ImagingFuzzTests
     }
 
     [Fact]
+    public void Fuzz_Mutated_Webp_Files()
+    {
+        var rng = new Random(Seed + 6);
+        RasterImage smooth = Smooth(40, 30, PixelFormat.Rgba32);
+        using var animation = new Document([DocumentPage.FromRaster(Pattern(9, 7, PixelFormat.Rgba32)), DocumentPage.FromRaster(Pattern(9, 7, PixelFormat.Rgb24))]);
+        byte[][] seeds =
+        [
+            Encode(new Webp.WebpCodec(), Pattern(23, 17, PixelFormat.Rgba32)),
+            Encode(new Webp.WebpCodec(), Pattern(31, 9, PixelFormat.Mono1)),
+            Encode(new Webp.WebpCodec(), smooth),
+            Encode(new Webp.WebpCodec(), animation),
+            File.ReadAllBytes(TestDataPath("webp", "lossy.webp")),
+            File.ReadAllBytes(TestDataPath("webp", "lossy-alpha.webp")),
+            File.ReadAllBytes(TestDataPath("webp", "lossless-palette.webp")),
+        ];
+
+        int iteration = 0;
+        foreach (byte[] seed in seeds)
+        {
+            Assert.NotEmpty(Decode(Webp, seed).Pages);
+            for (int i = 0; i < 600; i++, iteration++)
+            {
+                Exercise(Webp, Mutate(seed, rng), $"webp #{iteration}");
+            }
+        }
+    }
+
+    [Fact]
     public void Fuzz_Random_Bytes_With_And_Without_Valid_Signatures()
     {
         var rng = new Random(Seed + 3);
@@ -212,6 +241,9 @@ public sealed class ImagingFuzzTests
             [.. "II*\0"u8, 8, 0, 0, 0],
             "GIF89a"u8.ToArray(),
             new GifTestWriter(20, 20, GifTestWriter.Palette4).Raw(0x2C, 0, 0, 0, 0, 20, 0, 20, 0, 0, 2).WithoutTrailer(),
+            [.. "RIFF"u8, 0xF0, 0x01, 0, 0, .. "WEBPVP8L"u8, 0xE0, 0x01, 0, 0, 0x2F],
+            [.. "RIFF"u8, 0xF0, 0x01, 0, 0, .. "WEBPVP8 "u8, 0xE0, 0x01, 0, 0],
+            [.. "RIFF"u8, 0xF0, 0x01, 0, 0, .. "WEBPVP8X"u8, 10, 0, 0, 0, 0x10, 0, 0, 0, 9, 0, 0, 9, 0, 0],
         ];
 
         for (int i = 0; i < 1500; i++)
@@ -226,6 +258,7 @@ public sealed class ImagingFuzzTests
             Exercise(Tiff, data, $"random tiff #{i}");
             Exercise(Bmp, data, $"random bmp #{i}");
             Exercise(Gif, data, $"random gif #{i}");
+            Exercise(Webp, data, $"random webp #{i}");
         }
     }
 

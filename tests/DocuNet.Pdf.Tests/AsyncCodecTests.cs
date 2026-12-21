@@ -7,6 +7,7 @@ using DocuNet.Imaging.Gif;
 using DocuNet.Imaging.Jpeg;
 using DocuNet.Imaging.Png;
 using DocuNet.Imaging.Tiff;
+using DocuNet.Imaging.Webp;
 using DocuNet.Pdf.Objects;
 using DocuNet.Pdf.Writing;
 using Xunit;
@@ -22,7 +23,7 @@ namespace DocuNet.Pdf.Tests;
 public sealed class AsyncCodecTests
 {
     private static readonly DocumentFormat[] Formats =
-        [DocumentFormat.Tiff, DocumentFormat.Pdf, DocumentFormat.Png, DocumentFormat.Jpeg, DocumentFormat.Bmp, DocumentFormat.Gif];
+        [DocumentFormat.Tiff, DocumentFormat.Pdf, DocumentFormat.Png, DocumentFormat.Jpeg, DocumentFormat.Bmp, DocumentFormat.Gif, DocumentFormat.WebP];
 
     public static TheoryData<DocumentFormat, DocumentFormat, bool> Conversions()
     {
@@ -112,7 +113,7 @@ public sealed class AsyncCodecTests
     public async Task Codec_DecodeAsync_And_EncodeAsync_Never_Use_Synchronous_IO()
     {
         RasterImage image = Pattern(23, 19, PixelFormat.Rgb24, 96, 96);
-        IFormatCodec[] codecs = [new PngCodec(), new JpegCodec(), new BmpCodec(), new TiffCodec(), new GifCodec(), new PdfCodec()];
+        IFormatCodec[] codecs = [new PngCodec(), new JpegCodec(), new BmpCodec(), new TiffCodec(), new GifCodec(), new WebpCodec(), new PdfCodec()];
         foreach (IFormatCodec codec in codecs)
         {
             await using AsyncOnlyStream output = AsyncOnlyStream.ForWriting();

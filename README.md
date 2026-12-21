@@ -19,7 +19,7 @@ Requires **.NET 10 or later** (`net10.0`, compatible with .NET 10, .NET 11, and 
 | Package | What's Included |
 |---|---|
 | `DocuNet.Pdf` | PDF parsing, rendering, image extraction, creation, HTML-to-PDF conversion, lossless merging, and `PdfCodec` (includes `Imaging` & `Core`) |
-| `DocuNet.Imaging` | PNG, JPEG, Multi-Page TIFF (incl. CCITT Group 3 & Group 4 fax), BMP, animated GIF, and ICC color management (includes `Core`) |
+| `DocuNet.Imaging` | PNG, JPEG, Multi-Page TIFF (incl. CCITT Group 3 & Group 4 fax), BMP, animated GIF, WebP (lossless & lossy, still & animated), and ICC color management (includes `Core`) |
 | `DocuNet.Core` | Shared types (`RasterImage`, `Document`, `DocumentPage`, `CodecRegistry`) |
 
 ```bash
@@ -42,6 +42,7 @@ dotnet add package DocuNet.Imaging
 | **TIFF** | Yes | Yes | Multi-page, native 16-bit and gray + alpha write, Uncompressed, PackBits, LZW, Deflate, CCITT fax (Modified Huffman RLE, Group 3 1D/2D, Group 4), lazy page decoding, forward-only streaming write, `Orientation` & XMP tags |
 | **BMP** | Yes | Yes | 1/4/8/16/24/32-bit decode; `Rgb24`, `Gray8`, `Mono1`, and alpha-preserving `Rgba32` encode (`Bgra32`/`Bgr24` rows are written as stored) |
 | **GIF** | Yes | Yes | GIF87a & GIF89a, still and animated: every frame as a complete `Rgba32` page with its delay and disposal method, repeat count, interlacing, transparency; exact palettes up to 256 colors, otherwise color reduction with optional dithering |
+| **WebP** | Yes | Yes | Lossless (VP8L: every transform, color cache, LZ77) and lossy (VP8 key frames, decoded bit-exactly as libwebp with fancy upsampling) incl. `ALPH` alpha, still and animated (`ANIM`/`ANMF` composited to complete `Rgba32` frames with delay, disposal and loop count); lossless encode of every pixel format, animations from multi-page documents; ICC (`ICCP`), EXIF & XMP via `VP8X` |
 | **HTML** | Yes (to PDF) | — | HTML5-style lenient parsing, CSS cascade (`<style>`, inline styles, `@page`, `@media print`), text, lists, tables with repeating headers, `data:` images, automatic and forced page breaks |
 
 ---
@@ -99,7 +100,7 @@ Console.WriteLine($"EXIF orientation: {info.Orientation}"); // JPEG/PNG EXIF or 
 DocumentInfo upload = await registry.IdentifyAsync(request.Body, ct);
 ```
 
-A seekable stream is put back where it started, ready for `Decode`. PDF pages have no pixels of their own: `WidthPoints`/`HeightPoints` give the page size, `Width`/`Height` the same at 72 DPI, and `PixelFormat` is `null`. For PNG, JPEG, and BMP only the headers are read from the stream; a GIF is walked to its end to count the frames, skipping their compressed data; TIFF and PDF need random access, so inputs that cannot be read in place are copied first, as for `Decode`. Only the headers are checked, so an identified file can still fail to decode.
+A seekable stream is put back where it started, ready for `Decode`. PDF pages have no pixels of their own: `WidthPoints`/`HeightPoints` give the page size, `Width`/`Height` the same at 72 DPI, and `PixelFormat` is `null`. For PNG, JPEG, and BMP only the headers are read from the stream; a GIF is walked to its end to count the frames, skipping their compressed data; a WebP's chunks are walked the same way (to count animation frames and find an `EXIF` chunk, which libwebp writes after the image); TIFF and PDF need random access, so inputs that cannot be read in place are copied first, as for `Decode`. Only the headers are checked, so an identified file can still fail to decode.
 
 ### Write Progressive JPEGs
 
@@ -151,6 +152,34 @@ using (var output = File.Create("built.gif"))
 
 Pages with up to 256 colors are stored exactly; others are reduced to 256 colors each. Encoding any multi-page document (a PDF or TIFF, for example) to GIF writes one frame per page, 100 ms each and looping unless `GifEncoderOptions` says otherwise (`DefaultFrameDelay`, `RepeatCount`, or `PlayOnce = true` to stop at the last frame).
 
+### Read & Write WebP
+
+`WebpCodec` (registered by `RegisterDefaultImageCodecs`, `.webp`, `image/webp`) decodes lossless, lossy, lossy with
+alpha, and animated WebP files, and encodes losslessly:
+
+```csharp
+using DocuNet.Imaging.Webp;
+
+using Document photo = registry.Decode(File.OpenRead("photo.webp"));     // Rgb24, or Rgba32 with alpha
+RasterImage small = photo.Pages[0].RenderToRaster().Resize(320, 240);
+using (var output = File.Create("small.webp"))
+    registry.Encode(Document.FromRaster(small), DocumentFormat.WebP, output); // lossless VP8L
+
+using Document gif = registry.Decode(File.OpenRead("animation.gif"));
+using (var output = File.Create("animation.webp"))
+    registry.Encode(gif, DocumentFormat.WebP, output);                   // one ANMF frame per page, timing and loop count kept
+```
+
+Lossy images decode to the same pixels as libwebp (the reference files under `test-data/webp` are checked against
+libwebp's own output). Animated files decode like GIFs: each page is the whole canvas after its frame was blended and
+disposed of, with `DocumentPage.FrameMetadata` (delay, `None` or `RestoreToBackground`) and `Document.Animation` (null
+when the file plays once). The encoder is lossless only (`EncodeOptions.Quality` is ignored): a palette for up to 256
+colors, otherwise subtract-green and spatial prediction, LZ77 with 2D distances and a color cache. Alpha is kept when
+the page's format has a non-opaque alpha channel; grayscale is stored as RGB and 16-bit samples
+are rounded to 8 bits (`(v + 128) / 257`, not truncated to their high byte). Pages of an animation smaller than the
+largest are padded with transparent pixels to the canvas size, so nothing of an earlier, larger frame shows through.
+A page with an RGB ICC profile, EXIF or XMP is written in the extended (`VP8X`) format with those chunks.
+
 ### Convert a Multi-Page TIFF (or PDF) to One PNG per Page
 
 `Convert` to a single-image format (PNG, JPEG, BMP) writes only the first page. `ConvertPages` writes every page to
@@ -200,7 +229,7 @@ RasterImage mirrored = image.Flip(FlipMode.Vertical);
 ### EXIF / XMP Metadata & Auto-Orientation
 
 Cameras often store pixels sideways and record how to display them in the EXIF `Orientation` tag. JPEG (`APP1`),
-PNG (`eXIf`, `iTXt`) and TIFF (tags 274 and 700) metadata is decoded into `RasterImage` and written back on encode:
+PNG (`eXIf`, `iTXt`), WebP (`EXIF`, `XMP `) and TIFF (tags 274 and 700) metadata is decoded into `RasterImage` and written back on encode:
 `ExifProfile` holds the raw EXIF (a TIFF structure, without the JPEG `"Exif\0\0"` prefix), `XmpProfile` the XMP
 packet, and `Orientation` the parsed `ExifOrientation` (1–8), read safely from little- or big-endian EXIF.
 
@@ -410,7 +439,7 @@ deep.SetPixel64(0, 0, new Rgba64Color(65535, 32768, 1));
 var png = new PngCodec { PreserveHighBitDepth = true };   // decode 16-bit PNGs to Gray16 / Rgb48 / Rgba64
 ```
 
-PNG and TIFF write 16-bit and gray + alpha natively. BMP writes `Bgra32`/`Bgr24` rows as stored. JPEG, GIF and PDF
+PNG and TIFF write 16-bit and gray + alpha natively. BMP writes `Bgra32`/`Bgr24` rows as stored. JPEG, GIF, WebP and PDF
 reduce other formats to their 8-bit equivalents. By default, 16-bit PNGs still decode to 8 bits (the high byte of each
 sample), as before.
 
@@ -639,7 +668,7 @@ using PdfDocument pdf = PdfDocument.OpenStreaming(file, PdfOpenOptions.Strict, m
 
 Streaming inputs are additionally capped at `Array.MaxLength` bytes (just under 2 GiB) regardless of `maxInputBytes`, so larger PDFs are rejected.
 
-Image and PDF codecs accept `ImageDecodeLimits` to tune bounds (`MaxInputBytes`, `MaxWidth`, `MaxHeight`, `MaxPixelBufferBytes`, `MaxTotalPixelBytes`, `MaxPages`, `MaxIccProfileBytes`, `MaxExifProfileBytes`, `MaxXmpProfileBytes`). For multi-page TIFF and PDF, pixel limits are enforced **per page**, keeping peak memory bounded to one page at a time. The frames of a GIF are decoded together, so `MaxTotalPixelBytes` bounds all returned frames; use `DecodeOptions.PageCount` to decode fewer.
+Image and PDF codecs accept `ImageDecodeLimits` to tune bounds (`MaxInputBytes`, `MaxWidth`, `MaxHeight`, `MaxPixelBufferBytes`, `MaxTotalPixelBytes`, `MaxPages`, `MaxIccProfileBytes`, `MaxExifProfileBytes`, `MaxXmpProfileBytes`). For multi-page TIFF and PDF, pixel limits are enforced **per page**, keeping peak memory bounded to one page at a time. The frames of a GIF or animated WebP are decoded together, so `MaxTotalPixelBytes` bounds all returned frames; use `DecodeOptions.PageCount` to decode fewer.
 
 ### ICC Color Profiles
 
@@ -657,8 +686,9 @@ RasterImage srgb = IccColorConverter.ConvertToSrgb(photo);
 
 - **Encrypted PDFs** are not supported (opening or merging one throws `NotSupportedException`).
 - **JPEG** supports the 8-bit Huffman-coded Baseline, Extended Sequential, and Progressive processes; lossless, hierarchical, arithmetic-coded, and 12-bit JPEGs are not supported. CMYK and YCCK files are read only, and converted to RGB with a simple device-independent formula rather than their ICC profile (which is dropped).
-- **Single-image formats** (PNG, JPEG, BMP) write only the first page when given a multi-page `Document`. Use `ConvertPages`/`EncodePages` for one file per page, TIFF or PDF (or GIF, as an animation) to keep all pages in one file, or `DecodeOptions.StartPage`/`PageCount` to pick a page.
+- **Single-image formats** (PNG, JPEG, BMP) write only the first page when given a multi-page `Document`. Use `ConvertPages`/`EncodePages` for one file per page, TIFF or PDF (or GIF or WebP, as an animation) to keep all pages in one file, or `DecodeOptions.StartPage`/`PageCount` to pick a page.
 - **GIF** stores at most 256 colors per frame and no partial transparency (alpha below 128 becomes transparent, the rest opaque), resolution, or ICC profile. A multi-frame GIF without a repeat count plays once and decodes with a null `Document.Animation`; re-encoding it (also after `Rotate` or `Transform`) keeps it playing once. Other multi-page documents without an `Animation` are written to loop forever, unless `GifEncoderOptions.RepeatCount` or `GifEncoderOptions.PlayOnce` says otherwise. The encoder writes whole frames, so re-encoding an animation stored as small sub-frames can make it larger.
+- **WebP** is written losslessly only (no lossy VP8 encoder), with no resolution (pages decode at 72 DPI). Lossy VP8 is decoded from key frames only, as WebP uses. An animation is written as full frames that replace each other; `RestoreToPrevious` disposal is written as `None`, which WebP has instead. Like GIF, a multi-page document without an `Animation` loops forever unless it was decoded from a GIF or WebP that played once.
 - **16-bit images** are decoded at full precision only from PNG (with `PngCodec.PreserveHighBitDepth`); TIFF reads 16-bit samples as 8 bits. ICC conversion of 16-bit images and dithering to `Mono1` work at 8-bit precision.
 - **CCITT uncompressed mode** (TIFF `T4Options`/`T6Options` bit 1) is not supported; the TIFF encoder writes Group 3 as one-dimensional T.4 only (two-dimensional Group 3 is read, and written by `CcittGroup3.Encode`).
 - **PDF text rendering** uses a built-in scalable vector fallback font rather than rasterizing embedded font programs.
@@ -668,7 +698,7 @@ RasterImage srgb = IccColorConverter.ConvertToSrgb(photo);
 - **HTML to PDF** implements a practical subset of HTML and CSS 2.1 for document layout, not a browser:
   - No JavaScript, forms, `float`, `position`, flexbox, grid, transforms, `::before`/`::after`, or interactive pseudo-classes (rules with unsupported selectors are skipped).
   - Only the PDF Standard 14 fonts (`font-family` maps to Helvetica, Times, or Courier); `@font-face` and web fonts are ignored, and characters outside Windows-1252 print as `?`.
-  - External resources are never fetched: `<link rel="stylesheet">` and `@import` are ignored, and images other than `data:` URIs need an `ImageResolver`. Images may be PNG, JPEG, BMP, TIFF (first page), or GIF (first frame).
+  - External resources are never fetched: `<link rel="stylesheet">` and `@import` are ignored, and images other than `data:` URIs need an `ImageResolver`. Images may be PNG, JPEG, BMP, TIFF (first page), GIF or WebP (first frame).
   - Borders are drawn solid regardless of `border-style` (`none`/`hidden` excepted); no rounded corners, shadows, gradients, or background images.
   - Pagination breaks between lines, images, and table rows (rows taller than a page are split by line); `widows`/`orphans` are not supported.
   - `<body>` has no default margin (page margins come from `HtmlToPdfOptions` or `@page`), and `<pre>` wraps long lines (`white-space: pre-wrap`).

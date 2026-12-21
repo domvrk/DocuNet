@@ -1,7 +1,7 @@
 namespace DocuNet.Imaging;
 
 /// <summary>
-/// Thrown when an image file (PNG, JPEG, TIFF, BMP, GIF) is malformed, truncated, corrupt, unsupported,
+/// Thrown when an image file (PNG, JPEG, TIFF, BMP, GIF, WebP) is malformed, truncated, corrupt, unsupported,
 /// or exceeds the configured <see cref="ImageDecodeLimits"/>.
 /// </summary>
 /// <remarks>

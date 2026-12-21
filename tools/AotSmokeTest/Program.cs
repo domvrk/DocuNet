@@ -15,8 +15,8 @@ using DocuNet.Pdf.Writing;
 var failures = new List<string>();
 CodecRegistry registry = new CodecRegistry().RegisterDefaultImageCodecs().RegisterPdfCodec();
 
-Check("registry has the six built-in codecs", () =>
-    Require(registry.Codecs.Count == 6, $"{registry.Codecs.Count} codecs registered"));
+Check("registry has the seven built-in codecs", () =>
+    Require(registry.Codecs.Count == 7, $"{registry.Codecs.Count} codecs registered"));
 
 RasterImage rgb = Gradient(64, 48, PixelFormat.Rgb24);
 RasterImage rgba = Gradient(40, 30, PixelFormat.Rgba32);
@@ -118,6 +118,45 @@ Check("GIF still and animated encode, decode, identify and rotate", () =>
         using Document turned = registry.Decode(new MemoryStream(rotated.ToArray()));
         Require(turned.Animation?.RepeatCount == 3 && turned.Pages[0].FrameMetadata == timing, "rotation lost the animation metadata");
     }
+});
+
+Check("WebP lossless still and animated encode, decode, identify and metadata", () =>
+{
+    foreach (RasterImage source in new[] { rgb, rgba, rgb.ConvertTo(PixelFormat.Gray8), rgba.ConvertTo(PixelFormat.Rgba64) })
+    {
+        byte[] encoded = Encode(Document.FromRaster(source), DocumentFormat.WebP);
+        Require(registry.DetectFormat(encoded) == DocumentFormat.WebP, "format not detected");
+        DocumentInfo info = registry.Identify(new MemoryStream(encoded));
+        Require(info.Width == source.Width && info.Height == source.Height && info.PageCount == 1, $"{info}");
+        Require(registry.IdentifyAsync(new MemoryStream(encoded)).GetAwaiter().GetResult() == info, "the async result differs");
+        using Document decoded = registry.DecodeAsync(new MemoryStream(encoded)).GetAwaiter().GetResult();
+        RasterImage page = decoded.Pages[0].RenderToRaster();
+        PixelFormat expected = source.Format.HasAlpha() ? PixelFormat.Rgba32 : PixelFormat.Rgb24;
+        Require(page.Format == expected && info.PixelFormat == expected, $"{source.Format} decoded as {page.Format}");
+        Require(page.ReadOnlyData.SequenceEqual(source.ConvertTo(expected).ReadOnlyData), $"{source.Format} lossless pixels differ");
+    }
+
+    byte[] xmp = "<x:xmpmeta xmlns:x='adobe:ns:meta/'/>"u8.ToArray();
+    RasterImage tagged = rgba.WithOrientation(ExifOrientation.LeftBottom).WithXmpProfile(xmp);
+    byte[] withMetadata = Encode(Document.FromRaster(tagged), DocumentFormat.WebP);
+    Require(registry.Identify(new MemoryStream(withMetadata)).Orientation == ExifOrientation.LeftBottom, "WebP Identify orientation");
+    using (Document decoded = registry.Decode(new MemoryStream(withMetadata)))
+    {
+        RasterImage page = decoded.Pages[0].RenderToRaster();
+        Require(page.Orientation == ExifOrientation.LeftBottom && page.XmpProfile.SequenceEqual(xmp) && page.ExifProfile.SequenceEqual(tagged.ExifProfile), "WebP EXIF/XMP round trip");
+    }
+
+    var timing = new AnimationFrameMetadata { Delay = TimeSpan.FromMilliseconds(250), DisposalMethod = FrameDisposalMethod.RestoreToBackground };
+    using var animation = new Document(
+        [DocumentPage.FromRaster(rgba, timing), DocumentPage.FromRaster(rgba.Flip(FlipMode.Horizontal))],
+        DocumentFormat.Unknown, backingResource: null, new AnimationMetadata { RepeatCount = 3 });
+    using var output = new MemoryStream();
+    registry.EncodeAsync(animation, DocumentFormat.WebP, output).GetAwaiter().GetResult();
+    DocumentInfo animationInfo = registry.Identify(new MemoryStream(output.ToArray()));
+    Require(animationInfo is { PageCount: 2, Width: 40, Height: 30, PixelFormat: PixelFormat.Rgba32 }, $"{animationInfo}");
+    using Document frames = registry.Decode(new MemoryStream(output.ToArray()));
+    Require(frames.Animation?.RepeatCount == 3 && frames.Pages[0].FrameMetadata == timing, $"{frames.Animation} {frames.Pages[0].FrameMetadata}");
+    Require(frames.Pages[1].RenderToRaster().ReadOnlyData.SequenceEqual(rgba.Flip(FlipMode.Horizontal).ReadOnlyData), "second frame differs");
 });
 
 Check("CCITT Group 3 fax TIFF, page-by-page PNG conversion and in-format rotation", () =>
@@ -258,7 +297,7 @@ Check("flip, EXIF/XMP round trip and auto-orientation", () =>
 
     byte[] xmp = "<x:xmpmeta xmlns:x='adobe:ns:meta/'/>"u8.ToArray();
     RasterImage tagged = rgb.WithOrientation(ExifOrientation.RightTop).WithXmpProfile(xmp);
-    foreach (DocumentFormat format in new[] { DocumentFormat.Jpeg, DocumentFormat.Png, DocumentFormat.Tiff })
+    foreach (DocumentFormat format in new[] { DocumentFormat.Jpeg, DocumentFormat.Png, DocumentFormat.Tiff, DocumentFormat.WebP })
     {
         byte[] encoded = Encode(Document.FromRaster(tagged), format);
         DocumentInfo info = registry.Identify(new MemoryStream(encoded));
