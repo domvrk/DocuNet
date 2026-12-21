@@ -320,12 +320,15 @@ public sealed partial class RasterImage
             XmpProfileData = XmpProfileData,
         };
 
-        for (int y = 0; y < Height; y++)
+        ParallelRows.ForRange(Width, Height, (startY, endY) =>
         {
-            ReadOnlySpan<byte> srcRow = GetReadOnlyRowSpan(y);
-            Span<byte> dstRow = result.GetRowSpan(y);
-            ConvertScanline(srcRow, Format, dstRow, targetFormat, Width, monoThreshold);
-        }
+            for (int y = startY; y < endY; y++)
+            {
+                ReadOnlySpan<byte> srcRow = GetReadOnlyRowSpan(y);
+                Span<byte> dstRow = result.GetRowSpan(y);
+                ConvertScanline(srcRow, Format, dstRow, targetFormat, Width, monoThreshold);
+            }
+        });
 
         return result;
     }
@@ -341,42 +344,19 @@ public sealed partial class RasterImage
         // Fast paths for the most common pairs; fallback handles every remaining pair cleanly.
         if (srcFormat == PixelFormat.Rgb24 && dstFormat == PixelFormat.Rgba32)
         {
-            for (int x = 0; x < width; x++)
-            {
-                int s = x * 3;
-                int d = x * 4;
-                dst[d] = src[s];
-                dst[d + 1] = src[s + 1];
-                dst[d + 2] = src[s + 2];
-                dst[d + 3] = 255;
-            }
+            RasterSimd.Rgb24ToRgba32(src, dst, width);
             return;
         }
 
         if (srcFormat == PixelFormat.Rgba32 && dstFormat == PixelFormat.Rgb24)
         {
-            for (int x = 0; x < width; x++)
-            {
-                int s = x * 4;
-                int d = x * 3;
-                dst[d] = src[s];
-                dst[d + 1] = src[s + 1];
-                dst[d + 2] = src[s + 2];
-            }
+            RasterSimd.Rgba32ToRgb24(src, dst, width);
             return;
         }
 
         if (srcFormat == PixelFormat.Gray8 && dstFormat == PixelFormat.Rgba32)
         {
-            for (int x = 0; x < width; x++)
-            {
-                byte g = src[x];
-                int d = x * 4;
-                dst[d] = g;
-                dst[d + 1] = g;
-                dst[d + 2] = g;
-                dst[d + 3] = 255;
-            }
+            RasterSimd.Gray8ToRgba32(src, dst, width);
             return;
         }
 
@@ -448,14 +428,7 @@ public sealed partial class RasterImage
         {
             case (PixelFormat.Rgba32, PixelFormat.Bgra32):
             case (PixelFormat.Bgra32, PixelFormat.Rgba32):
-                for (int i = 0; i < width * 4; i += 4)
-                {
-                    dst[i] = src[i + 2];
-                    dst[i + 1] = src[i + 1];
-                    dst[i + 2] = src[i];
-                    dst[i + 3] = src[i + 3];
-                }
-
+                RasterSimd.SwapRedBlue32(src, dst, width);
                 return;
             case (PixelFormat.Rgb24, PixelFormat.Bgr24):
             case (PixelFormat.Bgr24, PixelFormat.Rgb24):
@@ -470,20 +443,12 @@ public sealed partial class RasterImage
             case (PixelFormat.Rgba32, PixelFormat.Rgba64):
             case (PixelFormat.Rgb24, PixelFormat.Rgb48):
             case (PixelFormat.Gray8, PixelFormat.Gray16):
-                for (int i = 0; i < width * dstFormat.GetChannelCount(); i++)
-                {
-                    PixelAccess.WriteU16(dst, i * 2, Rgba64Color.To16(src[i]));
-                }
-
+                RasterSimd.Widen8To16(src, dst, width * dstFormat.GetChannelCount());
                 return;
             case (PixelFormat.Rgba64, PixelFormat.Rgba32):
             case (PixelFormat.Rgb48, PixelFormat.Rgb24):
             case (PixelFormat.Gray16, PixelFormat.Gray8):
-                for (int i = 0; i < width * dstFormat.GetChannelCount(); i++)
-                {
-                    dst[i] = Rgba64Color.To8(PixelAccess.ReadU16(src, i * 2));
-                }
-
+                RasterSimd.Narrow16To8(src, dst, width * dstFormat.GetChannelCount());
                 return;
         }
 

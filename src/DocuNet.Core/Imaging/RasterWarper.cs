@@ -45,77 +45,80 @@ internal static class RasterWarper
         byte[] result = new byte[format.CalculateBufferSize(dstWidth, dstHeight)];
         int channels = RasterResizer.ChannelCount(format);
 
-        Span<double> bg = stackalloc double[4];
-        DecodeColor(background, format, bg);
+        double[] bgArray = new double[4];
+        DecodeColor(background, format, bgArray);
 
         // The background as encoded pixel bytes, for pixels that see no source at all.
         int bytesPerPixel = Math.Max(1, format.GetBitsPerPixel() / 8);
-        Span<byte> bgPixel = stackalloc byte[8];
-        bgPixel.Clear();
-        RasterResizer.EncodePixel(bg[..channels], format, 0, bgPixel, 1.0);
-        bool bgMonoWhite = format == PixelFormat.Mono1 && (bgPixel[0] & 0x80) != 0;
+        byte[] bgPixelArray = new byte[8];
+        RasterResizer.EncodePixel(bgArray.AsSpan(0, channels), format, 0, bgPixelArray, 1.0);
+        bool bgMonoWhite = format == PixelFormat.Mono1 && (bgPixelArray[0] & 0x80) != 0;
         if (format == PixelFormat.Mono1)
         {
-            bgPixel.Clear();
+            Array.Clear(bgPixelArray);
         }
 
-        var sampler = new Sampler(source, filter, channels, bg);
-        Span<double> pixel = stackalloc double[4];
-        Span<double> wx = stackalloc double[MaxTaps];
-        Span<double> wy = stackalloc double[MaxTaps];
-        Span<double> rowAccumulator = stackalloc double[4];
-
-        for (int dy = 0; dy < dstHeight; dy++)
+        ParallelRows.ForRange(dstWidth, dstHeight, (startY, endY) =>
         {
-            Span<byte> dstRow = result.AsSpan(dy * dstStride, dstStride);
-            double y = dy + 0.5;
-            for (int dx = 0; dx < dstWidth; dx++)
+            var sampler = new Sampler(source, filter, channels, bgArray);
+            Span<double> pixel = stackalloc double[4];
+            Span<double> wx = stackalloc double[MaxTaps];
+            Span<double> wy = stackalloc double[MaxTaps];
+            Span<double> rowAccumulator = stackalloc double[4];
+            ReadOnlySpan<byte> bgPixel = bgPixelArray;
+
+            for (int dy = startY; dy < endY; dy++)
             {
-                double x = dx + 0.5;
-                double w = (x * inverse.M13) + (y * inverse.M23) + inverse.M33;
-                double u = ((x * inverse.M11) + (y * inverse.M21) + inverse.M31) / w;
-                double v = ((x * inverse.M12) + (y * inverse.M22) + inverse.M32) / w;
-
-                bool sampled = w > 0 && double.IsFinite(u) && double.IsFinite(v);
-                if (sampled)
+                Span<byte> dstRow = result.AsSpan(dy * dstStride, dstStride);
+                double y = dy + 0.5;
+                for (int dx = 0; dx < dstWidth; dx++)
                 {
-                    if (filter == ResizeFilter.NearestNeighbor)
+                    double x = dx + 0.5;
+                    double w = (x * inverse.M13) + (y * inverse.M23) + inverse.M33;
+                    double u = ((x * inverse.M11) + (y * inverse.M21) + inverse.M31) / w;
+                    double v = ((x * inverse.M12) + (y * inverse.M22) + inverse.M32) / w;
+
+                    bool sampled = w > 0 && double.IsFinite(u) && double.IsFinite(v);
+                    if (sampled)
                     {
-                        sampled = sampler.TryCopyNearest(u, v, dstRow, dx, bytesPerPixel);
+                        if (filter == ResizeFilter.NearestNeighbor)
+                        {
+                            sampled = sampler.TryCopyNearest(u, v, dstRow, dx, bytesPerPixel);
+                        }
+                        else
+                        {
+                            // Local shrink factors along the source axes from the Jacobian of the inverse mapping.
+                            double dudx = (inverse.M11 - (u * inverse.M13)) / w;
+                            double dudy = (inverse.M21 - (u * inverse.M23)) / w;
+                            double dvdx = (inverse.M12 - (v * inverse.M13)) / w;
+                            double dvdy = (inverse.M22 - (v * inverse.M23)) / w;
+                            double scaleU = Math.Clamp(Math.Sqrt((dudx * dudx) + (dudy * dudy)), 1.0, MaxFilterScale);
+                            double scaleV = Math.Clamp(Math.Sqrt((dvdx * dvdx) + (dvdy * dvdy)), 1.0, MaxFilterScale);
+                            if (double.IsNaN(scaleU))
+                            {
+                                scaleU = 1.0;
+                            }
+
+                            if (double.IsNaN(scaleV))
+                            {
+                                scaleV = 1.0;
+                            }
+
+                            sampled = sampler.TrySampleFiltered(u, v, scaleU, scaleV, wx, wy, rowAccumulator, pixel);
+                            if (sampled)
+                            {
+                                RasterResizer.EncodePixel(pixel[..channels], format, dx, dstRow, 1.0);
+                            }
+                        }
                     }
-                    else
+
+                    if (!sampled)
                     {
-                        // Local shrink factors along the source axes from the Jacobian of the inverse mapping.
-                        double dudx = (inverse.M11 - (u * inverse.M13)) / w;
-                        double dudy = (inverse.M21 - (u * inverse.M23)) / w;
-                        double dvdx = (inverse.M12 - (v * inverse.M13)) / w;
-                        double dvdy = (inverse.M22 - (v * inverse.M23)) / w;
-                        double scaleU = Math.Clamp(Math.Sqrt((dudx * dudx) + (dudy * dudy)), 1.0, MaxFilterScale);
-                        double scaleV = Math.Clamp(Math.Sqrt((dvdx * dvdx) + (dvdy * dvdy)), 1.0, MaxFilterScale);
-                        if (double.IsNaN(scaleU))
-                        {
-                            scaleU = 1.0;
-                        }
-
-                        if (double.IsNaN(scaleV))
-                        {
-                            scaleV = 1.0;
-                        }
-
-                        sampled = sampler.TrySampleFiltered(u, v, scaleU, scaleV, wx, wy, rowAccumulator, pixel);
-                        if (sampled)
-                        {
-                            RasterResizer.EncodePixel(pixel[..channels], format, dx, dstRow, 1.0);
-                        }
+                        WriteBackground(format, dstRow, dx, bytesPerPixel, bgPixel, bgMonoWhite);
                     }
-                }
-
-                if (!sampled)
-                {
-                    WriteBackground(format, dstRow, dx, bytesPerPixel, bgPixel, bgMonoWhite);
                 }
             }
-        }
+        });
 
         return result;
     }

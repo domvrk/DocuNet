@@ -38,10 +38,17 @@ public sealed partial class RasterImage
         }
 
         RasterImage result = CreateSameShape();
+        ApplyColorMatrixTo(result, matrix);
+        return result;
+    }
+
+    /// <summary>Applies <paramref name="matrix"/> into <paramref name="result"/> (same shape; may alias <c>this</c>).</summary>
+    internal void ApplyColorMatrixTo(RasterImage result, ColorMatrix matrix)
+    {
         if (Format.IsExtended())
         {
             ApplyColorMatrixPerPixel(result, matrix);
-            return result;
+            return;
         }
 
         if (Format is PixelFormat.Gray8 or PixelFormat.Mono1)
@@ -58,32 +65,33 @@ public sealed partial class RasterImage
             }
 
             ApplyLutTo(result, lut);
-            return result;
+            return;
         }
 
         bool hasAlpha = Format == PixelFormat.Rgba32;
         int bytesPerPixel = hasAlpha ? 4 : 3;
-        for (int y = 0; y < Height; y++)
+        ParallelRows.ForRange(Width, Height, (startY, endY) =>
         {
-            ReadOnlySpan<byte> src = GetReadOnlyRowSpan(y);
-            Span<byte> dst = result.GetRowSpan(y);
-            for (int i = 0; i < src.Length; i += bytesPerPixel)
+            for (int y = startY; y < endY; y++)
             {
-                double r = src[i] / 255.0;
-                double g = src[i + 1] / 255.0;
-                double b = src[i + 2] / 255.0;
-                double a = hasAlpha ? src[i + 3] / 255.0 : 1.0;
-                dst[i] = ToUnitByte((r * matrix.M11) + (g * matrix.M21) + (b * matrix.M31) + (a * matrix.M41) + matrix.M51);
-                dst[i + 1] = ToUnitByte((r * matrix.M12) + (g * matrix.M22) + (b * matrix.M32) + (a * matrix.M42) + matrix.M52);
-                dst[i + 2] = ToUnitByte((r * matrix.M13) + (g * matrix.M23) + (b * matrix.M33) + (a * matrix.M43) + matrix.M53);
-                if (hasAlpha)
+                ReadOnlySpan<byte> src = GetReadOnlyRowSpan(y);
+                Span<byte> dst = result.GetRowSpan(y);
+                for (int i = 0; i < src.Length; i += bytesPerPixel)
                 {
-                    dst[i + 3] = ToUnitByte((r * matrix.M14) + (g * matrix.M24) + (b * matrix.M34) + (a * matrix.M44) + matrix.M54);
+                    double r = src[i] / 255.0;
+                    double g = src[i + 1] / 255.0;
+                    double b = src[i + 2] / 255.0;
+                    double a = hasAlpha ? src[i + 3] / 255.0 : 1.0;
+                    dst[i] = ToUnitByte((r * matrix.M11) + (g * matrix.M21) + (b * matrix.M31) + (a * matrix.M41) + matrix.M51);
+                    dst[i + 1] = ToUnitByte((r * matrix.M12) + (g * matrix.M22) + (b * matrix.M32) + (a * matrix.M42) + matrix.M52);
+                    dst[i + 2] = ToUnitByte((r * matrix.M13) + (g * matrix.M23) + (b * matrix.M33) + (a * matrix.M43) + matrix.M53);
+                    if (hasAlpha)
+                    {
+                        dst[i + 3] = ToUnitByte((r * matrix.M14) + (g * matrix.M24) + (b * matrix.M34) + (a * matrix.M44) + matrix.M54);
+                    }
                 }
             }
-        }
-
-        return result;
+        });
     }
 
     /// <summary>Returns this image with R, G and B scaled by <paramref name="amount"/>; see <see cref="ColorMatrix.CreateBrightness"/> and <see cref="ApplyColorMatrix"/>.</summary>
@@ -130,7 +138,48 @@ public sealed partial class RasterImage
     /// For <see cref="PixelFormat.Mono1"/> every pixel bit is flipped.
     /// </summary>
     /// <returns>The inverted image.</returns>
-    public RasterImage Invert() => ApplyColorMatrix(ColorMatrix.CreateInvert());
+    public RasterImage Invert()
+    {
+        RasterImage result = CreateSameShape();
+        InvertTo(result);
+        return result;
+    }
+
+    /// <summary>Bitwise-inverts color channels into <paramref name="result"/> (same shape; may alias <c>this</c>), preserving alpha.</summary>
+    internal void InvertTo(RasterImage result)
+    {
+        int length = Format.CalculateBufferSize(Width, Height);
+        ReadOnlySpan<byte> src = _pixels.AsSpan(0, length);
+        Span<byte> dst = result._pixels.AsSpan(0, length);
+
+        switch (Format)
+        {
+            case PixelFormat.Rgb24:
+            case PixelFormat.Bgr24:
+            case PixelFormat.Gray8:
+            case PixelFormat.Rgb48:
+            case PixelFormat.Gray16:
+                RasterSimd.InvertAllBytes(src, dst);
+                break;
+            case PixelFormat.Rgba32:
+            case PixelFormat.Bgra32:
+                RasterSimd.XorRepeating16(src, dst, RasterSimd.InvertRgba32Mask);
+                break;
+            case PixelFormat.GrayAlpha16:
+                RasterSimd.XorRepeating16(src, dst, RasterSimd.InvertGrayAlpha16Mask);
+                break;
+            case PixelFormat.Rgba64:
+                RasterSimd.XorRepeating16(src, dst, RasterSimd.InvertRgba64Mask);
+                break;
+            case PixelFormat.Mono1:
+                RasterSimd.InvertAllBytes(src, dst);
+                ZeroMono1Padding(result);
+                break;
+            default:
+                ApplyColorMatrixTo(result, ColorMatrix.CreateInvert());
+                break;
+        }
+    }
 
     /// <summary>Returns this image blended with its sepia tone; see <see cref="ColorMatrix.CreateSepia"/> and <see cref="ApplyColorMatrix"/>.</summary>
     /// <param name="amount">The strength, from 0 (unchanged) to 1 (full sepia).</param>
@@ -169,6 +218,24 @@ public sealed partial class RasterImage
             return CopyImageWithZeroPadding();
         }
 
+        RasterImage result = CreateSameShape();
+        ApplyGammaTo(result, gamma);
+        return result;
+    }
+
+    internal void ApplyGammaTo(RasterImage result, double gamma)
+    {
+        if (gamma is 1.0)
+        {
+            if (!ReferenceEquals(this, result))
+            {
+                _pixels.AsSpan(0, Format.CalculateBufferSize(Width, Height)).CopyTo(result._pixels);
+            }
+
+            ZeroMono1Padding(result);
+            return;
+        }
+
         double exponent = 1.0 / gamma;
         if (Format.Is16Bit())
         {
@@ -178,7 +245,8 @@ public sealed partial class RasterImage
                 lut16[v] = PixelAccess.ToU16(Math.Pow(v / 65535.0, exponent));
             }
 
-            return ApplyLut16(lut16);
+            ApplyLut16To(result, lut16);
+            return;
         }
 
         byte[] lut = new byte[256];
@@ -187,7 +255,7 @@ public sealed partial class RasterImage
             lut[v] = ToUnitByte(Math.Pow(v / 255.0, exponent));
         }
 
-        return ApplyLut(lut);
+        ApplyLutTo(result, lut);
     }
 
     /// <summary>
@@ -220,6 +288,13 @@ public sealed partial class RasterImage
 
         Guard.ThrowIfNotFinitePositive(gamma);
 
+        RasterImage result = CreateSameShape();
+        ApplyLevelsTo(result, inputBlack, inputWhite, gamma, outputBlack, outputWhite);
+        return result;
+    }
+
+    internal void ApplyLevelsTo(RasterImage result, byte inputBlack, byte inputWhite, double gamma, byte outputBlack, byte outputWhite)
+    {
         double exponent = 1.0 / gamma;
         double range = inputWhite - inputBlack;
         if (Format.Is16Bit())
@@ -237,7 +312,8 @@ public sealed partial class RasterImage
                 lut16[v] = (ushort)Math.Clamp(Math.Round((outputBlack + (t * (outputWhite - outputBlack))) * 257.0, MidpointRounding.AwayFromZero), 0, 65535);
             }
 
-            return ApplyLut16(lut16);
+            ApplyLut16To(result, lut16);
+            return;
         }
 
         byte[] lut = new byte[256];
@@ -252,7 +328,7 @@ public sealed partial class RasterImage
             lut[v] = (byte)Math.Clamp(Math.Round(outputBlack + (t * (outputWhite - outputBlack)), MidpointRounding.AwayFromZero), 0, 255);
         }
 
-        return ApplyLut(lut);
+        ApplyLutTo(result, lut);
     }
 
     /// <summary>
@@ -416,40 +492,55 @@ public sealed partial class RasterImage
     private void ApplyColorMatrixPerPixel(RasterImage result, ColorMatrix m)
     {
         bool hasAlpha = Format.HasAlpha();
-        for (int y = 0; y < Height; y++)
+        ParallelRows.ForRange(Width, Height, (startY, endY) =>
         {
-            ReadOnlySpan<byte> src = GetReadOnlyRowSpan(y);
-            Span<byte> dst = result.GetRowSpan(y);
-            for (int x = 0; x < Width; x++)
+            for (int y = startY; y < endY; y++)
             {
-                PixelAccess.ReadUnit(src, Format, x, out double r, out double g, out double b, out double a);
-                PixelAccess.WriteUnit(
-                    dst,
-                    Format,
-                    x,
-                    (r * m.M11) + (g * m.M21) + (b * m.M31) + (a * m.M41) + m.M51,
-                    (r * m.M12) + (g * m.M22) + (b * m.M32) + (a * m.M42) + m.M52,
-                    (r * m.M13) + (g * m.M23) + (b * m.M33) + (a * m.M43) + m.M53,
-                    hasAlpha ? (r * m.M14) + (g * m.M24) + (b * m.M34) + (a * m.M44) + m.M54 : 1.0);
+                ReadOnlySpan<byte> src = GetReadOnlyRowSpan(y);
+                Span<byte> dst = result.GetRowSpan(y);
+                for (int x = 0; x < Width; x++)
+                {
+                    PixelAccess.ReadUnit(src, Format, x, out double r, out double g, out double b, out double a);
+                    PixelAccess.WriteUnit(
+                        dst,
+                        Format,
+                        x,
+                        (r * m.M11) + (g * m.M21) + (b * m.M31) + (a * m.M41) + m.M51,
+                        (r * m.M12) + (g * m.M22) + (b * m.M32) + (a * m.M42) + m.M52,
+                        (r * m.M13) + (g * m.M23) + (b * m.M33) + (a * m.M43) + m.M53,
+                        hasAlpha ? (r * m.M14) + (g * m.M24) + (b * m.M34) + (a * m.M44) + m.M54 : 1.0);
+                }
             }
-        }
+        });
     }
 
     /// <summary>Returns a copy of this 16-bit image with <paramref name="lut"/> applied to every color channel (not alpha).</summary>
     private RasterImage ApplyLut16(ushort[] lut)
     {
         RasterImage result = CreateSameShape();
-        int length = Format.CalculateBufferSize(Width, Height);
-        ReadOnlySpan<byte> src = _pixels.AsSpan(0, length);
-        Span<byte> dst = result._pixels;
-        bool alpha = Format == PixelFormat.Rgba64;
-        for (int i = 0, channel = 0; i < length; i += 2, channel++)
-        {
-            ushort value = PixelAccess.ReadU16(src, i);
-            PixelAccess.WriteU16(dst, i, alpha && (channel & 3) == 3 ? value : lut[value]);
-        }
-
+        ApplyLut16To(result, lut);
         return result;
+    }
+
+    /// <summary>Writes this 16-bit image's pixels into <paramref name="result"/> (same shape; may alias <c>this</c>) with <paramref name="lut"/> applied to every color channel (not alpha).</summary>
+    internal void ApplyLut16To(RasterImage result, ushort[] lut)
+    {
+        bool alpha = Format == PixelFormat.Rgba64;
+        int channels = Format.GetChannelCount();
+        int rowBytes = Width * channels * 2;
+        ParallelRows.ForRange(Width, Height, (startY, endY) =>
+        {
+            for (int y = startY; y < endY; y++)
+            {
+                ReadOnlySpan<byte> src = GetReadOnlyRowSpan(y);
+                Span<byte> dst = result.GetRowSpan(y);
+                for (int i = 0, channel = 0; i < rowBytes; i += 2, channel++)
+                {
+                    ushort value = PixelAccess.ReadU16(src, i);
+                    PixelAccess.WriteU16(dst, i, alpha && (channel & 3) == 3 ? value : lut[value]);
+                }
+            }
+        });
     }
 
     /// <summary>Writes the BT.601 gray level (alpha ignored, as in <see cref="ConvertTo(PixelFormat, byte)"/>) of <c>dst.Length</c> pixels from column <paramref name="start"/>.</summary>
@@ -508,44 +599,71 @@ public sealed partial class RasterImage
     /// Writes this image's pixels into <paramref name="result"/> (same shape, zeroed) with <paramref name="lut"/> applied to
     /// R, G and B (alpha copied) or to gray; <see cref="PixelFormat.Mono1"/> maps 0 and 255 and thresholds at 128.
     /// </summary>
-    private void ApplyLutTo(RasterImage result, byte[] lut)
+    internal void ApplyLutTo(RasterImage result, byte[] lut)
     {
-        int length = Format.CalculateBufferSize(Width, Height);
-        ReadOnlySpan<byte> src = _pixels.AsSpan(0, length);
-        Span<byte> dst = result._pixels;
         switch (Format)
         {
             case PixelFormat.Rgba32:
             case PixelFormat.Bgra32:
-                for (int i = 0; i < length; i += 4)
+                ParallelRows.ForRange(Width, Height, (startY, endY) =>
                 {
-                    dst[i] = lut[src[i]];
-                    dst[i + 1] = lut[src[i + 1]];
-                    dst[i + 2] = lut[src[i + 2]];
-                    dst[i + 3] = src[i + 3];
-                }
+                    int rowBytes = Width * 4;
+                    for (int y = startY; y < endY; y++)
+                    {
+                        ReadOnlySpan<byte> src = GetReadOnlyRowSpan(y);
+                        Span<byte> dst = result.GetRowSpan(y);
+                        for (int i = 0; i < rowBytes; i += 4)
+                        {
+                            dst[i] = lut[src[i]];
+                            dst[i + 1] = lut[src[i + 1]];
+                            dst[i + 2] = lut[src[i + 2]];
+                            dst[i + 3] = src[i + 3];
+                        }
+                    }
+                });
 
                 break;
             case PixelFormat.GrayAlpha16:
-                for (int i = 0; i < length; i += 2)
+                ParallelRows.ForRange(Width, Height, (startY, endY) =>
                 {
-                    dst[i] = lut[src[i]];
-                    dst[i + 1] = src[i + 1];
-                }
+                    int rowBytes = Width * 2;
+                    for (int y = startY; y < endY; y++)
+                    {
+                        ReadOnlySpan<byte> src = GetReadOnlyRowSpan(y);
+                        Span<byte> dst = result.GetRowSpan(y);
+                        for (int i = 0; i < rowBytes; i += 2)
+                        {
+                            dst[i] = lut[src[i]];
+                            dst[i + 1] = src[i + 1];
+                        }
+                    }
+                });
 
                 break;
             case PixelFormat.Rgb24:
             case PixelFormat.Bgr24:
             case PixelFormat.Gray8:
-                for (int i = 0; i < length; i++)
+                ParallelRows.ForRange(Width, Height, (startY, endY) =>
                 {
-                    dst[i] = lut[src[i]];
-                }
+                    int rowBytes = Stride;
+                    for (int y = startY; y < endY; y++)
+                    {
+                        ReadOnlySpan<byte> src = GetReadOnlyRowSpan(y);
+                        Span<byte> dst = result.GetRowSpan(y);
+                        for (int i = 0; i < rowBytes; i++)
+                        {
+                            dst[i] = lut[src[i]];
+                        }
+                    }
+                });
 
                 break;
             case PixelFormat.Mono1:
             {
                 // Each bit maps independently: white bits become lut[255] >= 128, black bits lut[0] >= 128.
+                int length = Format.CalculateBufferSize(Width, Height);
+                ReadOnlySpan<byte> src = _pixels.AsSpan(0, length);
+                Span<byte> dst = result._pixels;
                 bool whiteStaysWhite = lut[255] >= 128;
                 bool blackBecomesWhite = lut[0] >= 128;
                 for (int i = 0; i < length; i++)

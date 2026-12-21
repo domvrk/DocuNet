@@ -1,3 +1,5 @@
+using System.Buffers;
+
 namespace DocuNet.Core.Imaging;
 
 /// <content>
@@ -149,6 +151,94 @@ public sealed partial class RasterImage
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// Mirrors this image's pixels in place and returns a wrapper sharing the same pixel buffer with reoriented EXIF/XMP
+    /// metadata (for <see cref="RasterImageMutator"/>, which owns the working copy).
+    /// </summary>
+    internal RasterImage FlipInPlace(FlipMode mode)
+    {
+        FlipModeHelpers.ThrowIfUndefined(mode);
+
+        if (mode == FlipMode.Vertical)
+        {
+            byte[] temp = ArrayPool<byte>.Shared.Rent(Stride);
+            try
+            {
+                Span<byte> scratch = temp.AsSpan(0, Stride);
+                int half = Height / 2;
+                for (int y = 0; y < half; y++)
+                {
+                    Span<byte> top = _pixels.AsSpan(y * Stride, Stride);
+                    Span<byte> bottom = _pixels.AsSpan((Height - 1 - y) * Stride, Stride);
+                    top.CopyTo(scratch);
+                    bottom.CopyTo(top);
+                    scratch.CopyTo(bottom);
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(temp);
+            }
+
+            ZeroMono1Padding(this);
+        }
+        else if (Format == PixelFormat.Mono1)
+        {
+            int padBits = (Stride * 8) - Width;
+            byte[] temp = ArrayPool<byte>.Shared.Rent(Stride);
+            try
+            {
+                Span<byte> scratch = temp.AsSpan(0, Stride);
+                for (int y = 0; y < Height; y++)
+                {
+                    Span<byte> row = _pixels.AsSpan(y * Stride, Stride);
+                    MirrorMono1Row(row, scratch, padBits);
+                    scratch.CopyTo(row);
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(temp);
+            }
+        }
+        else
+        {
+            int bpp = Format.GetBitsPerPixel() / 8;
+            int half = Width / 2;
+            ParallelRows.ForRange(Width, Height, (startY, endY) =>
+            {
+                Span<byte> pixel = stackalloc byte[8];
+                Span<byte> scratch = pixel[..bpp];
+                for (int y = startY; y < endY; y++)
+                {
+                    Span<byte> row = _pixels.AsSpan(y * Stride, Stride);
+                    for (int x = 0; x < half; x++)
+                    {
+                        Span<byte> left = row.Slice(x * bpp, bpp);
+                        Span<byte> right = row.Slice((Width - 1 - x) * bpp, bpp);
+                        left.CopyTo(scratch);
+                        right.CopyTo(left);
+                        scratch.CopyTo(right);
+                    }
+                }
+            });
+        }
+
+        byte[]? reorientedExif = ReorientedExifProfile();
+        byte[]? reorientedXmp = ReorientedXmpProfile();
+        if (ReferenceEquals(reorientedExif, ExifProfileData) && ReferenceEquals(reorientedXmp, XmpProfileData))
+        {
+            return this;
+        }
+
+        return new RasterImage(Width, Height, Format, _pixels, DpiX, DpiY)
+        {
+            IccProfileData = IccProfileData,
+            ExifProfileData = reorientedExif,
+            XmpProfileData = reorientedXmp,
+        };
     }
 
     /// <summary>

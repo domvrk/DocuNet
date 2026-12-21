@@ -1,3 +1,5 @@
+using System.Buffers;
+
 namespace DocuNet.Core.Imaging;
 
 /// <summary>
@@ -308,52 +310,86 @@ internal static class RasterFilters
         int height = source.Height;
         int channels = Channels(source.Format);
         int radius = kernel.Length / 2;
-        double[] prefix = new double[kernel.Length + 1];
-        for (int i = 0; i < kernel.Length; i++)
-        {
-            prefix[i + 1] = prefix[i] + kernel[i];
-        }
-
         int rowLength = width * channels;
         int ringSize = (int)Math.Min((2L * radius) + 1, height);
+
+        double[]? prefix = null;
         float[][] ring = new float[ringSize][];
-        for (int i = 0; i < ringSize; i++)
+        float[]? decoded = null;
+        double[]? accumulator = null;
+        int rentedRingRows = 0;
+        try
         {
-            ring[i] = new float[rowLength];
+            prefix = ArrayPool<double>.Shared.Rent(kernel.Length + 1);
+            decoded = ArrayPool<float>.Shared.Rent(rowLength);
+            accumulator = ArrayPool<double>.Shared.Rent(rowLength);
+            prefix[0] = 0;
+            for (int i = 0; i < kernel.Length; i++)
+            {
+                prefix[i + 1] = prefix[i] + kernel[i];
+            }
+
+            for (int i = 0; i < ringSize; i++)
+            {
+                ring[i] = ArrayPool<float>.Shared.Rent(rowLength);
+                rentedRingRows++;
+            }
+
+            Span<float> decSpan = decoded.AsSpan(0, rowLength);
+            Span<double> accSpan = accumulator.AsSpan(0, rowLength);
+            int loaded = 0;
+
+            for (int y = 0; y < height; y++)
+            {
+                int last = (int)Math.Min(height - 1L, (long)y + radius);
+                for (; loaded <= last; loaded++)
+                {
+                    DecodeRow(source, loaded, decSpan);
+                    ConvolveLine(decSpan, ring[loaded % ringSize].AsSpan(0, rowLength), width, channels, kernel, prefix);
+                }
+
+                accSpan.Clear();
+                int first = (int)Math.Max(0L, (long)y - radius);
+                for (int j = first; j <= last; j++)
+                {
+                    double weight = kernel[j - y + radius];
+                    if (j == 0 && y < radius)
+                    {
+                        weight += prefix[radius - y]; // taps above the image
+                    }
+
+                    if (j == height - 1 && (long)y + radius > height - 1)
+                    {
+                        weight += prefix[kernel.Length] - prefix[height - y + radius]; // taps below the image
+                    }
+
+                    RasterSimd.AddScaled(accSpan, ring[j % ringSize].AsSpan(0, rowLength), weight);
+                }
+
+                handler(y, accSpan);
+            }
         }
-
-        float[] decoded = new float[rowLength];
-        double[] accumulator = new double[rowLength];
-        int loaded = 0;
-
-        for (int y = 0; y < height; y++)
+        finally
         {
-            int last = (int)Math.Min(height - 1L, (long)y + radius);
-            for (; loaded <= last; loaded++)
+            if (prefix is not null)
             {
-                DecodeRow(source, loaded, decoded);
-                ConvolveLine(decoded, ring[loaded % ringSize], width, channels, kernel, prefix);
+                ArrayPool<double>.Shared.Return(prefix);
             }
 
-            Array.Clear(accumulator);
-            int first = (int)Math.Max(0L, (long)y - radius);
-            for (int j = first; j <= last; j++)
+            if (decoded is not null)
             {
-                double weight = kernel[j - y + radius];
-                if (j == 0 && y < radius)
-                {
-                    weight += prefix[radius - y]; // taps above the image
-                }
-
-                if (j == height - 1 && (long)y + radius > height - 1)
-                {
-                    weight += prefix[kernel.Length] - prefix[height - y + radius]; // taps below the image
-                }
-
-                AddScaled(accumulator, ring[j % ringSize], weight);
+                ArrayPool<float>.Shared.Return(decoded);
             }
 
-            handler(y, accumulator);
+            if (accumulator is not null)
+            {
+                ArrayPool<double>.Shared.Return(accumulator);
+            }
+
+            for (int i = 0; i < rentedRingRows; i++)
+            {
+                ArrayPool<float>.Shared.Return(ring[i]);
+            }
         }
     }
 
@@ -395,14 +431,6 @@ internal static class RasterFilters
         }
     }
 
-    private static void AddScaled(double[] accumulator, float[] row, double weight)
-    {
-        for (int i = 0; i < accumulator.Length; i++)
-        {
-            accumulator[i] += weight * row[i];
-        }
-    }
-
     /// <summary>
     /// Runs a 2-D kernel (correlation: <c>out(x, y) = Σ kernel[j, i] · in(x + i − kw/2, y + j − kh/2)</c>, not flipped)
     /// with clamp-to-edge borders and hands each output row to <paramref name="handler"/> in order.
@@ -417,50 +445,63 @@ internal static class RasterFilters
         int ry = kernelHeight / 2;
         int ringSize = Math.Min(kernelHeight, height);
         float[][] ring = new float[ringSize][];
-        for (int i = 0; i < ringSize; i++)
+        double[] accumulator = ArrayPool<double>.Shared.Rent(rowLength);
+        int rentedRingRows = 0;
+        try
         {
-            ring[i] = new float[rowLength];
-        }
-
-        // Column offsets clamped once per output column would cost a table per tap; clamp inline instead.
-        double[] accumulator = new double[rowLength];
-        int loaded = 0;
-        for (int y = 0; y < height; y++)
-        {
-            int last = (int)Math.Min(height - 1L, (long)y + ry);
-            for (; loaded <= last; loaded++)
+            for (int i = 0; i < ringSize; i++)
             {
-                DecodeRow(source, loaded, ring[loaded % ringSize]);
+                ring[i] = ArrayPool<float>.Shared.Rent(rowLength);
+                rentedRingRows++;
             }
 
-            Array.Clear(accumulator);
-            for (int j = 0; j < kernelHeight; j++)
+            Span<double> accSpan = accumulator.AsSpan(0, rowLength);
+            int loaded = 0;
+            for (int y = 0; y < height; y++)
             {
-                int sy = (int)Math.Clamp((long)y + j - ry, 0, height - 1);
-                float[] row = ring[sy % ringSize];
-                ReadOnlySpan<double> weights = kernel.Slice(j * kernelWidth, kernelWidth);
-                for (int i = 0; i < kernelWidth; i++)
+                int last = (int)Math.Min(height - 1L, (long)y + ry);
+                for (; loaded <= last; loaded++)
                 {
-                    double weight = weights[i];
-                    if (weight is 0.0)
-                    {
-                        continue;
-                    }
+                    DecodeRow(source, loaded, ring[loaded % ringSize].AsSpan(0, rowLength));
+                }
 
-                    long offset = (long)i - rx;
-                    for (int x = 0; x < width; x++)
+                accSpan.Clear();
+                for (int j = 0; j < kernelHeight; j++)
+                {
+                    int sy = (int)Math.Clamp((long)y + j - ry, 0, height - 1);
+                    ReadOnlySpan<float> row = ring[sy % ringSize].AsSpan(0, rowLength);
+                    ReadOnlySpan<double> weights = kernel.Slice(j * kernelWidth, kernelWidth);
+                    for (int i = 0; i < kernelWidth; i++)
                     {
-                        int s = (int)Math.Clamp(x + offset, 0, width - 1) * channels;
-                        int d = x * channels;
-                        for (int c = 0; c < channels; c++)
+                        double weight = weights[i];
+                        if (weight is 0.0)
                         {
-                            accumulator[d + c] += weight * row[s + c];
+                            continue;
+                        }
+
+                        long offset = (long)i - rx;
+                        for (int x = 0; x < width; x++)
+                        {
+                            int s = (int)Math.Clamp(x + offset, 0, width - 1) * channels;
+                            int d = x * channels;
+                            for (int c = 0; c < channels; c++)
+                            {
+                                accSpan[d + c] += weight * row[s + c];
+                            }
                         }
                     }
                 }
-            }
 
-            handler(y, accumulator); // kept in double: a huge kernel must not overflow a float before un-premultiplying
+                handler(y, accSpan); // kept in double: a huge kernel must not overflow a float before un-premultiplying
+            }
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(accumulator);
+            for (int i = 0; i < rentedRingRows; i++)
+            {
+                ArrayPool<float>.Shared.Return(ring[i]);
+            }
         }
     }
 
@@ -477,50 +518,78 @@ internal static class RasterFilters
         PixelFormat format = source.Format;
         int channels = IntegerLanes(format);
         int rowLength = width * channels;
-        long[] ints = new long[rowLength];
-        long[] horizontal = new long[rowLength];
-        long[] vertical = new long[rowLength];
-        byte[] destination = new byte[format.CalculateBufferSize(width, height)];
-        int stride = format.CalculateStride(width);
-        long side = (2L * radius) + 1;
-        long count = side * side;
-
-        // Initial vertical window of row 0: rows −r .. r clamped, i.e. row 0 (r + 1 times), rows 1 .. min(r, H − 1) once
-        // each, and row H − 1 for each index beyond the image.
-        HorizontalSums(source, 0, radius, ints, horizontal);
-        AddTimes(vertical, horizontal, radius + 1L);
-        long inside = Math.Min(radius, height - 1L);
-        for (int k = 1; k <= inside; k++)
+        long[]? ints = null;
+        long[]? horizontal = null;
+        long[]? vertical = null;
+        try
         {
-            HorizontalSums(source, k, radius, ints, horizontal);
-            AddTimes(vertical, horizontal, 1);
-        }
+            ints = ArrayPool<long>.Shared.Rent(rowLength);
+            horizontal = ArrayPool<long>.Shared.Rent(rowLength);
+            vertical = ArrayPool<long>.Shared.Rent(rowLength);
+            Span<long> intsSpan = ints.AsSpan(0, rowLength);
+            Span<long> horizSpan = horizontal.AsSpan(0, rowLength);
+            Span<long> vertSpan = vertical.AsSpan(0, rowLength);
+            vertSpan.Clear();
 
-        if (radius > inside)
-        {
-            HorizontalSums(source, height - 1, radius, ints, horizontal);
-            AddTimes(vertical, horizontal, radius - inside);
-        }
+            byte[] destination = new byte[format.CalculateBufferSize(width, height)];
+            int stride = format.CalculateStride(width);
+            long side = (2L * radius) + 1;
+            long count = side * side;
 
-        for (int y = 0; y < height; y++)
-        {
-            if (y > 0)
+            // Initial vertical window of row 0: rows −r .. r clamped, i.e. row 0 (r + 1 times), rows 1 .. min(r, H − 1) once
+            // each, and row H − 1 for each index beyond the image.
+            HorizontalSums(source, 0, radius, intsSpan, horizSpan);
+            RasterSimd.AddTimes(vertSpan, horizSpan, radius + 1L);
+            long inside = Math.Min(radius, height - 1L);
+            for (int k = 1; k <= inside; k++)
             {
-                // Slide down: row clamp(y + r) enters, row clamp(y − 1 − r) leaves.
-                HorizontalSums(source, (int)Math.Min(height - 1L, (long)y + radius), radius, ints, horizontal);
-                AddTimes(vertical, horizontal, 1);
-                HorizontalSums(source, (int)Math.Max(0L, (long)y - 1 - radius), radius, ints, horizontal);
-                AddTimes(vertical, horizontal, -1);
+                HorizontalSums(source, k, radius, intsSpan, horizSpan);
+                RasterSimd.AddTimes(vertSpan, horizSpan, 1);
             }
 
-            WriteAverages(vertical, format, count, destination.AsSpan(y * stride, stride), width);
-        }
+            if (radius > inside)
+            {
+                HorizontalSums(source, height - 1, radius, intsSpan, horizSpan);
+                RasterSimd.AddTimes(vertSpan, horizSpan, radius - inside);
+            }
 
-        return destination;
+            for (int y = 0; y < height; y++)
+            {
+                if (y > 0)
+                {
+                    // Slide down: row clamp(y + r) enters, row clamp(y − 1 − r) leaves.
+                    HorizontalSums(source, (int)Math.Min(height - 1L, (long)y + radius), radius, intsSpan, horizSpan);
+                    RasterSimd.AddTimes(vertSpan, horizSpan, 1);
+                    HorizontalSums(source, (int)Math.Max(0L, (long)y - 1 - radius), radius, intsSpan, horizSpan);
+                    RasterSimd.AddTimes(vertSpan, horizSpan, -1);
+                }
+
+                WriteAverages(vertSpan, format, count, destination.AsSpan(y * stride, stride), width);
+            }
+
+            return destination;
+        }
+        finally
+        {
+            if (ints is not null)
+            {
+                ArrayPool<long>.Shared.Return(ints);
+            }
+
+            if (horizontal is not null)
+            {
+                ArrayPool<long>.Shared.Return(horizontal);
+            }
+
+            if (vertical is not null)
+            {
+                ArrayPool<long>.Shared.Return(vertical);
+            }
+        }
     }
 
     /// <summary>Decodes row <paramref name="y"/> to integers and writes its horizontal clamp-to-edge window sums.</summary>
-    private static void HorizontalSums(RasterImage source, int y, int radius, long[] ints, long[] sums)
+    private static void HorizontalSums(RasterImage source, int y, int radius, Span<long> ints, Span<long> sums)
     {
         int width = source.Width;
         DecodeIntegers(source, y, ints);
@@ -553,7 +622,7 @@ internal static class RasterFilters
     /// <see cref="IntegerLanes"/>), the others as their 8- or 16-bit values. <paramref name="dst"/> holds
     /// <c>width × IntegerLanes(format)</c> values.
     /// </summary>
-    public static void DecodeIntegers(RasterImage source, int y, long[] dst)
+    public static void DecodeIntegers(RasterImage source, int y, Span<long> dst)
     {
         ReadOnlySpan<byte> row = source.GetReadOnlyRowSpan(y);
         switch (source.Format)
@@ -717,14 +786,6 @@ internal static class RasterFilters
                 }
 
                 break;
-        }
-    }
-
-    private static void AddTimes(long[] accumulator, long[] values, long times)
-    {
-        for (int i = 0; i < accumulator.Length; i++)
-        {
-            accumulator[i] += values[i] * times;
         }
     }
 }

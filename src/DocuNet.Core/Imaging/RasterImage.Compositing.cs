@@ -178,16 +178,21 @@ public sealed partial class RasterImage
 
         PixelFormat dstFormat = target.Format;
         PixelFormat srcFormat = overlay.Format;
-        for (int row = top; row < bottom; row++)
+        int spanWidth = right - left;
+        int spanHeight = bottom - top;
+        ParallelRows.ForRange(spanWidth, spanHeight, (startOffset, endOffset) =>
         {
-            Span<byte> dst = target.GetRowSpan(row);
-            ReadOnlySpan<byte> src = overlay.GetReadOnlyRowSpan(row - y);
-            for (int col = left; col < right; col++)
+            for (int row = top + startOffset; row < top + endOffset; row++)
             {
-                RasterCompositor.Read(src, srcFormat, col - x, out double sr, out double sg, out double sb, out double sa);
-                RasterCompositor.CompositePixel(dst, dstFormat, col, sr, sg, sb, sa * opacity, blendMode, alphaMode);
+                Span<byte> dst = target.GetRowSpan(row);
+                ReadOnlySpan<byte> src = overlay.GetReadOnlyRowSpan(row - y);
+                for (int col = left; col < right; col++)
+                {
+                    RasterCompositor.Read(src, srcFormat, col - x, out double sr, out double sg, out double sb, out double sa);
+                    RasterCompositor.CompositePixel(dst, dstFormat, col, sr, sg, sb, sa * opacity, blendMode, alphaMode);
+                }
             }
-        }
+        });
     }
 
     /// <summary>

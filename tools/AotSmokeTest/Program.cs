@@ -702,6 +702,14 @@ Check("color space conversions and CIEDE2000", () =>
     Require(Math.Abs(ColorSpaceConverter.DeltaE76(new CieLabColor(50, 0, 0), new CieLabColor(53, 4, 0)) - 5) < 1e-12, "DeltaE76");
 });
 
+Check("RasterImage.Mutate runs in-place chains bit-identically", () =>
+{
+    RasterImage expected = rgba.Brightness(1.1).Invert().Flip(FlipMode.Horizontal).Resize(20, 12, ResizeFilter.Bicubic);
+    RasterImage actual = rgba.Mutate(m => m.Brightness(1.1).Invert().Flip(FlipMode.Horizontal).Resize(20, 12, ResizeFilter.Bicubic));
+    Require(expected.ReadOnlyData.SequenceEqual(actual.ReadOnlyData), "Mutate diverged from immutable chain");
+    Require(rgba.ConvertTo(PixelFormat.Bgra32).ConvertTo(PixelFormat.Rgba32).ReadOnlyData.SequenceEqual(rgba.ReadOnlyData), "SIMD BGRA round trip failed");
+});
+
 Check("limits are enforced", () =>
 {
     try

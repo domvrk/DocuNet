@@ -409,6 +409,28 @@ double deltaE = ColorSpaceConverter.DeltaE2000(a, b);          // ~1.51: barely 
 RgbaColor pastel = ColorSpaceConverter.ToRgba(ColorSpaceConverter.ToHsl(new RgbaColor(200, 30, 40)) with { L = 0.8 });
 ```
 
+### In-Place Mutation Pipeline (`Mutate`) & Performance
+
+`RasterImage.Mutate` runs a fluent sequence of transforms on a single working copy: color adjustments, LUTs, inversion,
+flips, compositing and 2D drawing (`Brightness`, `Contrast`, `Gamma`, `Levels`, `Invert`, `Flip`, `DrawImage`, `Draw`, …)
+execute in place without allocating intermediate images, while operations that change dimensions, format or require a
+separate buffer (such as `Resize`, `Crop`, `Rotate`, `GaussianBlur`, `HistogramEqualize` and `ConvertTo`) swap the
+working image seamlessly. Visible pixels match chaining the immutable methods (with `Mono1` row padding normalized to
+zero), and the source image is never modified.
+
+```csharp
+RasterImage processed = photo.Mutate(m => m
+    .AutoOrient()
+    .ResizeToFit(1920, 1080)
+    .Brightness(1.05)
+    .Contrast(1.1)
+    .DrawImage(watermark, AnchorPosition.BottomRight, opacity: 0.4));
+```
+
+Hot pixel conversions (`Rgb24`/`Rgba32`/`Bgra32`/`Gray8` and 8↔16-bit widening/narrowing), `Invert`, and resampling/filter
+accumulators use portable managed SIMD (`Vector<T>` / `Vector128<T>`), temporary resizer and filter scratch buffers are
+rented from `ArrayPool<T>.Shared`, and large images (≥ 512 × 512) automatically parallelize independent row bands.
+
 ### Compositing & 2D Raster Drawing
 
 `DrawImage` layers one image onto another with any of 14 `BlendMode`s (W3C Compositing & Blending: `Multiply`,
