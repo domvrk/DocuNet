@@ -47,11 +47,15 @@ public sealed class PdfPageBuilder
     private readonly SortedSet<PdfStandardFont> _fonts = [];
     private readonly SortedDictionary<string, AlphaState> _extGStates = new(StringComparer.Ordinal);
     private readonly List<(string Name, PdfDocumentBuilder.ImageEntry Image)> _images = [];
+    private readonly PdfDocumentBuilder.ImageEntryCache _imageCache;
     private bool _completed;
 
-    internal PdfPageBuilder(PdfPageSize size)
+    /// <param name="size">The page size.</param>
+    /// <param name="imageCache">The images already drawn in the document this page belongs to (null for a page of its own).</param>
+    internal PdfPageBuilder(PdfPageSize size, PdfDocumentBuilder.ImageEntryCache? imageCache = null)
     {
         Size = size;
+        _imageCache = imageCache ?? new PdfDocumentBuilder.ImageEntryCache();
     }
 
     /// <summary>The page size; its <see cref="PdfPageSize.Width"/> and <see cref="PdfPageSize.Height"/> bound the drawing area.</summary>
@@ -230,7 +234,9 @@ public sealed class PdfPageBuilder
     /// Draws <paramref name="image"/> stretched to the rectangle whose bottom-left corner is
     /// (<paramref name="x"/>, <paramref name="y"/>). The image is embedded like <see cref="PdfDocumentBuilder.AddImagePage"/>
     /// does: <c>Rgba32</c> alpha becomes an <c>/SMask</c> and a matching ICC profile an <c>/ICCBased</c> color space
-    /// (each distinct profile embedded once per document).
+    /// (each distinct profile embedded once per document). Drawing the same <see cref="RasterImage"/> again, on this or
+    /// another page of the document, embeds it only once. Its pixels are drawn as stored: call
+    /// <see cref="RasterImage.AutoOrient"/> first for an image with an EXIF orientation.
     /// </summary>
     /// <param name="image">The image; it is encoded now, so later changes to it do not affect the page.</param>
     /// <param name="x">The left edge, in points.</param>
@@ -248,12 +254,7 @@ public sealed class PdfPageBuilder
         ValidateSize(width, nameof(width));
         ValidateSize(height, nameof(height));
 
-        PdfDocumentBuilder.ImageEntry entry = PdfDocumentBuilder.EncodeImage(image, options);
-        string name = string.Create(CultureInfo.InvariantCulture, $"Im{_images.Count + 1}");
-        var ops = new Operators();
-        ops.Add($"q {N(width)} 0 0 {N(height)} {N(x)} {N(y)} cm /{name} Do Q");
-        Commit(ops, image: (name, entry));
-        return this;
+        return DrawImageEntry(_imageCache.GetOrEncode(image, options), x, y, width, height);
     }
 
     /// <summary>

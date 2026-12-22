@@ -101,7 +101,7 @@ public sealed class PngCodec : IFormatCodec
         }
 
         byte[] data = await ImageIO.ReadAllAsync(input, _limits, "PNG", cancellationToken).ConfigureAwait(false);
-        return Document.FromRaster(PngDecoder.Decode(data, _limits, PreserveHighBitDepth), DocumentFormat.Png);
+        return Document.FromRaster(PngDecoder.Decode(data, _limits, PreserveHighBitDepth, cancellationToken), DocumentFormat.Png);
     }
 
     /// <inheritdoc />
@@ -114,7 +114,7 @@ public sealed class PngCodec : IFormatCodec
         ArgumentNullException.ThrowIfNull(document);
         ArgumentNullException.ThrowIfNull(output);
         options ??= EncodeOptions.Default;
-        return ImageIO.EncodeBufferedAsync(output, buffer => PngEncoder.Encode(ImageIO.RenderFirstPage(document, options.RenderDpi, "PNG", cancellationToken), buffer), cancellationToken);
+        return ImageIO.EncodeBufferedAsync(output, buffer => PngEncoder.Encode(ImageIO.RenderFirstPage(document, options.RenderDpi, "PNG", cancellationToken), buffer, cancellationToken), cancellationToken);
     }
 
     /// <inheritdoc />

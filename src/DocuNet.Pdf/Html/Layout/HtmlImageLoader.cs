@@ -17,10 +17,13 @@ namespace DocuNet.Pdf.Html;
 /// </summary>
 /// <remarks>
 /// A source that is malformed, unsupported or over a per-image decode limit, or that the resolver does not resolve,
-/// loads as null (the alt text is shown). The decoded pixel buffers of all <c>data:</c> URI images of the conversion
+/// loads as null (the alt text is shown). An image with an EXIF orientation is turned upright, as browsers do
+/// (<c>image-orientation: from-image</c>). The decoded pixel buffers of all <c>data:</c> URI images of the conversion
 /// are kept until it ends, so together they are bounded by <see cref="ImageDecodeLimits.MaxTotalPixelBytes"/>: each
 /// image is decoded with its buffer limits capped to what is left of that budget (so nothing past it is allocated),
-/// and an image that would exceed it throws <see cref="HtmlToPdfException"/>, whatever its format.
+/// and an image that would exceed it throws <see cref="HtmlToPdfException"/>, whatever its format. An image turned
+/// upright is held to the same limits at its turned size, which can be larger than the stored one (a <c>Mono1</c> row is
+/// padded to whole bytes), and is charged at that size. Images from the resolver are the caller's and are not limited.
 /// </remarks>
 internal sealed class HtmlImageLoader(HtmlToPdfOptions options, HtmlConversionBudget budget)
 {
@@ -45,10 +48,14 @@ internal sealed class HtmlImageLoader(HtmlToPdfOptions options, HtmlConversionBu
 
         RasterImage? image = key.StartsWith("data:", StringComparison.OrdinalIgnoreCase)
             ? DecodeDataUri(key)
-            : options.ImageResolver?.Invoke(key);
+            : Upright(options.ImageResolver?.Invoke(key));
         _cache[key] = image;
         return image;
     }
+
+    /// <summary>The image as browsers show it by default (<c>image-orientation: from-image</c>).</summary>
+    private static RasterImage? Upright(RasterImage? image) =>
+        image?.Orientation is { } orientation && orientation != ExifOrientation.TopLeft ? image.AutoOrient() : image;
 
     private RasterImage? DecodeDataUri(string uri)
     {
@@ -114,11 +121,20 @@ internal sealed class HtmlImageLoader(HtmlToPdfOptions options, HtmlConversionBu
             return null;
         }
 
-        if (image is not null)
+        if (image is null)
         {
-            budget.ChargeImageBytes((long)image.Stride * image.Height);
+            return null;
         }
 
+        // Orientations 5 to 8 swap width and height, which can take a larger buffer: check it before it is allocated.
+        if (image.Orientation is { } orientation && orientation.SwapsAxes()
+            && (long)image.Format.CalculateStride(image.Height) * image.Width > Math.Min(limits.MaxPixelBufferBytes, remaining))
+        {
+            return capped ? throw budget.ImageBytesExceeded() : null; // as when the decoder rejects the stored size
+        }
+
+        image = Upright(image)!;
+        budget.ChargeImageBytes(image.ReadOnlyData.Length); // what is kept: the turned buffer, not the decoded one
         return image;
     }
 

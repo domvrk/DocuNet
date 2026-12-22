@@ -64,7 +64,7 @@ public sealed class TiffForwardOnlyEncoderTests
             RasterImage expected = source.Pages[i].RenderToRaster();
             if (compression == TiffCompression.CcittGroup4 && expected.Format != PixelFormat.Mono1)
             {
-                expected = expected.ConvertTo(PixelFormat.Mono1); // Group 4 is bilevel: pages are thresholded first
+                expected = OverWhite(expected).ConvertTo(PixelFormat.Mono1); // Group 4 is bilevel: pages are composited over white and thresholded first
             }
 
             AssertSameImage(expected, decoded.Pages[i].RenderToRaster());

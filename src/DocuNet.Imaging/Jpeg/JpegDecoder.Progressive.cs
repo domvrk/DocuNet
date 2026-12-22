@@ -36,7 +36,7 @@ internal sealed partial class JpegDecoder
             AdvanceApproximation(component, parameters);
         }
 
-        return DecodeEntropyData(frame, () => new ProgressiveScanDecoder(frame, scan, parameters, _restartInterval, _data, pos).Run());
+        return DecodeEntropyData(frame, () => new ProgressiveScanDecoder(frame, scan, parameters, _restartInterval, _data, pos, _cancellationToken).Run());
     }
 
     /// <summary>Resolves the tables this kind of scan uses; a DC refinement scan is coded without any Huffman table.</summary>
@@ -93,7 +93,7 @@ internal sealed partial class JpegDecoder
     /// coefficients before the next plane is allocated. The peak memory this takes was checked with the frame header
     /// (see <see cref="Frame"/>'s <c>PeakProgressiveBytes</c>, which must follow the allocations made here).
     /// </summary>
-    private static void ReconstructPlanes(Frame frame)
+    private static void ReconstructPlanes(Frame frame, CancellationToken cancellationToken)
     {
         ReadOnlySpan<byte> zigzag = JpegTables.ZigzagToNatural;
         Span<int> block = stackalloc int[64];
@@ -110,6 +110,7 @@ internal sealed partial class JpegDecoder
             int position = 0;
             for (int by = 0; by < c.BlocksY; by++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 for (int bx = 0; bx < c.BlocksX; bx++)
                 {
                     ReadOnlySpan<short> coefficients = c.Coefficients.AsSpan(position, 64);
@@ -179,14 +180,17 @@ internal sealed partial class JpegDecoder
         private readonly Component[] _scan;
         private readonly ScanParameters _parameters;
         private readonly int _restartInterval;
+        private readonly CancellationToken _cancellationToken;
         private JpegBitReader _reader;
 
         /// <summary>How many of the next blocks have no further coefficients in the band.</summary>
         private int _endOfBandRun;
 
         public ProgressiveScanDecoder(
-            Frame frame, Component[] scan, ScanParameters parameters, int restartInterval, ReadOnlySpan<byte> data, int start)
+            Frame frame, Component[] scan, ScanParameters parameters, int restartInterval, ReadOnlySpan<byte> data, int start,
+            CancellationToken cancellationToken)
         {
+            _cancellationToken = cancellationToken;
             _frame = frame;
             _scan = scan;
             _parameters = parameters;
@@ -291,8 +295,14 @@ internal sealed partial class JpegDecoder
         private static Span<short> Block(Component c, int blockX, int blockY) =>
             c.Coefficients.AsSpan(((blockY * c.BlocksX) + blockX) * 64, 64);
 
+        /// <summary>Called before each MCU: expects a restart marker where one is due (and checks for cancellation).</summary>
         private void HandleRestart(int mcu)
         {
+            if (mcu % McusPerCancellationCheck == 0)
+            {
+                _cancellationToken.ThrowIfCancellationRequested();
+            }
+
             if (_restartInterval > 0 && mcu > 0 && mcu % _restartInterval == 0)
             {
                 CheckEndOfBandRun();

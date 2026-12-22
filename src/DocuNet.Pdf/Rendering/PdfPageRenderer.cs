@@ -239,7 +239,9 @@ internal static class PdfPageRenderer
         }
 
         // Tag the freshly decoded (so owned) full-page image with the DPI implied by the page size, without copying it.
-        return decoded.WithResolutionSharingBuffer(dpiX, dpiY);
+        // PDF ignores an EXIF orientation inside a JPEG: the page shows the pixels as stored, so the result must not state
+        // another one (a codec that honors it would turn the page).
+        return decoded.WithResolutionSharingBuffer(dpiX, dpiY).WithReorientedMetadataSharingBuffer();
     }
 
     /// <summary>True when the page's resources name at least one XObject.</summary>

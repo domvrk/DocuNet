@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.IO.Compression;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using DocuNet.Core.Codecs;
@@ -27,6 +28,9 @@ namespace DocuNet.Pdf.Writing;
 /// <para>
 /// Each image page's <c>/MediaBox</c> is the image size in points (<c>pixels × 72 / DPI</c>), and its content stream simply
 /// paints the image over the whole page: <c>q w 0 0 h 0 0 cm /Im0 Do Q</c>.
+/// Image pages are shown upright: the pixels of a <see cref="RasterImage"/> with an EXIF orientation are turned
+/// (<see cref="RasterImage.AutoOrient"/>) before they are encoded, while a JPEG file is turned by the page's placement
+/// matrix alone, so its bytes stay untouched. Orientations 5–8 swap the page's width and height.
 /// </para>
 /// <para>Pixel formats are mapped losslessly:</para>
 /// <list type="bullet">
@@ -41,7 +45,9 @@ namespace DocuNet.Pdf.Writing;
 /// embedded once per document and shared by every page that uses them.
 /// </para>
 /// <para>
-/// Images are encoded when added, so later changes to a <see cref="RasterImage"/> do not affect the document.
+/// Images are encoded when added, so later changes to a <see cref="RasterImage"/> do not affect the document. The same
+/// <see cref="RasterImage"/> drawn several times with <see cref="PdfPageBuilder.DrawImage"/>, on any drawn pages, is
+/// encoded and embedded once (unless its pixels or the encoding options changed in between).
 /// <see cref="AddJpegPage"/> embeds existing JPEG files verbatim (no recompression).
 /// </para>
 /// </remarks>
@@ -51,6 +57,7 @@ public sealed class PdfDocumentBuilder
     private const int MaxJpegIccProfileBytes = 255 * JpegEncoder.MaxIccChunkBytes;
 
     private readonly List<IPageEntry> _pages = [];
+    private readonly ImageEntryCache _drawnImages = new();
 
     /// <summary>The document title (<c>/Title</c> in the <c>/Info</c> dictionary).</summary>
     public string? Title { get; set; }
@@ -74,6 +81,10 @@ public sealed class PdfDocumentBuilder
     public int PageCount => _pages.Count;
 
     /// <summary>Adds a page showing <paramref name="image"/> at its physical size (from its DPI).</summary>
+    /// <remarks>
+    /// An image with an <see cref="RasterImage.Orientation"/> other than <see cref="ExifOrientation.TopLeft"/> is shown
+    /// upright, as <see cref="RasterImage.AutoOrient"/> turns it.
+    /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">The JPEG quality is outside 1..100.</exception>
     public PdfDocumentBuilder AddImagePage(RasterImage image, PdfImageEncodingOptions? options = null)
     {
@@ -84,6 +95,12 @@ public sealed class PdfDocumentBuilder
 
     private static ImagePage CreateImagePage(RasterImage image, PdfImageEncodingOptions? options)
     {
+        // A PDF image has no EXIF orientation, so the pixels are stored as they are to be shown.
+        if (image.Orientation is { } orientation && orientation != ExifOrientation.TopLeft)
+        {
+            image = image.AutoOrient();
+        }
+
         ImageEntry entry = EncodeImage(image, options);
         return new ImagePage(PageSize(image.WidthPoints), PageSize(image.HeightPoints), entry);
     }
@@ -111,7 +128,7 @@ public sealed class PdfDocumentBuilder
         ArgumentNullException.ThrowIfNull(draw);
 
         // The size is validated before the callback runs, so it never draws on a page that cannot be saved.
-        var page = new PdfPageBuilder(ResolveSize(size, nameof(size)));
+        var page = new PdfPageBuilder(ResolveSize(size, nameof(size)), _drawnImages);
         try
         {
             draw(page);
@@ -205,14 +222,16 @@ public sealed class PdfDocumentBuilder
     /// components (gray for one, RGB for three), the image's color space is <c>[/ICCBased stream]</c> with that profile
     /// (embedded once per distinct profile) instead of <c>/DeviceGray</c> or <c>/DeviceRGB</c>. Four-component files are
     /// always <c>/DeviceCMYK</c>; when an Adobe <c>APP14</c> marker says that their inks are stored inverted, the image gets
-    /// an inverting <c>/Decode</c> array. The JPEG data itself is never changed.
+    /// an inverting <c>/Decode</c> array. When the file has an EXIF orientation, the image is placed with the matching
+    /// rotation or reflection so that the page shows it upright; orientations 5–8 swap the page's width and height. The
+    /// JPEG data itself is never changed.
     /// </remarks>
     /// <param name="jpegBytes">
     /// A complete baseline, extended sequential or progressive JPEG file (8-bit; 1, 3 or 4 components; the formats
     /// <see cref="JpegCodec"/> decodes, so the page can be read back by this library).
     /// </param>
-    /// <param name="dpiX">Horizontal resolution; defaults to the JFIF density, or 72 DPI.</param>
-    /// <param name="dpiY">Vertical resolution; defaults to the JFIF density, or 72 DPI.</param>
+    /// <param name="dpiX">Horizontal resolution of the stored image (before any EXIF orientation); defaults to the JFIF density, else the EXIF resolution, or 72 DPI.</param>
+    /// <param name="dpiY">Vertical resolution of the stored image (before any EXIF orientation); defaults to the JFIF density, else the EXIF resolution, or 72 DPI.</param>
     /// <exception cref="DocuNet.Imaging.ImageCodecException">The data is not a supported JPEG file.</exception>
     public PdfDocumentBuilder AddJpegPage(ReadOnlyMemory<byte> jpegBytes, double? dpiX = null, double? dpiY = null)
     {
@@ -242,7 +261,11 @@ public sealed class PdfDocumentBuilder
         byte[]? profile = info.Components == 4 ? null : JpegDecoder.ReadIccProfile(jpegBytes.Span, MaxJpegIccProfileBytes);
         PixelFormat format = info.Components == 1 ? PixelFormat.Gray8 : PixelFormat.Rgb24;
         var entry = new ImageEntry(entries, jpegBytes.ToArray(), SoftMask: null, profile is not null && IccProfile.IsCompatible(profile, format) ? profile : null);
-        _pages.Add(new ImagePage(PageSize(info.Width * 72.0 / resolvedX), PageSize(info.Height * 72.0 / resolvedY), entry));
+        double width = PageSize(info.Width * 72.0 / resolvedX);
+        double height = PageSize(info.Height * 72.0 / resolvedY);
+        _pages.Add(info.Orientation.SwapsAxes()
+            ? new ImagePage(height, width, entry, info.Orientation)
+            : new ImagePage(width, height, entry, info.Orientation));
         return this;
     }
 
@@ -495,7 +518,7 @@ public sealed class PdfDocumentBuilder
 
         string width = PdfWriter.FormatReal(page.Width);
         string height = PdfWriter.FormatReal(page.Height);
-        byte[] content = Encoding.ASCII.GetBytes($"q {width} 0 0 {height} 0 0 cm /Im0 Do Q\n");
+        byte[] content = Encoding.ASCII.GetBytes($"q {PlacementMatrix(page.Orientation, width, height)} cm /Im0 Do Q\n");
         PdfIndirectReference contents = writer.WriteObject(new PdfStream(PdfDictionary.Empty, content));
 
         PdfDictionary resources = Dict(
@@ -509,6 +532,22 @@ public sealed class PdfDocumentBuilder
             ("Resources", resources),
             ("Contents", contents)));
     }
+
+    /// <summary>
+    /// The matrix that maps the unit square of an image stored with <paramref name="orientation"/> onto a page of the
+    /// displayed <paramref name="width"/> and <paramref name="height"/>, so that the image is upright.
+    /// </summary>
+    private static string PlacementMatrix(ExifOrientation orientation, string width, string height) => orientation switch
+    {
+        ExifOrientation.TopRight => $"-{width} 0 0 {height} {width} 0",
+        ExifOrientation.BottomRight => $"-{width} 0 0 -{height} {width} {height}",
+        ExifOrientation.BottomLeft => $"{width} 0 0 -{height} 0 {height}",
+        ExifOrientation.LeftTop => $"0 -{height} -{width} 0 {width} {height}",
+        ExifOrientation.RightTop => $"0 -{height} {width} 0 0 {height}",
+        ExifOrientation.RightBottom => $"0 {height} {width} 0 0 0",
+        ExifOrientation.LeftBottom => $"0 {height} -{width} 0 {width} 0",
+        _ => $"{width} 0 0 {height} 0 0",
+    };
 
     /// <summary>
     /// Writes a page drawn with <see cref="PdfPageBuilder"/>: a Flate-compressed content stream and resources whose
@@ -1004,7 +1043,60 @@ public sealed class PdfDocumentBuilder
     internal interface IPageEntry;
 
     /// <summary>A page showing one image over its whole area (<see cref="AddImagePage"/>, <see cref="AddJpegPage"/>).</summary>
-    private sealed record ImagePage(double Width, double Height, ImageEntry Image) : IPageEntry;
+    /// <param name="Width">The page width in points, as displayed.</param>
+    /// <param name="Height">The page height in points, as displayed.</param>
+    /// <param name="Image">The image.</param>
+    /// <param name="Orientation">How the stored image must be turned to be upright.</param>
+    private sealed record ImagePage(
+        double Width, double Height, ImageEntry Image, ExifOrientation Orientation = ExifOrientation.TopLeft) : IPageEntry;
+
+    /// <summary>
+    /// The images drawn on the pages of one document, so that drawing the same <see cref="RasterImage"/> again reuses its
+    /// encoded entry (which the document writes once).
+    /// </summary>
+    /// <remarks>
+    /// Images are matched by reference, and by a hash of their pixels, which may be changed between two drawings. Bytes of
+    /// the buffer that belong to no pixel (past the last row, or <c>Mono1</c> row padding) do not count. The table
+    /// holds them weakly: only the encoded data of a drawn image is kept until the document is saved, not its pixels.
+    /// </remarks>
+    internal sealed class ImageEntryCache
+    {
+        private readonly ConditionalWeakTable<RasterImage, List<(PdfImageEncodingOptions Options, byte[] PixelHash, ImageEntry Entry)>> _entries = [];
+
+        /// <summary><see cref="EncodeImage"/>, or its earlier result for the same image, pixels and options.</summary>
+        public ImageEntry GetOrEncode(RasterImage image, PdfImageEncodingOptions? options)
+        {
+            options ??= PdfImageEncodingOptions.Default;
+            byte[] hash = HashPixels(image);
+            if (_entries.TryGetValue(image, out var known))
+            {
+                foreach ((PdfImageEncodingOptions knownOptions, byte[] knownHash, ImageEntry knownEntry) in known)
+                {
+                    if (knownOptions == options && knownHash.AsSpan().SequenceEqual(hash))
+                    {
+                        return knownEntry;
+                    }
+                }
+            }
+
+            ImageEntry entry = EncodeImage(image, options);
+            if (known is null)
+            {
+                known = [];
+                _entries.Add(image, known);
+            }
+
+            known.Add((options, hash, entry));
+            return entry;
+        }
+
+        private static byte[] HashPixels(RasterImage image)
+        {
+            // Converting to the same format copies the rows with zeroed padding bits.
+            bool padded = image.Format == PixelFormat.Mono1 && image.Width % 8 != 0;
+            return SHA256.HashData(Pixels(padded ? image.ConvertTo(PixelFormat.Mono1) : image));
+        }
+    }
 
     /// <summary>A page drawn with <see cref="PdfPageBuilder"/>.</summary>
     /// <param name="Size">The page size.</param>

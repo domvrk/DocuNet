@@ -13,7 +13,8 @@ internal static class PngEncoder
 {
     private const int MaxIdatChunk = 256 * 1024;
 
-    public static void Encode(RasterImage image, Stream output)
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public static void Encode(RasterImage image, Stream output, CancellationToken cancellationToken = default)
     {
         // BGR has no PNG color type: swap to RGB (lossless, metadata kept).
         image = image.Format switch
@@ -73,7 +74,7 @@ internal static class PngEncoder
 
         // PNG stores 16-bit samples big-endian; the RasterImage formats are little-endian, so the rows are byte-swapped.
         RasterImage samples = bitDepth == 16 ? SwapSampleBytes(image) : image;
-        byte[] compressed = ImageIO.ZlibCompress(FilterRows(samples, bytesPerPixel, adaptive: bitDepth >= 8));
+        byte[] compressed = ImageIO.ZlibCompress(FilterRows(samples, bytesPerPixel, adaptive: bitDepth >= 8, cancellationToken), cancellationToken);
         for (int offset = 0; offset < compressed.Length; offset += MaxIdatChunk)
         {
             WriteChunk(output, "IDAT"u8, compressed.AsSpan(offset, Math.Min(MaxIdatChunk, compressed.Length - offset)));
@@ -125,7 +126,7 @@ internal static class PngEncoder
     /// smallest sum of absolute (signed) residuals, the heuristic recommended by the PNG specification; sub-byte
     /// images use filter 0, which compresses best for them.
     /// </summary>
-    private static byte[] FilterRows(RasterImage image, int bpp, bool adaptive)
+    private static byte[] FilterRows(RasterImage image, int bpp, bool adaptive, CancellationToken cancellationToken)
     {
         int stride = image.Stride;
         byte[] result = new byte[checked((stride + 1) * image.Height)];
@@ -134,6 +135,7 @@ internal static class PngEncoder
 
         for (int y = 0; y < image.Height; y++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             ReadOnlySpan<byte> row = image.GetReadOnlyRowSpan(y);
             Span<byte> target = result.AsSpan(y * (stride + 1), stride + 1);
 

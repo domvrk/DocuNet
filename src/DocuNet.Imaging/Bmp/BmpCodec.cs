@@ -88,7 +88,7 @@ public sealed class BmpCodec : IFormatCodec
         }
 
         byte[] data = await ImageIO.ReadAllAsync(input, _limits, "BMP", cancellationToken).ConfigureAwait(false);
-        return Document.FromRaster(BmpDecoder.Decode(data, _limits), DocumentFormat.Bmp);
+        return Document.FromRaster(BmpDecoder.Decode(data, _limits, cancellationToken), DocumentFormat.Bmp);
     }
 
     /// <inheritdoc />
@@ -101,7 +101,7 @@ public sealed class BmpCodec : IFormatCodec
         ArgumentNullException.ThrowIfNull(document);
         ArgumentNullException.ThrowIfNull(output);
         options ??= EncodeOptions.Default;
-        return ImageIO.EncodeBufferedAsync(output, buffer => BmpEncoder.Encode(ImageIO.RenderFirstPage(document, options.RenderDpi, "BMP", cancellationToken), buffer), cancellationToken);
+        return ImageIO.EncodeBufferedAsync(output, buffer => BmpEncoder.Encode(ImageIO.RenderFirstPage(document, options.RenderDpi, "BMP", cancellationToken), buffer, cancellationToken), cancellationToken);
     }
 
     /// <inheritdoc />

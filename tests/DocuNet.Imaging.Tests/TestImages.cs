@@ -73,6 +73,29 @@ internal static class TestImages
     public static RasterImage DecodeSingle(IFormatCodec codec, byte[] data) =>
         Assert.Single(Decode(codec, data).Pages).RenderToRaster();
 
+    /// <summary><paramref name="image"/> composited over white at 8 bits per channel, or the image itself when it is opaque by format.</summary>
+    public static RasterImage OverWhite(RasterImage image)
+    {
+        if (!image.Format.HasAlpha())
+        {
+            return image;
+        }
+
+        var flat = new RasterImage(image.Width, image.Height, PixelFormat.Rgb24, image.DpiX, image.DpiY);
+        for (int y = 0; y < image.Height; y++)
+        {
+            for (int x = 0; x < image.Width; x++)
+            {
+                RgbaColor c = image.GetPixel(x, y);
+                flat.SetPixel(x, y, new RgbaColor(Blend(c.R, c.A), Blend(c.G, c.A), Blend(c.B, c.A)));
+            }
+        }
+
+        return flat;
+
+        static byte Blend(byte value, byte alpha) => (byte)Math.Round(((value * alpha) + (255.0 * (255 - alpha))) / 255.0);
+    }
+
     /// <summary>Tolerance for DPI comparisons: PNG stores whole pixels per metre, so 96 DPI comes back as 96.012.</summary>
     public const double DpiTolerance = 0.05;
 

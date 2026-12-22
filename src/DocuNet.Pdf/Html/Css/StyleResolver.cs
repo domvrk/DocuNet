@@ -285,11 +285,12 @@ internal sealed class StyleResolver
         switch (value)
         {
             case Inherit:
-                return CopyProperty(name, parent, style);
+                return CopyProperty(name, parent, style, inherit: true);
             case Initial:
-                return CopyProperty(name, _initial, style);
+                return CopyProperty(name, _initial, style, inherit: false);
             case Unset:
-                return CopyProperty(name, InheritedProperties.Contains(name) ? parent : _initial, style);
+                bool inherited = InheritedProperties.Contains(name);
+                return CopyProperty(name, inherited ? parent : _initial, style, inherited);
         }
 
         return name switch
@@ -691,7 +692,7 @@ internal sealed class StyleResolver
     };
 
     /// <summary>Copies the computed value of <paramref name="name"/> (for <c>inherit</c>, <c>initial</c> and <c>unset</c>).</summary>
-    private static bool CopyProperty(string name, ComputedStyle from, ComputedStyle to)
+    private static bool CopyProperty(string name, ComputedStyle from, ComputedStyle to, bool inherit)
     {
         switch (name)
         {
@@ -729,13 +730,13 @@ internal sealed class StyleResolver
             case "border-collapse": to.BorderCollapse = from.BorderCollapse; break;
             case "border-spacing": to.BorderSpacing = from.BorderSpacing; break;
             case "box-sizing": to.BorderBox = from.BorderBox; break;
-            default: return CopyBoxProperty(name, from, to);
+            default: return CopyBoxProperty(name, from, to, inherit);
         }
 
         return true;
     }
 
-    private static bool CopyBoxProperty(string name, ComputedStyle from, ComputedStyle to)
+    private static bool CopyBoxProperty(string name, ComputedStyle from, ComputedStyle to, bool inherit)
     {
         string[] parts = name.Split('-');
         if (parts.Length < 2 || SideIndex(parts[1]) is not { } side)
@@ -752,8 +753,29 @@ internal sealed class StyleResolver
                 to.Padding = to.Padding.With(side, from.Padding[side]);
                 return true;
             case "border" when parts.Length == 3:
-                to.DeclaredBorderWidth = to.DeclaredBorderWidth.With(side, from.DeclaredBorderWidth[side]);
+                return CopyBorderProperty(parts[2], side, from, to, inherit);
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>
+    /// Copies only the named longhand of one border side: <c>border-color: inherit</c> must not touch the width and style
+    /// declared next to it. An undeclared color stays <c>currentcolor</c>, resolved against the element's own color.
+    /// <c>border-width: inherit</c> takes the parent's computed width, which is 0 when its style is <c>none</c> or
+    /// <c>hidden</c>; the initial width is <c>medium</c>, whatever the (initial) style.
+    /// </summary>
+    private static bool CopyBorderProperty(string property, int side, ComputedStyle from, ComputedStyle to, bool inherit)
+    {
+        switch (property)
+        {
+            case "width":
+                to.DeclaredBorderWidth = to.DeclaredBorderWidth.With(side, inherit ? from.BorderWidth(side) : from.DeclaredBorderWidth[side]);
+                return true;
+            case "style":
                 to.BorderVisible = to.BorderVisible.With(side, from.BorderVisible[side]);
+                return true;
+            case ColorProperty:
                 to.BorderColorDeclared = to.BorderColorDeclared.With(side, from.BorderColorDeclared[side]);
                 return true;
             default:

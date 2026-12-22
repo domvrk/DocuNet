@@ -81,7 +81,7 @@ using (var output = File.Create("page1.png"))
 }
 ```
 
-Every conversion method also has an async counterpart (`ConvertAsync`, `DecodeAsync`, `EncodeAsync`) that never performs synchronous I/O on caller streams:
+Every conversion method also has an async counterpart (`ConvertAsync`, `DecodeAsync`, `EncodeAsync`) that performs no synchronous I/O on caller streams while decoding or encoding, with one exception: a PDF or TIFF in a seekable `MemoryStream` or `FileStream` is read in place, synchronously, and only as far as it is needed (async-only streams, such as a request body, are buffered with asynchronous reads first). Cancelling the token also stops the CPU work of the image codecs partway through a page:
 
 ```csharp
 await registry.ConvertAsync(request.Body, response.Body, DocumentFormat.Tiff, cancellationToken: ct);
@@ -101,6 +101,11 @@ DocumentInfo upload = await registry.IdentifyAsync(request.Body, ct);
 ```
 
 A seekable stream is put back where it started, ready for `Decode`. PDF pages have no pixels of their own: `WidthPoints`/`HeightPoints` give the page size, `Width`/`Height` the same at 72 DPI, and `PixelFormat` is `null`. For PNG, JPEG, and BMP only the headers are read from the stream; a GIF is walked to its end to count the frames, skipping their compressed data; a WebP's chunks are walked the same way (to count animation frames and find an `EXIF` chunk, which libwebp writes after the image); TIFF and PDF need random access, so inputs that cannot be read in place are copied first, as for `Decode`. Only the headers are checked, so an identified file can still fail to decode.
+
+Two details that only the pixels, or data after them, reveal can differ from what `Decode` returns:
+
+- **WebP `PixelFormat`** follows the alpha flags in the headers, which are only a hint: a lossless still image whose header claims no alpha is decoded to `Rgba32` when its pixels do use it, although `Identify` says `Rgb24`.
+- **PNG `Orientation`** comes from an `eXIf` chunk before the image data (`IDAT`). The PNG specification also allows that chunk after it; `Decode` reads it there, `Identify` reports `null`.
 
 ### Write Progressive JPEGs
 
@@ -234,7 +239,10 @@ PNG (`eXIf`, `iTXt`), WebP (`EXIF`, `XMP `) and TIFF (tags 274 and 700) metadata
 packet, and `Orientation` the parsed `ExifOrientation` (1–8), read safely from little- or big-endian EXIF.
 
 `AutoOrient` applies the orientation to the pixels (rotating and/or flipping, swapping DPI for orientations 5–8) and
-resets the tag to `TopLeft` (1), so the result looks the same in every viewer and is never rotated twice:
+resets the tag to `TopLeft` (1), so the result looks the same in every viewer and is never rotated twice.
+Formats that cannot store the tag get upright output by themselves: BMP files, PDF image pages (`AddImagePage` and
+conversion to PDF; `AddJpegPage` turns the page's placement matrix instead and embeds the JPEG bytes untouched) and HTML
+`<img>` elements (as `image-orientation: from-image` does in browsers):
 
 ```csharp
 using DocuNet.Core.Imaging;
@@ -697,7 +705,7 @@ RasterImage srgb = IccColorConverter.ConvertToSrgb(photo);
   - Blend modes (`/ExtGState` `/BM`) other than `/Normal`: painted as `/Normal`.
   - Soft masks of the graphics state (`/ExtGState` `/SMask`): ignored, so the content is painted unmasked. The `/SMask` and `/Mask` (explicit and color key) of images are supported.
 - **PDF annotations and form fields** are rendered from their normal appearance stream (`/AP` `/N`, for the current `/AS` state) only; one without an appearance stream (e.g. a form relying on `/NeedAppearances`) is not drawn. Annotations flagged `Hidden` or `NoView` and pop-ups are skipped; `NoRotate` is honored on rotated pages, while `NoZoom` is ignored (the appearance scales with the DPI); optional content (layers) is always drawn.
-- **PDF render cancellation** (`PdfPage.Render(…, cancellationToken)`, `ConvertAsync`) takes effect between drawing steps and while decoding streams; decoding a single JPEG or CCITT fax image is not interrupted.
+- **PDF render cancellation** (`PdfPage.Render(…, cancellationToken)`, `ConvertAsync`) takes effect between drawing steps and while decoding streams and image data (JPEG, CCITT fax).
 - **Raster text** (`RasterCanvas.DrawText`) covers printable ASCII in one built-in stroke font; TrueType/OpenType fonts, kerning and shaping are not supported.
 - **Thread safety**: a single `PdfDocument` serializes object loading under an internal lock (open separate instances for parallel rendering), and `OpenStreaming` advances the caller's seekable stream `Position` while open.
 - **`RasterImage(…, byte[] pixelBuffer)`** aliases the caller's array directly without copying.

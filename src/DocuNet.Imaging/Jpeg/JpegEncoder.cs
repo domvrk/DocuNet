@@ -23,10 +23,22 @@ internal sealed partial class JpegEncoder
     private uint _bitBuffer;
     private int _bitCount;
 
-    private JpegEncoder(Stream output) => _output = output;
+    /// <summary>Checked for every row converted and every few MCUs written.</summary>
+    private readonly CancellationToken _cancellationToken;
+
+    /// <summary>How many MCUs are coded between two checks of the cancellation token.</summary>
+    private const int McusPerCancellationCheck = 64;
+
+    private JpegEncoder(Stream output, CancellationToken cancellationToken)
+    {
+        _output = output;
+        _cancellationToken = cancellationToken;
+    }
 
     /// <exception cref="ImageCodecException">The image is wider or taller than the 65535 pixels a JPEG frame can describe.</exception>
-    public static void Encode(RasterImage image, Stream output, int quality, JpegEncoderOptions options)
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public static void Encode(
+        RasterImage image, Stream output, int quality, JpegEncoderOptions options, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(image);
         if (image.Width > ushort.MaxValue || image.Height > ushort.MaxValue)
@@ -46,7 +58,7 @@ internal sealed partial class JpegEncoder
             _ => image,
         };
 
-        var encoder = new JpegEncoder(output);
+        var encoder = new JpegEncoder(output, cancellationToken);
         bool gray = image.Format is PixelFormat.Gray8 or PixelFormat.GrayAlpha16;
         (int h, int v) = gray
             ? (1, 1)
@@ -61,7 +73,7 @@ internal sealed partial class JpegEncoder
         byte[] chromaQuant = JpegTables.ScaleQuantTable(JpegTables.StandardChrominanceQuant, quality);
 
         encoder.WriteHeaders(image, gray, h, v, lumaQuant, chromaQuant, options);
-        Plane[] planes = gray ? [Plane.FromGray(image)] : Plane.FromColor(image, h, v);
+        Plane[] planes = gray ? [Plane.FromGray(image, cancellationToken)] : Plane.FromColor(image, h, v, cancellationToken);
         int mcusX = (image.Width + (8 * h) - 1) / (8 * h);
         int mcusY = (image.Height + (8 * v) - 1) / (8 * v);
         if (options.Progressive)
@@ -258,6 +270,11 @@ internal sealed partial class JpegEncoder
 
         for (int n = 0; n < total; n++)
         {
+            if (n % McusPerCancellationCheck == 0)
+            {
+                _cancellationToken.ThrowIfCancellationRequested();
+            }
+
             if (restartInterval > 0 && n > 0 && n % restartInterval == 0)
             {
                 FlushBits();
@@ -423,11 +440,12 @@ internal sealed partial class JpegEncoder
         public int Height => height;
 
         /// <summary>The samples of a <c>Gray8</c> image, or of a <c>GrayAlpha16</c> image composited over white.</summary>
-        public static Plane FromGray(RasterImage image)
+        public static Plane FromGray(RasterImage image, CancellationToken cancellationToken)
         {
             byte[] samples = new byte[image.Width * image.Height];
             for (int y = 0; y < image.Height; y++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 ReadOnlySpan<byte> row = image.GetReadOnlyRowSpan(y);
                 Span<byte> dst = samples.AsSpan(y * image.Width, image.Width);
                 if (image.Format == PixelFormat.GrayAlpha16)
@@ -457,7 +475,7 @@ internal sealed partial class JpegEncoder
         /// Boxes that extend past the right or bottom edge average only the pixels inside the image, which is
         /// the same as replicating the edge pixels (every real pixel in such a box is repeated equally often).
         /// </remarks>
-        public static Plane[] FromColor(RasterImage image, int h, int v)
+        public static Plane[] FromColor(RasterImage image, int h, int v, CancellationToken cancellationToken)
         {
             RasterImage source = image.Format is PixelFormat.Rgb24 or PixelFormat.Rgba32 ? image : image.ConvertTo(PixelFormat.Rgb24);
             int width = image.Width;
@@ -473,6 +491,7 @@ internal sealed partial class JpegEncoder
 
             for (int cy = 0; cy < ch; cy++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 Array.Clear(cbSum);
                 Array.Clear(crSum);
                 int rows = Math.Min(v, height - (cy * v));

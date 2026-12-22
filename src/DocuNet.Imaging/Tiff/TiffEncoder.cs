@@ -85,7 +85,7 @@ internal sealed class TiffEncoder
     /// Asynchronous counterpart of <see cref="Encode"/> producing the same bytes: the header and then each page
     /// (<c>[IFD][out-of-line values][strips]</c>) are written with
     /// <see cref="Stream.WriteAsync(ReadOnlyMemory{byte}, CancellationToken)"/> only, followed by an asynchronous flush,
-    /// so async-only outputs work. Cancellation is checked before each page is rendered; each page's raster is released
+    /// so async-only outputs work. Cancellation is checked while each page is rendered and compressed; each page's raster is released
     /// before the next page is rendered. A cancelled or failed encode leaves a truncated TIFF on the output.
     /// </summary>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
@@ -186,7 +186,7 @@ internal sealed class TiffEncoder
     {
         RasterImage image = document.Pages[pageIndex].RenderToRaster(dpi, cancellationToken);
         var strips = new List<byte[]>();
-        List<IfdEntry> entries = BuildPage(image, pageIndex, pageCount, strips);
+        List<IfdEntry> entries = BuildPage(image, pageIndex, pageCount, strips, cancellationToken);
         WritePage(entries, strips, isLastPage: pageIndex == pageCount - 1);
     }
 
@@ -194,11 +194,11 @@ internal sealed class TiffEncoder
     /// Compresses <paramref name="image"/> into <paramref name="strips"/> and returns its IFD entries, sorted by tag,
     /// with <c>StripOffsets</c> still zero (filled in by <see cref="WritePage"/> once the layout is known).
     /// </summary>
-    private List<IfdEntry> BuildPage(RasterImage image, int pageIndex, int pageCount, List<byte[]> strips)
+    private List<IfdEntry> BuildPage(RasterImage image, int pageIndex, int pageCount, List<byte[]> strips, CancellationToken cancellationToken)
     {
         if (_compression is TiffCompression.CcittGroup4 or TiffCompression.CcittGroup3 or TiffCompression.CcittRle)
         {
-            return BuildCcittPage(image, pageIndex, pageCount, strips);
+            return BuildCcittPage(image, pageIndex, pageCount, strips, cancellationToken);
         }
 
         // BGR has no TIFF photometric interpretation: swap to RGB (lossless). The file is little-endian, as are the
@@ -230,6 +230,7 @@ internal sealed class TiffEncoder
 
         for (int s = 0; s < stripCount; s++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             int firstRow = s * rowsPerStrip;
             int rows = Math.Min(rowsPerStrip, image.Height - firstRow);
             byte[] raw = image.ReadOnlyData.Slice(firstRow * stride, rows * stride).ToArray();
@@ -238,7 +239,7 @@ internal sealed class TiffEncoder
                 ApplyHorizontalDifferencing(raw, stride, samples);
             }
 
-            byte[] packed = Compress(raw, stride);
+            byte[] packed = Compress(raw, stride, cancellationToken);
             stripByteCounts[s] = (uint)packed.Length;
             strips.Add(packed);
         }
@@ -293,18 +294,21 @@ internal sealed class TiffEncoder
     /// <summary>
     /// Builds a page as one CCITT strip (the fax convention): Group 4 (with <c>T6Options</c> 0), Group 3 one-dimensional
     /// with EOL codes and RTC (with <c>T4Options</c> 0), or Modified Huffman RLE. Non-bilevel pages are thresholded to
-    /// <c>Mono1</c> first; pages are stored WhiteIsZero, so the code's white runs are white in every viewer.
+    /// <c>Mono1</c> first, transparent ones after compositing them over white; pages are stored WhiteIsZero, so the code's white runs are white in every viewer.
     /// </summary>
-    private List<IfdEntry> BuildCcittPage(RasterImage image, int pageIndex, int pageCount, List<byte[]> strips)
+    private List<IfdEntry> BuildCcittPage(RasterImage image, int pageIndex, int pageCount, List<byte[]> strips, CancellationToken cancellationToken)
     {
-        RasterImage mono = image.Format == PixelFormat.Mono1 ? image : image.ConvertTo(PixelFormat.Mono1);
+        RasterImage mono = CcittCoding.ToBilevel(image, cancellationToken);
 
         // Mono1 polarity: 1 bits are white = the code's white.
         byte[] strip = _compression switch
         {
-            TiffCompression.CcittGroup4 => CcittGroup4.Encode(mono),
-            TiffCompression.CcittGroup3 => CcittGroup3.Encode(mono, new CcittGroup3Options { Mode = CcittGroup3Mode.OneDimensional }),
-            _ => CcittGroup3.Encode(mono, new CcittGroup3Options { Mode = CcittGroup3Mode.ModifiedHuffman }),
+            TiffCompression.CcittGroup4 => CcittGroup4.EncodeRows(
+                mono.ReadOnlyData, mono.Width, mono.Height, CcittGroup4Options.Default, cancellationToken),
+            TiffCompression.CcittGroup3 => CcittGroup3.EncodeRows(
+                mono.ReadOnlyData, mono.Width, mono.Height, new CcittGroup3Options { Mode = CcittGroup3Mode.OneDimensional }, cancellationToken),
+            _ => CcittGroup3.EncodeRows(
+                mono.ReadOnlyData, mono.Width, mono.Height, new CcittGroup3Options { Mode = CcittGroup3Mode.ModifiedHuffman }, cancellationToken),
         };
         strips.Add(strip);
 
@@ -427,14 +431,14 @@ internal sealed class TiffEncoder
         WriteUInt32(nextIfd);
     }
 
-    private byte[] Compress(byte[] raw, int stride)
+    private byte[] Compress(byte[] raw, int stride, CancellationToken cancellationToken)
     {
         switch (_compression)
         {
             case TiffCompression.Lzw:
                 return TiffLzw.Encode(raw);
             case TiffCompression.Deflate:
-                return ImageIO.ZlibCompress(raw);
+                return ImageIO.ZlibCompress(raw, cancellationToken);
             case TiffCompression.PackBits:
                 using (var packed = new MemoryStream())
                 {

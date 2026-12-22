@@ -10,7 +10,8 @@ namespace DocuNet.Imaging.Color;
 /// <para>
 /// Conversion is relative colorimetric: device values go through the profile's tone curves and colorant matrix to the
 /// D50 profile connection space, are adapted to D65 with the Bradford transform, and are then encoded as sRGB. The
-/// alpha channel of <c>Rgba32</c> images is copied unchanged.
+/// alpha channel of <c>Rgba32</c> images is copied unchanged, and the converted image keeps the source's EXIF and XMP
+/// profiles: only the ICC profile, which no longer describes the pixels, is dropped.
 /// </para>
 /// <para>
 /// Nothing here throws on bad profile data: an image without a profile, with a malformed profile, with a profile that
@@ -21,7 +22,7 @@ namespace DocuNet.Imaging.Color;
 public static class IccColorConverter
 {
     /// <summary>
-    /// Returns <paramref name="source"/> converted to sRGB: a new image without an ICC profile when the profile is a
+    /// Returns <paramref name="source"/> converted to sRGB: a new image without an ICC profile (EXIF and XMP are kept) when the profile is a
     /// supported Matrix/TRC or gray TRC profile; otherwise <paramref name="source"/> itself (unchanged, keeping any
     /// profile it has). An image without a profile is already sRGB by convention and is returned as is.
     /// </summary>

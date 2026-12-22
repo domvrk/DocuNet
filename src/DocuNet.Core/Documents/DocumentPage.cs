@@ -121,7 +121,18 @@ public sealed class DocumentPage
     internal static DocumentPage FromOrientedVector(double widthPoints, double heightPoints, Func<double, RasterImage> rasterizer, ExifOrientation? orientation)
     {
         ArgumentNullException.ThrowIfNull(rasterizer);
-        return new DocumentPage(widthPoints, heightPoints, rasterImage: null, (dpi, _) => rasterizer(dpi), lazyOrientation: orientation, orientationKnown: true);
+        return FromOrientedVector(widthPoints, heightPoints, (dpi, _) => rasterizer(dpi), orientation);
+    }
+
+    /// <summary>
+    /// <see cref="FromOrientedVector(double, double, Func{double, RasterImage}, ExifOrientation?)"/> for a rasterizer that can stop
+    /// early: it receives the token given to <see cref="RenderToRaster(double, CancellationToken)"/>.
+    /// </summary>
+    internal static DocumentPage FromOrientedVector(
+        double widthPoints, double heightPoints, Func<double, CancellationToken, RasterImage> rasterizer, ExifOrientation? orientation)
+    {
+        ArgumentNullException.ThrowIfNull(rasterizer);
+        return new DocumentPage(widthPoints, heightPoints, rasterImage: null, rasterizer, lazyOrientation: orientation, orientationKnown: true);
     }
 
     /// <summary>
@@ -144,8 +155,8 @@ public sealed class DocumentPage
 
     /// <summary>
     /// Returns the page as a <see cref="RasterImage"/>, as <see cref="RenderToRaster(double)"/> does, observing
-    /// <paramref name="cancellationToken"/>: PDF pages stop rendering soon after it is cancelled, other pages check it
-    /// before they start.
+    /// <paramref name="cancellationToken"/>: PDF and TIFF pages stop rendering soon after it is cancelled, other
+    /// pages check it before they start.
     /// </summary>
     /// <param name="dpi">The resolution for vector pages (finite, greater than zero); ignored by raster pages.</param>
     /// <param name="cancellationToken">Cancels rendering a vector page.</param>

@@ -69,7 +69,7 @@ internal static class PngDecoder
     /// Decodes a PNG; with <paramref name="preserveHighBitDepth"/>, 16-bit images decode to <c>Gray16</c>, <c>Rgb48</c> or
     /// (with alpha or <c>tRNS</c>) <c>Rgba64</c> at full precision instead of keeping the high byte of every sample.
     /// </summary>
-    public static RasterImage Decode(byte[] data, ImageDecodeLimits limits, bool preserveHighBitDepth)
+    public static RasterImage Decode(byte[] data, ImageDecodeLimits limits, bool preserveHighBitDepth, CancellationToken cancellationToken = default)
     {
         if (!data.AsSpan().StartsWith(Signature))
         {
@@ -77,11 +77,11 @@ internal static class PngDecoder
         }
 
         var state = new PngState { PreserveHighBitDepth = preserveHighBitDepth };
-        ReadChunks(data, state, limits);
+        ReadChunks(data, state, limits, cancellationToken);
         // The profile describes the source samples: gray for color types 0 and 4 even when alpha or a tRNS key expands
         // them to RGBA, RGB for color types 2, 3 and 6.
         bool sourceGray = state.Header is { ColorType: 0 or 4 };
-        return ImageIO.AttachIccProfile(DecodePixels(state, limits), state.IccProfile, sourceGray)
+        return ImageIO.AttachIccProfile(DecodePixels(state, limits, cancellationToken), state.IccProfile, sourceGray)
             .WithMetadataSharingBuffer(state.Exif, state.Xmp);
     }
 
@@ -96,7 +96,7 @@ internal static class PngDecoder
 
     /// <summary>
     /// As <see cref="IdentifyAsync(HeaderReader, ImageDecodeLimits)"/>; with <paramref name="preserveHighBitDepth"/> the
-    /// reported pixel format of a 16-bit image is the one <see cref="Decode(byte[], ImageDecodeLimits, bool)"/> returns
+    /// reported pixel format of a 16-bit image is the one <see cref="Decode(byte[], ImageDecodeLimits, bool, CancellationToken)"/> returns
     /// (<c>Gray16</c>, <c>Rgb48</c> or <c>Rgba64</c>).
     /// </summary>
     public static async ValueTask<DocumentInfo> IdentifyAsync(HeaderReader reader, ImageDecodeLimits limits, bool preserveHighBitDepth)
@@ -240,12 +240,13 @@ internal static class PngDecoder
         }
     }
 
-    private static void ReadChunks(byte[] data, PngState state, ImageDecodeLimits limits)
+    private static void ReadChunks(byte[] data, PngState state, ImageDecodeLimits limits, CancellationToken cancellationToken)
     {
         int pos = Signature.Length;
         bool first = true;
         while (true)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (data.Length - pos < 12)
             {
                 throw new ImageCodecException("PNG: file is truncated (missing IEND chunk)");
@@ -566,7 +567,7 @@ internal static class PngDecoder
         return true;
     }
 
-    private static RasterImage DecodePixels(PngState state, ImageDecodeLimits limits)
+    private static RasterImage DecodePixels(PngState state, ImageDecodeLimits limits, CancellationToken cancellationToken)
     {
         PngHeader header = state.Header ?? throw new ImageCodecException("PNG: missing IHDR chunk");
         if (state.CompressedData.Length == 0)
@@ -599,7 +600,7 @@ internal static class PngDecoder
         PixelFormat format = ChooseFormat(header, state);
         byte[] pixels = new byte[ImageIO.CheckPixelBuffer(header.Width, header.Height, format, limits, Fmt)];
 
-        ImageIO.InflateExact(state.CompressedData.GetBuffer().AsMemory(0, (int)state.CompressedData.Length), raw, Fmt, "image data");
+        ImageIO.InflateExact(state.CompressedData.GetBuffer().AsMemory(0, (int)state.CompressedData.Length), raw, Fmt, "image data", cancellationToken);
 
         var image = new RasterImage(header.Width, header.Height, format, pixels, state.DpiX, state.DpiY);
         var emitter = new PixelEmitter(header, state, image);
@@ -620,6 +621,7 @@ internal static class PngDecoder
             ReadOnlySpan<byte> prior = zeroRow.AsSpan(0, rowBytes);
             for (int r = 0; r < passHeight; r++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 byte filter = raw[offset];
                 Span<byte> row = raw.AsSpan(offset + 1, rowBytes);
                 Unfilter(filter, row, prior, filterStride);

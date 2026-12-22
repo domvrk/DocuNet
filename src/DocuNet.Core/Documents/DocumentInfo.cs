@@ -64,9 +64,17 @@ public sealed record DocumentInfo
     public int Height { get; }
 
     /// <summary>Horizontal resolution of the first page in dots per inch; 72 when the file states none, and for vector pages.</summary>
+    /// <remarks>
+    /// Identifying a JPEG stops at its frame header (SOF). A resolution stated only by an EXIF segment after that header is
+    /// not seen, so this is 72 although the decoded image has the stated resolution.
+    /// </remarks>
     public double DpiX { get; }
 
     /// <summary>Vertical resolution of the first page in dots per inch; 72 when the file states none, and for vector pages.</summary>
+    /// <remarks>
+    /// Identifying a JPEG stops at its frame header (SOF). A resolution stated only by an EXIF segment after that header is
+    /// not seen, so this is 72 although the decoded image has the stated resolution.
+    /// </remarks>
     public double DpiY { get; }
 
     /// <summary>Width of the first page in PDF points (1 point = 1/72 inch).</summary>
@@ -82,6 +90,11 @@ public sealed record DocumentInfo
     /// The pixel format the first page decodes to, or null for vector pages (PDF) and when it cannot be told without
     /// decoding the pixels.
     /// </summary>
+    /// <remarks>
+    /// For a WebP file this follows the alpha flags of its headers, which are only a hint: a lossless still image whose header
+    /// claims no alpha is reported as <see cref="Imaging.PixelFormat.Rgb24"/>, but decodes to
+    /// <see cref="Imaging.PixelFormat.Rgba32"/> when its pixels do use alpha.
+    /// </remarks>
     public PixelFormat? PixelFormat { get; }
 
     /// <summary>
@@ -91,6 +104,11 @@ public sealed record DocumentInfo
     /// (<see cref="ExifOrientation.LeftTop"/> to <see cref="ExifOrientation.LeftBottom"/>) the image is displayed, and
     /// <see cref="RasterImage.AutoOrient"/> stores it, with width and height swapped.
     /// </summary>
+    /// <remarks>
+    /// The PNG specification also allows the <c>eXIf</c> chunk after the image data (<c>IDAT</c>). Finding it there would take
+    /// reading the whole file, so such an orientation is null here although the decoded image has it. The same goes for a JPEG
+    /// whose EXIF segment comes after the frame header (SOF), where identifying it stops.
+    /// </remarks>
     public ExifOrientation? Orientation { get; init; }
 
     /// <summary>Describes a document whose first page is a vector page of the given size, at a nominal 72 DPI.</summary>

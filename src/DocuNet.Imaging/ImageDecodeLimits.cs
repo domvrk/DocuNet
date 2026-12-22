@@ -62,7 +62,8 @@ public sealed record ImageDecodeLimits
     /// enforced per page rather than summed across every page in a document, so large multi-page scans stream with
     /// memory bounded by one page. Total page count is bounded separately by <see cref="MaxPages"/>.
     /// The frames of a GIF build on each other and are all decoded at once, so for a GIF the budget covers the pixel
-    /// buffers of all returned pages together (use <see cref="Core.Codecs.DecodeOptions.PageCount"/> to decode fewer).
+    /// buffers of all returned pages together (use <see cref="Core.Codecs.DecodeOptions.PageCount"/> to decode fewer),
+    /// plus whatever the frames decoded for them have beyond the size of the canvas.
     /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">The value is zero or negative.</exception>
     public long MaxTotalPixelBytes

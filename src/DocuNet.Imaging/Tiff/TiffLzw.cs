@@ -20,8 +20,10 @@ internal static class TiffLzw
     /// <param name="input">The LZW-coded strip.</param>
     /// <param name="output">Receives the decoded bytes.</param>
     /// <param name="scratch">Dictionary buffers, reused across strips to avoid per-strip allocations.</param>
+    /// <param name="cancellationToken">Checked every few thousand codes.</param>
     /// <exception cref="ImageCodecException">The data is corrupt, or a string would run past the end of the output.</exception>
-    public static int Decode(ReadOnlySpan<byte> input, Span<byte> output, Scratch scratch)
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public static int Decode(ReadOnlySpan<byte> input, Span<byte> output, Scratch scratch, CancellationToken cancellationToken = default)
     {
         if (input.Length >= 2 && input[0] == 0 && (input[1] & 1) != 0)
         {
@@ -41,9 +43,15 @@ internal static class TiffLzw
         int o = 0;
         int bitPos = 0;
         long totalBits = input.Length * 8L;
+        uint codes = 0;
 
         while (o < output.Length && bitPos + width <= totalBits)
         {
+            if ((codes++ & 0xFFF) == 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
             int code = ReadCode(input, bitPos, width);
             bitPos += width;
 

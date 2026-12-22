@@ -352,9 +352,19 @@ public sealed class PdfPage
             throw new ArgumentOutOfRangeException(nameof(options), options.MaxWarnings, "MaxWarnings must not be negative.");
         }
         var warnings = new PdfWarnings(options.Lenient ?? _document.IsLenient, options.MaxWarnings) { CancellationToken = cancellationToken };
+        AddDocumentWarnings(warnings);
         using PdfDocument.CancellationScope scope = PdfDocument.ObserveCancellation(cancellationToken);
         RasterImage image = PdfPageRenderer.Render(this, options.Dpi, options.Limits ?? ImageDecodeLimits.Default, warnings);
+        AddDocumentWarnings(warnings); // again: rendering may have loaded a damaged object stream
         return new PdfRenderResult(image, warnings.Messages);
+    }
+
+    private void AddDocumentWarnings(PdfWarnings warnings)
+    {
+        if (warnings.Lenient && _document.HasObjectStreamChecksumMismatch)
+        {
+            warnings.Add("The Adler-32 checksum of an object stream is wrong or missing; its data was complete and has been used");
+        }
     }
 
     /// <summary>The owning document.</summary>

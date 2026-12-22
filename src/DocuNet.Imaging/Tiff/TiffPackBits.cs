@@ -14,12 +14,19 @@ internal static class TiffPackBits
     /// <exception cref="ImageCodecException">
     /// A run needs more input bytes than remain, or crosses a row boundary (TIFF packs every row separately).
     /// </exception>
-    public static int Decode(ReadOnlySpan<byte> input, Span<byte> output, int rowBytes)
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public static int Decode(ReadOnlySpan<byte> input, Span<byte> output, int rowBytes, CancellationToken cancellationToken = default)
     {
         int i = 0;
         int o = 0;
+        uint runs = 0;
         while (o < output.Length && i < input.Length)
         {
+            if ((runs++ & 0xFFF) == 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
             int n = (sbyte)input[i++];
             if (n == -128)
             {

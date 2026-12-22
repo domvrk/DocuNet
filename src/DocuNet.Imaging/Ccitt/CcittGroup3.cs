@@ -67,10 +67,11 @@ public static class CcittGroup3
 
     /// <summary>
     /// <see cref="DecodeRows(ReadOnlySpan{byte}, Span{byte}, int, int, CcittGroup3Options?)"/> with reusable
-    /// change-position buffers (null allocates fresh ones).
+    /// change-position buffers (null allocates fresh ones), checking for cancellation before every row.
     /// </summary>
     internal static CcittGroup3DecodeResult DecodeRows(
-        ReadOnlySpan<byte> input, Span<byte> output, int width, int rows, CcittGroup3Options? options, CcittCoding.LineBuffers? scratch)
+        ReadOnlySpan<byte> input, Span<byte> output, int width, int rows, CcittGroup3Options? options, CcittCoding.LineBuffers? scratch,
+        CancellationToken cancellationToken = default)
     {
         int rowBytes = CcittCoding.CheckDecodeArguments(output.Length, width, rows, nameof(output));
         options ??= CcittGroup3Options.Default;
@@ -97,6 +98,7 @@ public static class CcittGroup3
         bool sawLeadingEol = false;
         while (decoded < rows)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             // A stream whose first row is preceded by an EOL is EOL-framed even when EOL codes are optional: then fill
             // bits and an EOL must be consumed before byte alignment can cut into them (see Synchronize).
             bool preferEol = options.EndOfLine || sawLeadingEol;
@@ -270,7 +272,22 @@ public static class CcittGroup3
     /// <see cref="CcittGroup3Options.BlackIs1"/>) as a Group 3 stream in the scheme of <see cref="CcittGroup3Options.Mode"/>.
     /// </summary>
     /// <exception cref="ArgumentException"><paramref name="input"/> is smaller than <c>rows × ceil(width / 8)</c>.</exception>
-    public static byte[] Encode(ReadOnlySpan<byte> input, int width, int rows, CcittGroup3Options? options = null)
+    public static byte[] Encode(ReadOnlySpan<byte> input, int width, int rows, CcittGroup3Options? options = null) =>
+        EncodeRows(input, width, rows, options, CancellationToken.None);
+
+    /// <summary>Encodes an image (converted to <c>Mono1</c> first if needed, transparency over white) as a Group 3 stream.</summary>
+    /// <param name="image">The image to encode.</param>
+    /// <param name="options">Coding scheme, bit order, alignment, EOL and RTC; <see cref="CcittGroup3Options.BlackIs1"/>
+    /// is ignored because the image's own polarity is used.</param>
+    public static byte[] Encode(RasterImage image, CcittGroup3Options? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(image);
+        RasterImage mono = CcittCoding.ToBilevel(image);
+        return Encode(mono.ReadOnlyData, mono.Width, mono.Height, (options ?? CcittGroup3Options.Default) with { BlackIs1 = false });
+    }
+
+    /// <summary><see cref="Encode(ReadOnlySpan{byte}, int, int, CcittGroup3Options?)"/>, checking for cancellation before every row.</summary>
+    internal static byte[] EncodeRows(ReadOnlySpan<byte> input, int width, int rows, CcittGroup3Options? options, CancellationToken cancellationToken)
     {
         int stride = CcittCoding.CheckEncodeArguments(input.Length, width, rows, nameof(input));
         options ??= CcittGroup3Options.Default;
@@ -285,6 +302,7 @@ public static class CcittGroup3
         lines.Prepare(width);
         for (int y = 0; y < rows; y++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             lines.CurrentCount = CcittCoding.FindChanges(input.Slice(y * stride, stride), width, options.BlackIs1, lines.Current);
             if (endOfLine)
             {
@@ -326,17 +344,6 @@ public static class CcittGroup3
         }
 
         return writer.ToArray(options.ReverseBitOrder);
-    }
-
-    /// <summary>Encodes an image (converted to <c>Mono1</c> first if needed) as a Group 3 stream.</summary>
-    /// <param name="image">The image to encode.</param>
-    /// <param name="options">Coding scheme, bit order, alignment, EOL and RTC; <see cref="CcittGroup3Options.BlackIs1"/>
-    /// is ignored because the image's own polarity is used.</param>
-    public static byte[] Encode(RasterImage image, CcittGroup3Options? options = null)
-    {
-        ArgumentNullException.ThrowIfNull(image);
-        RasterImage mono = image.Format == PixelFormat.Mono1 ? image : image.ConvertTo(PixelFormat.Mono1);
-        return Encode(mono.ReadOnlyData, mono.Width, mono.Height, (options ?? CcittGroup3Options.Default) with { BlackIs1 = false });
     }
 
     // ---------------------------------------------------------------------------------------------------------

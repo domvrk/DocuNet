@@ -115,7 +115,8 @@ internal sealed class IccTransform
     }
 
     /// <summary>
-    /// Returns a new image with the pixels converted to sRGB and no ICC profile. Supports <c>Rgb24</c> and
+    /// Returns a new image with the pixels converted to sRGB and no ICC profile; the EXIF and XMP profiles, which do not
+    /// depend on the color space, are kept. Supports <c>Rgb24</c> and
     /// <c>Rgba32</c> (alpha copied unchanged) for RGB transforms, <c>Gray8</c> and <c>GrayAlpha16</c> for gray ones; the
     /// other formats of the same family keep their format but are converted at 8-bit precision (BGR through RGB, 16-bit
     /// channels rounded to 8 bits and widened back).
@@ -160,7 +161,7 @@ internal sealed class IccTransform
                 }
             }
 
-            return result;
+            return KeepMetadata(source, result);
         }
 
         int bpp = source.Format == PixelFormat.Rgba32 ? 4 : 3;
@@ -169,8 +170,12 @@ internal sealed class IccTransform
             ConvertRgbRow(source.GetReadOnlyRowSpan(y), result.GetRowSpan(y), source.Width, bpp);
         }
 
-        return result;
+        return KeepMetadata(source, result);
     }
+
+    /// <summary>The freshly converted <paramref name="result"/> with the EXIF and XMP profiles (not the ICC one) of <paramref name="source"/>.</summary>
+    private static RasterImage KeepMetadata(RasterImage source, RasterImage result) =>
+        result.WithMetadataSharingBuffer(source.GetExifProfileBytes(), source.GetXmpProfileBytes());
 
     /// <summary>Converts the gray samples of a <c>GrayAlpha16</c> image through this gray transform; alpha is copied.</summary>
     private RasterImage ApplyGrayAlpha(RasterImage source)
@@ -188,7 +193,7 @@ internal sealed class IccTransform
             }
         }
 
-        return result;
+        return KeepMetadata(source, result);
     }
 
     /// <summary>

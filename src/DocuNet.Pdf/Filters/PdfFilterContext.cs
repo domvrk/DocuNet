@@ -37,6 +37,12 @@ public readonly struct PdfFilterContext
     /// <summary>The budget shared with other decodes that the output is also counted against, if any.</summary>
     internal PdfDecodeMeter? Meter { get; init; }
 
+    /// <summary>
+    /// With <see cref="Strict"/>: accept Flate data whose compressed blocks are complete although its Adler-32 checksum is
+    /// wrong or missing, noting that in <see cref="PdfDecodeMeter.ChecksumMismatchFound"/>.
+    /// </summary>
+    internal bool TolerateChecksum { get; init; }
+
     /// <summary>Throws if an output of <paramref name="size"/> bytes would exceed <see cref="MaxDecodedBytes"/>.</summary>
     /// <exception cref="PdfFilterException">The budget is exceeded.</exception>
     public void EnsureWithinBudget(long size, string filterName)

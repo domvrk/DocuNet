@@ -49,7 +49,7 @@ internal sealed class PdfObjectStream
             throw new PdfParseException("Object stream is missing /N or /First");
         }
 
-        _data = filters.DecodeStructural(stream, resolver, meter);
+        _data = filters.DecodeStructural(stream, resolver, meter, tolerateChecksum: meter?.TolerateObjectStreamChecksums == true);
         if (first > _data.Length)
         {
             throw new PdfParseException($"Object stream /First {first} is beyond its {_data.Length} decoded bytes");

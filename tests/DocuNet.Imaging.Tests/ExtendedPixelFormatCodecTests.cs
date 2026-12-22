@@ -630,7 +630,7 @@ public sealed class ExtendedPixelFormatCodecTests
 
         RasterImage decoded = DecodeSingle(new TiffCodec(), tiff);
         Assert.Equal(PixelFormat.Mono1, decoded.Format);
-        AssertSameImage(image.ConvertTo(PixelFormat.Mono1), decoded);
+        AssertSameImage(OverWhite(image).ConvertTo(PixelFormat.Mono1), decoded);
     }
 
     // ---------------------------------------------------------------- Helpers

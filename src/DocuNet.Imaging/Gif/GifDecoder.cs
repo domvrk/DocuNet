@@ -66,15 +66,29 @@ internal static class GifDecoder
                 $"GIF: {count} frames of {canvasBytes} bytes exceed the {limits.MaxTotalPixelBytes} byte total pixel limit");
         }
 
+        // What a frame has beyond the size of the canvas is never shown but must be decompressed all the same, so it is
+        // charged like the pixels of a page: a tiny canvas cannot hide gigapixels of work. Frames no larger than the canvas,
+        // as any sane file has, cost nothing extra, however many of them precede the first page decoded.
         int last = start + count - 1;
         long largestFrame = 0;
+        long totalBytes = (long)canvasBytes * count;
+        long canvasPixels = (long)file.Width * file.Height;
         for (int i = 0; i <= last; i++)
         {
-            largestFrame = Math.Max(largestFrame, (long)file.Frames[i].Width * file.Frames[i].Height);
+            long framePixels = (long)file.Frames[i].Width * file.Frames[i].Height;
+            largestFrame = Math.Max(largestFrame, framePixels);
+            totalBytes += Math.Max(0, framePixels - canvasPixels) * BytesPerPixel;
+        }
+
+        int indexBytes = ImageIO.CheckBuffer(largestFrame, limits, GifFile.Fmt, "frame color index buffer");
+        if (totalBytes > limits.MaxTotalPixelBytes)
+        {
+            throw ImageCodecException.PixelLimitExceeded(
+                $"GIF: decoding frames larger than the {file.Width}x{file.Height} canvas takes {totalBytes} bytes of pixels, more than the {limits.MaxTotalPixelBytes} byte total pixel limit");
         }
 
         var pages = new List<DocumentPage>(count);
-        var compositor = new Compositor(data, file.Width, file.Height, canvasBytes, ImageIO.CheckBuffer(largestFrame, limits, GifFile.Fmt, "frame color index buffer"));
+        var compositor = new Compositor(data, file.Width, file.Height, canvasBytes, indexBytes);
         for (int i = 0; i <= last; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();

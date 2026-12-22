@@ -402,7 +402,8 @@ public static class PdfImageExtractor
             MaxTotalPixelBytes = Math.Max(1, limits.MaxTotalPixelBytes - alphaBytes),
         };
 
-        JpegPdfImage result = JpegDecoder.DecodeForPdf(jpeg, jpegLimits, ReadColorTransform(image), warnings.Lenient, out string? recovery);
+        JpegPdfImage result = JpegDecoder.DecodeForPdf(
+            jpeg, jpegLimits, ReadColorTransform(image), warnings.Lenient, out string? recovery, warnings.CancellationToken);
         if (recovery is not null)
         {
             warnings.Add($"Image /{image.Name}: damaged JPEG data was partially recovered ({recovery})");
@@ -673,7 +674,7 @@ public static class PdfImageExtractor
         try
         {
             (int decodedRows, bool corrupt, bool endedWithoutMarker, int damagedRows) = k < 0
-                ? DecodeCcittGroup4(encoded.Data, samples.AsSpan(0, rows * stride), image.Width, rows, blackIs1, encodedByteAlign, warnings.Lenient)
+                ? DecodeCcittGroup4(encoded.Data, samples.AsSpan(0, rows * stride), image.Width, rows, blackIs1, encodedByteAlign, warnings.Lenient, warnings.CancellationToken)
                 : DecodeCcittGroup3(
                     encoded.Data,
                     samples.AsSpan(0, rows * stride),
@@ -687,7 +688,8 @@ public static class PdfImageExtractor
                         EndOfLine = endOfLine,
                         DamagedRowsBeforeError = damagedRowsBudget,
                         Lenient = warnings.Lenient,
-                    });
+                    },
+                    warnings.CancellationToken);
 
             if (damagedRows > 0)
             {
@@ -719,17 +721,18 @@ public static class PdfImageExtractor
     }
 
     private static (int Rows, bool Corrupt, bool EndedWithoutMarker, int DamagedRows) DecodeCcittGroup4(
-        ReadOnlySpan<byte> data, Span<byte> output, int width, int rows, bool blackIs1, bool encodedByteAlign, bool lenient)
+        ReadOnlySpan<byte> data, Span<byte> output, int width, int rows, bool blackIs1, bool encodedByteAlign, bool lenient,
+        CancellationToken cancellationToken)
     {
         var options = new CcittGroup4Options { BlackIs1 = blackIs1, EncodedByteAlign = encodedByteAlign, Lenient = lenient };
-        CcittGroup4DecodeResult result = CcittGroup4.DecodeRows(data, output, width, rows, options);
+        CcittGroup4DecodeResult result = CcittGroup4.DecodeRows(data, output, width, rows, options, scratch: null, cancellationToken);
         return (result.Rows, result.StopReason == CcittGroup4StopReason.CorruptData, result.StopReason == CcittGroup4StopReason.EndOfData, 0);
     }
 
     private static (int Rows, bool Corrupt, bool EndedWithoutMarker, int DamagedRows) DecodeCcittGroup3(
-        ReadOnlySpan<byte> data, Span<byte> output, int width, int rows, CcittGroup3Options options)
+        ReadOnlySpan<byte> data, Span<byte> output, int width, int rows, CcittGroup3Options options, CancellationToken cancellationToken)
     {
-        CcittGroup3DecodeResult result = CcittGroup3.DecodeRows(data, output, width, rows, options);
+        CcittGroup3DecodeResult result = CcittGroup3.DecodeRows(data, output, width, rows, options, scratch: null, cancellationToken);
         return (result.Rows, result.StopReason == CcittGroup3StopReason.CorruptData, result.StopReason == CcittGroup3StopReason.EndOfData, result.DamagedRows);
     }
 
@@ -940,16 +943,17 @@ public static class PdfImageExtractor
         RasterImage rgba = color.Format == PixelFormat.Rgba32 ? color : color.ConvertTo(PixelFormat.Rgba32);
         Span<byte> pixels = rgba.Data[..bytes];
 
-        // The soft mask may have its own resolution; sample it nearest-neighbour onto the image grid (§11.6.5.3).
+        // The soft mask may have its own resolution; sample it nearest-neighbour onto the image grid
+        // (§11.6.5.3), at the pixel centres as for an explicit /Mask, so a mask of another size is not shifted.
         for (int y = 0; y < color.Height; y++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            int maskY = (int)((long)y * gray.Height / color.Height);
+            int maskY = NearestSample(y, gray.Height, color.Height);
             ReadOnlySpan<byte> maskRow = gray.GetReadOnlyRowSpan(maskY);
             int rowOffset = y * rgba.Stride;
             for (int x = 0; x < color.Width; x++)
             {
-                int maskX = (int)((long)x * gray.Width / color.Width);
+                int maskX = NearestSample(x, gray.Width, color.Width);
                 int a = maskRow[maskX];
                 int p = rowOffset + (x * 4);
                 pixels[p + 3] = (byte)a;

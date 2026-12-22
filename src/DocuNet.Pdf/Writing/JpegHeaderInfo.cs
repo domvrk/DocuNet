@@ -1,5 +1,7 @@
 using System.Buffers.Binary;
+using DocuNet.Core.Imaging;
 using DocuNet.Imaging;
+using DocuNet.Imaging.Jpeg;
 
 namespace DocuNet.Pdf.Writing;
 
@@ -8,13 +10,15 @@ namespace DocuNet.Pdf.Writing;
 /// <param name="Height">Image height in pixels.</param>
 /// <param name="Components">Number of color components: 1 (gray), 3 (YCbCr/RGB) or 4 (CMYK/YCCK).</param>
 /// <param name="AdobeTransform">The transform byte of an Adobe <c>APP14</c> segment (0 = RGB or CMYK, 1 = YCbCr, 2 = YCCK), or null if absent. As in the decoder, the last one anywhere before <c>EOI</c> counts, also between scans.</param>
-/// <param name="DpiX">Horizontal resolution from the JFIF header, if it specifies physical units.</param>
-/// <param name="DpiY">Vertical resolution from the JFIF header, if it specifies physical units.</param>
-internal readonly record struct JpegHeaderInfo(int Width, int Height, int Components, int? AdobeTransform, double? DpiX, double? DpiY)
+/// <param name="DpiX">Horizontal resolution from the JFIF header, if it specifies physical units, or else from the EXIF profile, if it does.</param>
+/// <param name="DpiY">Vertical resolution, from the same place as <paramref name="DpiX"/>.</param>
+/// <param name="Orientation">The orientation stated by the first EXIF <c>APP1</c> segment before the scan data; <see cref="ExifOrientation.TopLeft"/> when there is none.</param>
+internal readonly record struct JpegHeaderInfo(
+    int Width, int Height, int Components, int? AdobeTransform, double? DpiX, double? DpiY, ExifOrientation Orientation)
 {
     /// <summary>
     /// Walks the JPEG marker segments from <c>SOI</c> to <c>EOI</c>, which must be there, without decoding the
-    /// entropy-coded data; after the first <c>SOS</c> only Adobe segments are looked at. Only what <see cref="Imaging.Jpeg.JpegCodec"/>
+    /// entropy-coded data; after the first <c>SOS</c> only Adobe segments are looked at. Only what <see cref="JpegCodec"/>
     /// can decode again on extraction is accepted: 8-bit baseline (<c>SOF0</c>), extended sequential (<c>SOF1</c>) or
     /// progressive (<c>SOF2</c>) frames with 1, 3 or 4 components.
     /// </summary>
@@ -29,6 +33,10 @@ internal readonly record struct JpegHeaderInfo(int Width, int Height, int Compon
         int? adobe = null;
         double? dpiX = null;
         double? dpiY = null;
+        ExifOrientation orientation = ExifOrientation.TopLeft;
+        double? exifDpiX = null;
+        double? exifDpiY = null;
+        bool sawExif = false;
         Frame? frame = null;
         int pos = 2;
 
@@ -79,6 +87,20 @@ internal readonly record struct JpegHeaderInfo(int Width, int Height, int Compon
                 case 0xE0 when segment.Length >= 12 && segment.StartsWith("JFIF\0"u8):
                     ReadJfifDensity(segment, ref dpiX, ref dpiY);
                     break;
+                case 0xE1 when !sawExif && JpegDecoder.TryGetExifPayload(segment, int.MaxValue, out ReadOnlySpan<byte> exif):
+                    sawExif = true;
+                    if (ExifMetadata.TryGetOrientation(exif, out ExifOrientation stated))
+                    {
+                        orientation = stated;
+                    }
+
+                    if (ExifMetadata.TryGetResolution(exif, out double x, out double y))
+                    {
+                        exifDpiX = x;
+                        exifDpiY = y;
+                    }
+
+                    break;
                 case 0xEE when segment.StartsWith("Adobe"u8):
                     // "Adobe", version (2), flags0 (2), flags1 (2), transform (1): 12 bytes.
                     if (segment.Length < 12)
@@ -111,7 +133,7 @@ internal readonly record struct JpegHeaderInfo(int Width, int Height, int Compon
                         throw new ImageCodecException("JPEG: missing EOI marker (the file is truncated)");
                     }
 
-                    return new JpegHeaderInfo(f.Width, f.Height, f.Components, adobe, dpiX, dpiY);
+                    return new JpegHeaderInfo(f.Width, f.Height, f.Components, adobe, dpiX ?? exifDpiX, dpiY ?? exifDpiY, orientation);
                 default:
                     break; // DQT, DHT, DRI, other APPn and COM segments
             }

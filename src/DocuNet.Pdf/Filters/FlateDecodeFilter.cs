@@ -16,7 +16,8 @@ namespace DocuNet.Pdf.Filters;
 /// <para>
 /// Real-world content streams are often slightly damaged (truncated, bad Adler-32 checksum). In lenient mode the
 /// decoder keeps whatever it inflated before the error; in strict mode (<see cref="PdfFilterContext.Strict"/>,
-/// used for structural streams) any decompression error throws.
+/// used for structural streams) any decompression error throws, except that a lenient document accepts an object stream
+/// whose data is complete and only fails its checksum.
 /// </para>
 /// </remarks>
 public sealed class FlateDecodeFilter : IPdfStreamFilter
@@ -48,6 +49,12 @@ public sealed class FlateDecodeFilter : IPdfStreamFilter
         {
             throw new PdfFilterException("FlateDecode: data is missing a valid zlib header");
         }
+
+        if (context is { Strict: true, TolerateChecksum: true })
+        {
+            return InflateIgnoringChecksum(input, context);
+        }
+
         using var source = AsStream(input);
         var output = new PdfOutputBuffer(context, FilterName, input.Length * 3L);
         try
@@ -88,8 +95,68 @@ public sealed class FlateDecodeFilter : IPdfStreamFilter
         return result;
     }
 
+    /// <summary>
+    /// Inflates zlib data that must be complete, up to the end of its last deflate block, but may have a wrong or missing
+    /// checksum after it (noted in the context's meter).
+    /// </summary>
+    private static byte[] InflateIgnoringChecksum(ReadOnlyMemory<byte> input, PdfFilterContext context)
+    {
+        const int HeaderBytes = 2;
+        const int PresetDictionaryFlag = 0x20;
+        if ((input.Span[1] & PresetDictionaryFlag) != 0)
+        {
+            throw new PdfFilterException("FlateDecode: zlib data with a preset dictionary is not supported");
+        }
+
+        using var source = new EndTrackingStream(AsStream(input[HeaderBytes..]));
+        var output = new PdfOutputBuffer(context, FilterName, input.Length * 3L);
+        try
+        {
+            using var inflater = new DeflateStream(source, CompressionMode.Decompress, leaveOpen: true);
+            Span<byte> buffer = stackalloc byte[4096];
+            int read;
+            while ((read = inflater.Read(buffer)) > 0)
+            {
+                output.Add(buffer[..read]);
+            }
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException)
+        {
+            throw new PdfFilterException("FlateDecode: data is not valid zlib data", ex);
+        }
+
+        // The inflater asks for more input for as long as it has not seen the end of the last block, so having been told
+        // that there is none means that the data is cut off.
+        if (source.EndReached)
+        {
+            throw new PdfFilterException("FlateDecode: zlib stream is truncated");
+        }
+
+        byte[] result = output.ToArray();
+        if (!HasValidAdler32(input.Span, result, out _))
+        {
+            context.Meter?.ReportChecksumMismatch();
+        }
+
+        return result;
+    }
+
     private static void VerifyZlibAdler32(ReadOnlySpan<byte> zlibInput, ReadOnlySpan<byte> decoded)
     {
+        if (HasValidAdler32(zlibInput, decoded, out bool truncated))
+        {
+            return;
+        }
+
+        throw new PdfFilterException(truncated
+            ? "FlateDecode: zlib stream is truncated (missing Adler-32 trailer)"
+            : "FlateDecode: zlib Adler-32 checksum mismatch or truncated trailer");
+    }
+
+    private static bool HasValidAdler32(ReadOnlySpan<byte> zlibInput, ReadOnlySpan<byte> decoded, out bool truncated)
+    {
+        truncated = false;
+
         // Minimum valid zlib stream is 2-byte header + 4-byte Adler-32 trailer (+ at least 2 bytes deflate).
         const uint ModAdler = 65521;
         uint s1 = 1;
@@ -105,7 +172,7 @@ public sealed class FlateDecodeFilter : IPdfStreamFilter
         // The exact last four bytes first: a valid checksum may itself end in a byte that looks like whitespace.
         if (TrailerMatches(zlibInput, actual))
         {
-            return;
+            return true;
         }
 
         // Some writers count end-of-line bytes after the data in /Length; retry without them, one byte at a time
@@ -116,16 +183,12 @@ public sealed class FlateDecodeFilter : IPdfStreamFilter
             trimmed = trimmed[..^1];
             if (TrailerMatches(trimmed, actual))
             {
-                return;
+                return true;
             }
         }
 
-        if (trimmed.Length < 6)
-        {
-            throw new PdfFilterException("FlateDecode: zlib stream is truncated (missing Adler-32 trailer)");
-        }
-
-        throw new PdfFilterException("FlateDecode: zlib Adler-32 checksum mismatch or truncated trailer");
+        truncated = trimmed.Length < 6;
+        return false;
     }
 
     private static bool TrailerMatches(ReadOnlySpan<byte> zlibInput, uint adler32) =>
@@ -146,4 +209,55 @@ public sealed class FlateDecodeFilter : IPdfStreamFilter
         MemoryMarshal.TryGetArray(input, out ArraySegment<byte> segment)
             ? new MemoryStream(segment.Array!, segment.Offset, segment.Count, writable: false)
             : new MemoryStream(input.ToArray(), writable: false);
+
+    /// <summary>A read-only view of a stream that remembers whether a reader ran into its end.</summary>
+    private sealed class EndTrackingStream(MemoryStream inner) : Stream
+    {
+        /// <summary>True once a read returned no data because the stream was exhausted.</summary>
+        public bool EndReached { get; private set; }
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override int Read(Span<byte> buffer)
+        {
+            int read = inner.Read(buffer);
+            EndReached |= read == 0 && buffer.Length > 0;
+            return read;
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+        public override void Flush()
+        {
+            // Nothing is ever written.
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                inner.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
+    }
 }

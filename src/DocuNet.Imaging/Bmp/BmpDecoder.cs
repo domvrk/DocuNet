@@ -37,7 +37,8 @@ internal static class BmpDecoder
 
     private const double MetresPerInch = 0.0254;
 
-    public static RasterImage Decode(byte[] data, ImageDecodeLimits limits)
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public static RasterImage Decode(byte[] data, ImageDecodeLimits limits, CancellationToken cancellationToken = default)
     {
         if (data.Length < 2 || data[0] != 'B' || data[1] != 'M')
         {
@@ -62,8 +63,8 @@ internal static class BmpDecoder
         }
 
         return header.BitsPerPixel <= 8
-            ? DecodePalette(data, header, (int)stride, limits)
-            : DecodeDirect(data, header, (int)stride, limits);
+            ? DecodePalette(data, header, (int)stride, limits, cancellationToken)
+            : DecodeDirect(data, header, (int)stride, limits, cancellationToken);
     }
 
     /// <summary>
@@ -121,7 +122,7 @@ internal static class BmpDecoder
     private static PixelFormat ChooseDirectFormat(ChannelMasks masks) =>
         masks.Alpha.Mask != 0 ? PixelFormat.Rgba32 : PixelFormat.Rgb24;
 
-    private static RasterImage DecodePalette(byte[] data, Header header, int stride, ImageDecodeLimits limits)
+    private static RasterImage DecodePalette(byte[] data, Header header, int stride, ImageDecodeLimits limits, CancellationToken cancellationToken)
     {
         RgbaColor[] palette = ReadPalette(data, header);
         PixelFormat format = ChoosePaletteFormat(header, palette);
@@ -130,6 +131,7 @@ internal static class BmpDecoder
         int mask = (1 << bits) - 1;
         for (int y = 0; y < header.Height; y++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             ReadOnlySpan<byte> source = SourceRow(data, header, stride, y);
             Span<byte> target = image.GetRowSpan(y);
             for (int x = 0; x < header.Width; x++)
@@ -184,7 +186,7 @@ internal static class BmpDecoder
         return palette;
     }
 
-    private static RasterImage DecodeDirect(byte[] data, Header header, int stride, ImageDecodeLimits limits)
+    private static RasterImage DecodeDirect(byte[] data, Header header, int stride, ImageDecodeLimits limits, CancellationToken cancellationToken)
     {
         ChannelMasks masks = ReadMasks(data, header);
         bool hasAlpha = masks.Alpha.Mask != 0;
@@ -194,6 +196,7 @@ internal static class BmpDecoder
 
         for (int y = 0; y < header.Height; y++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             ReadOnlySpan<byte> source = SourceRow(data, header, stride, y);
             Span<byte> target = image.GetRowSpan(y);
             for (int x = 0; x < header.Width; x++)

@@ -10,7 +10,7 @@ namespace DocuNet.Imaging.Jpeg;
 /// <para>A JPEG file is a sequence of marker segments (<c>FF xx</c>, mostly followed by a 2-byte length):</para>
 /// <code>
 /// SOI  FFD8                 start of image
-/// APP0 FFE0 "JFIF"          density (DPI); APP14 "Adobe" tells RGB from YCbCr, and CMYK from YCCK
+/// APP0 FFE0 "JFIF"          density (DPI; the EXIF resolution stands in when absent); APP14 "Adobe" tells RGB from YCbCr, and CMYK from YCCK
 /// APP1 FFE1 "Exif\0\0"       EXIF profile (a TIFF structure, with the Orientation tag); or "http://ns.adobe.com/xap/1.0/\0": XMP
 /// APP2 FFE2 "ICC_PROFILE"   embedded ICC profile, split over numbered chunks
 /// DQT  FFDB                 quantization tables (zigzag order, 8 or 16 bit)
@@ -35,7 +35,7 @@ namespace DocuNet.Imaging.Jpeg;
 /// <para>
 /// Four-component files are CMYK, or YCCK (CMY stored as YCbCr of its complement, K as is) when an Adobe <c>APP14</c>
 /// marker with a non-zero transform says so. Adobe applications store the inks of such files inverted (0 = full ink),
-/// so <see cref="Decode(byte[], ImageDecodeLimits)"/> takes the samples as inverted when there is an <c>APP14</c>
+/// so <see cref="Decode(byte[], ImageDecodeLimits, CancellationToken)"/> takes the samples as inverted when there is an <c>APP14</c>
 /// marker and as plain ink amounts when there is none, and converts to <c>Rgb24</c>. The PDF library instead takes the
 /// samples as stored (<see cref="DecodeForPdf"/>), because a PDF states the inversion in its <c>/Decode</c> array.
 /// </para>
@@ -61,6 +61,7 @@ internal sealed partial class JpegDecoder
     private int _adobeTransform = -1;
     private double _dpiX = 72.0;
     private double _dpiY = 72.0;
+    private bool _hasDensity;
     private bool _decodedScan;
     private readonly int? _colorTransform;
     private readonly bool _lenient;
@@ -75,8 +76,12 @@ internal sealed partial class JpegDecoder
     /// <summary>The first APP1 XMP packet within the limits, or null.</summary>
     private byte[]? _xmp;
 
-    private JpegDecoder(byte[] data, ImageDecodeLimits limits, int? colorTransform, bool lenient)
+    /// <summary>Checked every few MCUs of a scan and every row of the conversion to pixels.</summary>
+    private readonly CancellationToken _cancellationToken;
+
+    private JpegDecoder(byte[] data, ImageDecodeLimits limits, int? colorTransform, bool lenient, CancellationToken cancellationToken)
     {
+        _cancellationToken = cancellationToken;
         _icc = new JpegIccChunks(limits.MaxIccProfileBytes);
         _data = data;
         _limits = limits;
@@ -84,17 +89,18 @@ internal sealed partial class JpegDecoder
         _lenient = lenient;
     }
 
-    public static RasterImage Decode(byte[] data, ImageDecodeLimits limits) =>
-        new JpegDecoder(data, limits, colorTransform: null, lenient: false).Run();
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public static RasterImage Decode(byte[] data, ImageDecodeLimits limits, CancellationToken cancellationToken = default) =>
+        new JpegDecoder(data, limits, colorTransform: null, lenient: false, cancellationToken).Run();
 
     /// <summary>
     /// Decodes with an external color-transform hint for 3- and 4-component images (PDF <c>/DCTDecode /ColorTransform</c>):
     /// 0 keeps the samples as RGB (or CMYK), any other value converts YCbCr to RGB (or YCCK to CMYK). An Adobe
     /// <c>APP14</c> marker in the data takes precedence over the hint; without either, the component ids decide for three
-    /// components (as in <see cref="Decode(byte[], ImageDecodeLimits)"/>) and four components are CMYK.
+    /// components (as in <see cref="Decode(byte[], ImageDecodeLimits, CancellationToken)"/>) and four components are CMYK.
     /// </summary>
     internal static RasterImage Decode(byte[] data, ImageDecodeLimits limits, int? colorTransform) =>
-        new JpegDecoder(data, limits, colorTransform, lenient: false).Run();
+        new JpegDecoder(data, limits, colorTransform, lenient: false, CancellationToken.None).Run();
 
     /// <summary>
     /// Decodes a PDF <c>/DCTDecode</c> image like <see cref="Decode(byte[], ImageDecodeLimits, int?)"/>, with two
@@ -120,9 +126,11 @@ internal sealed partial class JpegDecoder
     /// <param name="colorTransform">The PDF <c>/ColorTransform</c>, used when the file has no Adobe marker, or null.</param>
     /// <param name="lenient">True to keep what was decoded before damaged entropy-coded data.</param>
     /// <param name="recovery">Describes what was recovered from, or null when the data was intact.</param>
-    internal static JpegPdfImage DecodeForPdf(byte[] data, ImageDecodeLimits limits, int? colorTransform, bool lenient, out string? recovery)
+    /// <param name="cancellationToken">Cancels the decoding, also in lenient mode.</param>
+    internal static JpegPdfImage DecodeForPdf(
+        byte[] data, ImageDecodeLimits limits, int? colorTransform, bool lenient, out string? recovery, CancellationToken cancellationToken = default)
     {
-        var decoder = new JpegDecoder(data, limits, colorTransform, lenient) { _keepCmyk = true };
+        var decoder = new JpegDecoder(data, limits, colorTransform, lenient, cancellationToken) { _keepCmyk = true };
         RasterImage? image = decoder.DecodeFile();
         recovery = decoder._recovery;
         return new JpegPdfImage(decoder._frame!.Width, decoder._frame.Height, image, decoder._cmykSamples);
@@ -142,6 +150,7 @@ internal sealed partial class JpegDecoder
         bool sawEoi = false;
         while (TryFindMarker(ref pos, out byte marker))
         {
+            _cancellationToken.ThrowIfCancellationRequested();
             if (marker == 0xD9)
             {
                 sawEoi = true;
@@ -186,9 +195,14 @@ internal sealed partial class JpegDecoder
             }
         }
 
+        if (!_hasDensity && _exif is not null)
+        {
+            ReadExifResolution(_exif, ref _dpiX, ref _dpiY);
+        }
+
         if (_frame.Progressive)
         {
-            ReconstructPlanes(_frame);
+            ReconstructPlanes(_frame, _cancellationToken);
         }
 
         if (_frame.Components.Length == 4)
@@ -407,15 +421,31 @@ internal sealed partial class JpegDecoder
         return chunks.Assemble();
     }
 
-    private void ReadJfif(ReadOnlySpan<byte> segment) => ReadJfif(segment, ref _dpiX, ref _dpiY);
+    private void ReadJfif(ReadOnlySpan<byte> segment) => _hasDensity |= ReadJfif(segment, ref _dpiX, ref _dpiY);
 
-    /// <summary>Reads the density of a JFIF <c>APP0</c> segment; leaves the resolution alone when it has none.</summary>
-    private static void ReadJfif(ReadOnlySpan<byte> segment, ref double dpiX, ref double dpiY)
+    /// <summary>
+    /// The resolution of an EXIF profile, for files whose JFIF segment is missing or states no physical density (cameras
+    /// write EXIF only); leaves the resolution alone when the profile has none.
+    /// </summary>
+    private static void ReadExifResolution(ReadOnlySpan<byte> exif, ref double dpiX, ref double dpiY)
+    {
+        if (ExifMetadata.TryGetResolution(exif, out double x, out double y))
+        {
+            dpiX = ImageIO.SanitizeDpi(x);
+            dpiY = ImageIO.SanitizeDpi(y);
+        }
+    }
+
+    /// <summary>
+    /// Reads the density of a JFIF <c>APP0</c> segment; returns false, leaving the resolution alone, when it has none in
+    /// physical units.
+    /// </summary>
+    private static bool ReadJfif(ReadOnlySpan<byte> segment, ref double dpiX, ref double dpiY)
     {
         // "JFIF\0", version (2), units (1), Xdensity (2), Ydensity (2), thumbnail size (2) ...
         if (segment.Length < 12 || !segment.StartsWith("JFIF\0"u8))
         {
-            return;
+            return false;
         }
 
         byte units = segment[7];
@@ -423,19 +453,24 @@ internal sealed partial class JpegDecoder
         int densityY = BinaryPrimitives.ReadUInt16BigEndian(segment[10..]);
         if (densityX == 0 || densityY == 0)
         {
-            return;
+            return false;
         }
 
         if (units == 1)
         {
             dpiX = densityX;
             dpiY = densityY;
+            return true;
         }
-        else if (units == 2)
+
+        if (units == 2)
         {
             dpiX = ImageIO.SanitizeDpi(densityX * 2.54);
             dpiY = ImageIO.SanitizeDpi(densityY * 2.54);
+            return true;
         }
+
+        return false; // an aspect ratio only
     }
 
     private void ReadQuantTables(ReadOnlySpan<byte> segment)
@@ -638,7 +673,7 @@ internal sealed partial class JpegDecoder
             throw new ImageCodecException("JPEG: an MCU may hold at most 10 blocks");
         }
 
-        return DecodeEntropyData(frame, () => new ScanDecoder(frame, scan, _restartInterval, _data, pos).Run());
+        return DecodeEntropyData(frame, () => new ScanDecoder(frame, scan, _restartInterval, _data, pos, _cancellationToken).Run());
     }
 
     private ushort[] QuantTableFor(Component component) =>
@@ -686,6 +721,7 @@ internal sealed partial class JpegDecoder
             Component c = comps[0];
             for (int y = 0; y < height; y++)
             {
+                _cancellationToken.ThrowIfCancellationRequested();
                 c.Plane.AsSpan(y * c.PlaneWidth, width).CopyTo(gray.AsSpan(y * width));
             }
 
@@ -701,6 +737,7 @@ internal sealed partial class JpegDecoder
 
         for (int y = 0; y < height; y++)
         {
+            _cancellationToken.ThrowIfCancellationRequested();
             ReadOnlySpan<byte> row0 = comps[0].PlaneRow(y * comps[0].V / frame.MaxV);
             ReadOnlySpan<byte> row1 = comps[1].PlaneRow(y * comps[1].V / frame.MaxV);
             ReadOnlySpan<byte> row2 = comps[2].PlaneRow(y * comps[2].V / frame.MaxV);
@@ -750,6 +787,7 @@ internal sealed partial class JpegDecoder
         int[][] columns = SampleColumns(frame);
         for (int y = 0; y < frame.Height; y++)
         {
+            _cancellationToken.ThrowIfCancellationRequested();
             ReadCmykRow(frame, columns, y, samples.AsSpan((int)(y * rowBytes), (int)rowBytes));
         }
 
@@ -771,6 +809,7 @@ internal sealed partial class JpegDecoder
         int complement = _adobeTransform >= 0 ? 0 : 0xFF;
         for (int y = 0; y < frame.Height; y++)
         {
+            _cancellationToken.ThrowIfCancellationRequested();
             ReadCmykRow(frame, columns, y, cmyk);
             Span<byte> output = rgb.AsSpan(y * width * 3, width * 3);
             for (int x = 0; x < width; x++)
@@ -1000,6 +1039,9 @@ internal sealed partial class JpegDecoder
         public ReadOnlySpan<byte> PlaneRow(int y) => Plane.AsSpan(y * PlaneWidth, PlaneWidth);
     }
 
+    /// <summary>How many MCUs are coded between two checks of the cancellation token (a power of two).</summary>
+    private const int McusPerCancellationCheck = 64;
+
     /// <summary>Decodes the entropy-coded segment of one scan into the component planes.</summary>
     private readonly ref struct ScanDecoder
     {
@@ -1008,9 +1050,12 @@ internal sealed partial class JpegDecoder
         private readonly int _restartInterval;
         private readonly ReadOnlySpan<byte> _data;
         private readonly int _start;
+        private readonly CancellationToken _cancellationToken;
 
-        public ScanDecoder(Frame frame, Component[] scan, int restartInterval, ReadOnlySpan<byte> data, int start)
+        public ScanDecoder(
+            Frame frame, Component[] scan, int restartInterval, ReadOnlySpan<byte> data, int start, CancellationToken cancellationToken)
         {
+            _cancellationToken = cancellationToken;
             _frame = frame;
             _scan = scan;
             _restartInterval = restartInterval;
@@ -1093,8 +1138,14 @@ internal sealed partial class JpegDecoder
 
         private static int BlockOffset(Component c, int blockX, int blockY) => (blockY * 8 * c.PlaneWidth) + (blockX * 8);
 
+        /// <summary>Called before each MCU: expects a restart marker where one is due (and checks for cancellation).</summary>
         private void HandleRestart(ref JpegBitReader reader, int mcu)
         {
+            if (mcu % McusPerCancellationCheck == 0)
+            {
+                _cancellationToken.ThrowIfCancellationRequested();
+            }
+
             if (_restartInterval > 0 && mcu > 0 && mcu % _restartInterval == 0)
             {
                 reader.Restart(((mcu / _restartInterval) - 1) % 8);

@@ -20,7 +20,16 @@ public static class ExifMetadata
     private const ushort TypeByte = 1;
     private const ushort TypeShort = 3;
     private const ushort TypeLong = 4;
+    private const ushort TypeRational = 5;
+    private const ushort XResolutionTag = 0x011A;
+    private const ushort YResolutionTag = 0x011B;
+    private const ushort ResolutionUnitTag = 0x0128;
     private const int EntrySize = 12;
+    private const int HeaderSize = 8;
+
+    /// <summary>The resolutions, in dots per inch, taken for real; anything outside is a damaged or placeholder value.</summary>
+    private const double MinPlausibleDpi = 1e-3;
+    private const double MaxPlausibleDpi = 1e6;
 
     /// <summary>The length of the profile <see cref="Create"/> returns.</summary>
     internal const int MinimalProfileLength = 8 + 2 + EntrySize + 4;
@@ -40,7 +49,7 @@ public static class ExifMetadata
     {
         exif = SkipJpegIdentifier(exif);
         orientation = default;
-        if (!TryFindOrientationEntry(exif, out bool bigEndian, out int entry))
+        if (!TryFindEntry(exif, OrientationTag, out bool bigEndian, out int entry))
         {
             return false;
         }
@@ -112,7 +121,7 @@ public static class ExifMetadata
             return Create(orientation);
         }
 
-        if (TryFindOrientationEntry(exif, out _, out int entry))
+        if (TryFindEntry(exif, OrientationTag, out _, out int entry))
         {
             ushort type = ReadUInt16(exif[(entry + 2)..], bigEndian);
             uint count = ReadUInt32(exif[(entry + 4)..], bigEndian);
@@ -150,6 +159,71 @@ public static class ExifMetadata
         TryGetOrientation(exif, out ExifOrientation orientation) && orientation != ExifOrientation.TopLeft
             ? WithOrientation(exif, ExifOrientation.TopLeft)
             : exif;
+
+    /// <summary>
+    /// Reads the resolution stated by the <c>XResolution</c>, <c>YResolution</c> and <c>ResolutionUnit</c> tags (282, 283
+    /// and 296) of IFD0, in dots per inch. The unit is 2 (inches, also the default when the tag is absent) or 3
+    /// (centimetres). Returns false, without throwing, when the profile is malformed, a resolution is missing, zero or not a
+    /// single RATIONAL, the unit is another one (1 states an aspect ratio only), or a resolution is implausible (outside
+    /// 0.001 to 1,000,000 dots per inch), so that callers fall back to their default.
+    /// </summary>
+    internal static bool TryGetResolution(ReadOnlySpan<byte> exif, out double dpiX, out double dpiY)
+    {
+        exif = SkipJpegIdentifier(exif);
+        dpiY = 0;
+        if (!TryReadRational(exif, XResolutionTag, out dpiX) || !TryReadRational(exif, YResolutionTag, out dpiY))
+        {
+            return false;
+        }
+
+        int unit = 2;
+        if (TryFindEntry(exif, ResolutionUnitTag, out bool bigEndian, out int entry))
+        {
+            unit = ReadUInt16(exif[(entry + 2)..], bigEndian) == TypeShort && ReadUInt32(exif[(entry + 4)..], bigEndian) == 1
+                ? ReadUInt16(exif[(entry + 8)..], bigEndian)
+                : 0;
+        }
+
+        if (unit == 3)
+        {
+            dpiX *= 2.54;
+            dpiY *= 2.54;
+        }
+
+        return unit is 2 or 3 && IsPlausibleDpi(dpiX) && IsPlausibleDpi(dpiY);
+    }
+
+    private static bool IsPlausibleDpi(double dpi) => dpi is >= MinPlausibleDpi and <= MaxPlausibleDpi;
+
+    /// <summary>
+    /// Reads a positive single-valued RATIONAL entry of IFD0, whose 8 bytes are stored out of line (never inside the TIFF
+    /// header, which an offset below 8 would point at).
+    /// </summary>
+    private static bool TryReadRational(ReadOnlySpan<byte> exif, ushort tag, out double value)
+    {
+        value = 0;
+        if (!TryFindEntry(exif, tag, out bool bigEndian, out int entry)
+            || ReadUInt16(exif[(entry + 2)..], bigEndian) != TypeRational || ReadUInt32(exif[(entry + 4)..], bigEndian) != 1)
+        {
+            return false;
+        }
+
+        uint offset = ReadUInt32(exif[(entry + 8)..], bigEndian);
+        if (offset < HeaderSize || offset > (uint)exif.Length || (uint)exif.Length - offset < 8)
+        {
+            return false;
+        }
+
+        uint numerator = ReadUInt32(exif[(int)offset..], bigEndian);
+        uint denominator = ReadUInt32(exif[((int)offset + 4)..], bigEndian);
+        if (numerator == 0 || denominator == 0)
+        {
+            return false;
+        }
+
+        value = numerator / (double)denominator;
+        return true;
+    }
 
     /// <summary>Drops a leading JPEG <c>"Exif\0\0"</c> identifier, if any.</summary>
     internal static ReadOnlySpan<byte> SkipJpegIdentifier(ReadOnlySpan<byte> exif) =>
@@ -190,10 +264,10 @@ public static class ExifMetadata
     }
 
     /// <summary>
-    /// Finds the start of the <c>Orientation</c> entry of IFD0, checking that all the entries IFD0 declares lie inside
-    /// the data: a truncated IFD0 is malformed, so it has no orientation even when the entry itself is complete.
+    /// Finds the start of the first entry of IFD0 with the given <paramref name="tag"/>, checking that all the entries IFD0
+    /// declares lie inside the data: a truncated IFD0 is malformed, so it has no tags even when the entry itself is complete.
     /// </summary>
-    private static bool TryFindOrientationEntry(ReadOnlySpan<byte> exif, out bool bigEndian, out int entry)
+    private static bool TryFindEntry(ReadOnlySpan<byte> exif, ushort tag, out bool bigEndian, out int entry)
     {
         entry = -1;
         if (!TryReadHeader(exif, out bigEndian, out uint ifdOffset) || ifdOffset < 8 || ifdOffset > (uint)exif.Length - 2)
@@ -211,7 +285,7 @@ public static class ExifMetadata
         for (int i = 0; i < count; i++)
         {
             int e = ifd + 2 + (i * EntrySize);
-            if (ReadUInt16(exif[e..], bigEndian) == OrientationTag)
+            if (ReadUInt16(exif[e..], bigEndian) == tag)
             {
                 entry = e;
                 return true;

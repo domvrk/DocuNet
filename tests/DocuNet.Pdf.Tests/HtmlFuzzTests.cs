@@ -528,7 +528,7 @@ internal static class HtmlFuzz
 
     /// <summary>
     /// Documents that nest each recursive construct (and random mixes of them) as deep as a <see cref="HtmlToPdfOptions.MaxDomDepth"/>
-    /// of <paramref name="maxDomDepth"/> allows (<c>body</c> is depth 1, so <paramref name="maxDomDepth"/> - 1 elements nest inside it).
+    /// of <paramref name="maxDomDepth"/> allows, counting the <c>tbody</c> implied by a <c>tr</c> directly in a <c>table</c> (<c>body</c> is depth 1, so <paramref name="maxDomDepth"/> - 1 elements nest inside it).
     /// </summary>
     public static IEnumerable<(string Label, string Html)> DeepNestingDocuments(int seed, int maxDomDepth = HtmlToPdfOptions.MaxSupportedDomDepth)
     {
@@ -589,7 +589,8 @@ internal static class HtmlFuzz
             yield return ("mixed round " + round.ToString(CultureInfo.InvariantCulture), open + "mixed" + string.Concat(close));
         }
 
-        static int CountTags(string open) => open.Count(c => c == '<');
+        static int CountTags(string open) =>
+            open.Count(c => c == '<') + (open.Contains("<table><tr>", StringComparison.Ordinal) ? 1 : 0);
     }
 
     // ---- Conversion and verification ------------------------------------------------------------------------------

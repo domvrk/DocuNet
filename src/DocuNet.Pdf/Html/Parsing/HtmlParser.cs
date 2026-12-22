@@ -63,6 +63,12 @@ internal sealed class HtmlParser
 
     private static readonly HashSet<string> Headings = new(StringComparer.Ordinal) { "h1", "h2", "h3", "h4", "h5", "h6" };
 
+    /// <summary>The elements whose end tags only look for a start tag in the innermost open table.</summary>
+    private static readonly HashSet<string> TableParts = new(StringComparer.Ordinal)
+    {
+        "thead", "tbody", "tfoot", "tr", "td", "th", "caption", "colgroup",
+    };
+
     private static readonly HashSet<string> RowGroups = new(StringComparer.Ordinal) { "thead", "tbody", "tfoot" };
 
     private readonly string _html;
@@ -439,6 +445,7 @@ internal sealed class HtmlParser
                 return;
         }
 
+        bool tablePart = TableParts.Contains(name);
         for (int i = _stack.Count - 1; i > 0; i--)
         {
             HtmlElement open = _stack[i];
@@ -446,6 +453,11 @@ internal sealed class HtmlParser
             {
                 TruncateStack(i);
                 return;
+            }
+
+            if (tablePart && open.Name == Table)
+            {
+                return; // "In table scope": a stray </tbody> in a nested table must not close the row group around it.
             }
 
             if (open == _body || open == _head || open.Name == Template)
@@ -472,13 +484,20 @@ internal sealed class HtmlParser
                 CloseListItem("dd", "dt");
                 break;
             case "tr":
-                CloseBefore(n => n == "tr", n => n == Table || RowGroups.Contains(n));
+                CloseBefore(n => n is "tr" or "caption" or "colgroup", n => n == Table || RowGroups.Contains(n));
+                if (Current.Name == Table)
+                {
+                    // As in HTML5 tree construction, a row directly inside a table gets an implied row group, so that
+                    // selectors such as "table > tbody > tr" match markup that omits the <tbody> tag.
+                    InsertAndPush(new HtmlElement("tbody"));
+                }
+
                 break;
             case "td" or "th":
                 CloseBefore(n => n is "td" or "th", n => n is Table or "tr");
                 break;
             case "thead" or "tbody" or "tfoot":
-                CloseBefore(RowGroups.Contains, n => n == Table);
+                CloseBefore(n => n is "caption" or "colgroup" || RowGroups.Contains(n), n => n == Table);
                 break;
             case "option":
                 CloseCurrentIf("option");

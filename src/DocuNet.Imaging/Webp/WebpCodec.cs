@@ -39,6 +39,13 @@ namespace DocuNet.Imaging.Webp;
 /// set only when a frame has alpha. It loops as <see cref="Document.Animation"/> says, or forever without it (except a document
 /// decoded from a GIF or WebP, which plays once as its source did). <see cref="EncodeOptions.Quality"/> is not used.
 /// </para>
+/// <para>
+/// A lazy page is rendered once, or twice when a later page of an animation turns out to be larger than those before it
+/// (its frame is then encoded again for the larger canvas), so its renderer should be repeatable: return the same image
+/// each time. If it does not, the last rendering is stored; the ICC, EXIF and XMP metadata of the file always come from
+/// the same rendering of the first page as its pixels. A page that is larger than the canvas the second time fails the
+/// encoding with an <see cref="ImageCodecException"/>.
+/// </para>
 /// </remarks>
 public sealed class WebpCodec : IFormatCodec
 {

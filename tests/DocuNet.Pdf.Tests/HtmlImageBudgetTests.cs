@@ -101,6 +101,47 @@ public sealed class HtmlImageBudgetTests
         Assert.Throws<HtmlToPdfException>(() => HtmlToPdfConverter.Convert(html, options));
     }
 
+    // ---- Images turned upright: limited and charged at their turned size ----
+
+    /// <summary>64 x 1 <c>Mono1</c> pixels take 8 bytes, but 64 once turned to 1 x 64 (every row is padded to a byte).</summary>
+    private static string MonoStrip(ExifOrientation orientation, bool white = false)
+    {
+        byte[] pixels = new byte[8];
+        Array.Fill(pixels, white ? (byte)0xFF : (byte)0x0F);
+        return DataUri("tiff", new RasterImage(64, 1, PixelFormat.Mono1, pixels).WithOrientation(orientation));
+    }
+
+    [Theory]
+    [InlineData(ExifOrientation.BottomRight, 8, 8, true)]
+    [InlineData(ExifOrientation.RightTop, 8, 8, false)]
+    [InlineData(ExifOrientation.RightTop, 63, 1_000, false)]
+    [InlineData(ExifOrientation.RightTop, 64, 64, true)]
+    [InlineData(ExifOrientation.LeftTop, 64, 64, true)]
+    public void A_Turned_Image_Is_Held_To_The_Pixel_Limits_At_Its_Turned_Size(ExifOrientation orientation, int perImage, int total, bool shown)
+    {
+        var options = new HtmlToPdfOptions
+        {
+            ImageDecodeLimits = new ImageDecodeLimits { MaxPixelBufferBytes = perImage, MaxTotalPixelBytes = total },
+        };
+        using PdfDocument document = Open($"<img src='{MonoStrip(orientation)}' alt=fallback>", options);
+
+        Assert.Equal(shown ? 1 : 0, document.Pages[0].GetImageXObjects().Count);
+        Assert.Equal(shown ? string.Empty : "fallback", AllText(document.Pages[0]).Trim());
+    }
+
+    [Fact]
+    public void A_Turned_Image_Is_Charged_At_Its_Turned_Size()
+    {
+        string first = $"<img src='{MonoStrip(ExifOrientation.RightTop)}'>";
+        string second = $"<img src='{MonoStrip(ExifOrientation.RightTop, white: true)}'>";
+        HtmlToPdfOptions Budget(int total) => new() { ImageDecodeLimits = new ImageDecodeLimits { MaxTotalPixelBytes = total } };
+
+        Assert.Throws<HtmlToPdfException>(() => HtmlToPdfConverter.Convert(first, Budget(63)));
+        Assert.Throws<HtmlToPdfException>(() => HtmlToPdfConverter.Convert(first + second, Budget(127)));
+        using PdfDocument document = Open(first + second, Budget(128));
+        Assert.Equal(2, document.Pages[0].GetImageXObjects().Count);
+    }
+
     // ---- Every other limit or error: alternative text ----
 
     [Theory]

@@ -154,7 +154,10 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
         _filters = filters;
         HeaderVersion = headerVersion;
         long structuralLimit = Math.Max(MinStructuralDecodeBytes, 4L * filters.MaxDecodedStreamBytes);
-        _structuralMeter = new PdfDecodeMeter(Math.Max(structuralLimit, data.Length * StructuralDecodeBytesPerFileByte), cancellationToken);
+        _structuralMeter = new PdfDecodeMeter(Math.Max(structuralLimit, data.Length * StructuralDecodeBytesPerFileByte), cancellationToken)
+        {
+            TolerateObjectStreamChecksums = lenient,
+        };
         (_source, _xref) = ReadCrossReference(data, headerOffset, filters, _structuralMeter, cancellationToken);
         Trailer = _xref.Trailer;
 
@@ -192,6 +195,12 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
 
     /// <summary>True when the document was opened in lenient (error-recovering) mode, see <see cref="PdfOpenOptions.Lenient"/>.</summary>
     public bool IsLenient { get; }
+
+    /// <summary>
+    /// True when lenient mode has accepted an object stream whose data is complete but whose Adler-32 checksum is wrong or
+    /// missing. Page renders report it as a warning.
+    /// </summary>
+    internal bool HasObjectStreamChecksumMismatch => _structuralMeter.ChecksumMismatchFound;
 
     /// <summary>The merged cross-reference data.</summary>
     internal PdfCrossReferenceTable CrossReferenceTable => _xref;

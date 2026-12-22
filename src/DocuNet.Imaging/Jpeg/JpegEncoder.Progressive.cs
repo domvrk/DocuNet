@@ -57,7 +57,7 @@ internal sealed partial class JpegEncoder
         for (int i = 0; i < planes.Length; i++)
         {
             components[i] = CoefficientPlane.Transform(
-                planes[i], i == 0 ? h : 1, i == 0 ? v : 1, mcusX, mcusY, i == 0 ? lumaQuant : chromaQuant);
+                planes[i], i == 0 ? h : 1, i == 0 ? v : 1, mcusX, mcusY, i == 0 ? lumaQuant : chromaQuant, _cancellationToken);
         }
 
         foreach (ProgressiveScan scan in planes.Length == 1 ? GrayScans : ColorScans)
@@ -252,7 +252,8 @@ internal sealed partial class JpegEncoder
         public ReadOnlySpan<short> Block(int x, int y) => _coefficients.AsSpan(((y * _stride) + x) * 64, 64);
 
         /// <exception cref="ImageCodecException">The coefficients do not fit into one array.</exception>
-        public static CoefficientPlane Transform(Plane plane, int h, int v, int mcusX, int mcusY, byte[] quant)
+        public static CoefficientPlane Transform(
+            Plane plane, int h, int v, int mcusX, int mcusY, byte[] quant, CancellationToken cancellationToken)
         {
             int stride = mcusX * h;
             int rows = mcusY * v;
@@ -278,6 +279,7 @@ internal sealed partial class JpegEncoder
             int position = 0;
             for (int y = 0; y < rows; y++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 for (int x = 0; x < stride; x++)
                 {
                     plane.LoadBlock(x * 8, y * 8, samples);
@@ -313,6 +315,11 @@ internal sealed partial class JpegEncoder
             int total = unitsX * (single ? first.BlocksY : mcusY);
             for (int n = 0; n < total; n++)
             {
+                if (n % McusPerCancellationCheck == 0)
+                {
+                    encoder._cancellationToken.ThrowIfCancellationRequested();
+                }
+
                 if (restartInterval > 0 && n > 0 && n % restartInterval == 0)
                 {
                     Restart(((n / restartInterval) - 1) % 8);

@@ -127,7 +127,8 @@ public sealed class TiffCodec : IFormatCodec
     /// <inheritdoc />
     /// <remarks>
     /// Produces the same bytes as <see cref="Encode"/>, written with asynchronous writes only: each page is rendered,
-    /// compressed and written before the next is rendered, and cancellation is checked between pages.
+    /// compressed and written before the next is rendered, and cancellation is checked between pages and while
+    /// a page is decoded and compressed.
     /// </remarks>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
     public ValueTask EncodeAsync(Document document, Stream output, EncodeOptions? options = null, CancellationToken cancellationToken = default)

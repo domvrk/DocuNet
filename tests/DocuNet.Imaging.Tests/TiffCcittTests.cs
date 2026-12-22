@@ -43,7 +43,7 @@ public sealed class TiffCcittTests
         Assert.Equal(compression == TiffCompression.CcittGroup4 ? 0u : null, ReadTag(tiff, 293)); // T6Options
 
         RasterImage decoded = DecodeSingle(_codec, tiff);
-        AssertSameImage(source.ConvertTo(PixelFormat.Mono1), decoded);
+        AssertSameImage(OverWhite(source).ConvertTo(PixelFormat.Mono1), decoded);
         Assert.Equal((300.0, 200.0), (decoded.DpiX, decoded.DpiY));
     }
 

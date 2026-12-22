@@ -14,6 +14,17 @@ internal sealed class PdfDecodeMeter(long limit, CancellationToken cancellationT
     /// <summary>The token checked while decoding.</summary>
     public CancellationToken CancellationToken { get; set; } = cancellationToken;
 
+    /// <summary>
+    /// True (lenient documents) when object streams may have a wrong or missing Adler-32 checksum after complete data.
+    /// </summary>
+    public bool TolerateObjectStreamChecksums { get; init; }
+
+    /// <summary>True once data with a wrong or missing checksum was accepted (see <see cref="PdfFilterContext.TolerateChecksum"/>).</summary>
+    public bool ChecksumMismatchFound { get; private set; }
+
+    /// <summary>Notes that data with a wrong or missing checksum was accepted.</summary>
+    public void ReportChecksumMismatch() => ChecksumMismatchFound = true;
+
     /// <summary>A meter that only observes <paramref name="cancellationToken"/>, or null when it can never be cancelled.</summary>
     public static PdfDecodeMeter? ForCancellation(CancellationToken cancellationToken) =>
         cancellationToken.CanBeCanceled ? new PdfDecodeMeter(long.MaxValue, cancellationToken) : null;

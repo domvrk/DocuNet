@@ -155,12 +155,17 @@ public sealed class PdfFilterPipeline
     }
 
     private PdfDecodedStream Decode(
-        ReadOnlyMemory<byte> data, IReadOnlyList<PdfFilterStep> filters, bool strict, int maxDecodedBytes, PdfDecodeMeter? meter = null)
+        ReadOnlyMemory<byte> data, IReadOnlyList<PdfFilterStep> filters, bool strict, int maxDecodedBytes, PdfDecodeMeter? meter = null,
+        bool tolerateChecksum = false)
     {
         ArgumentNullException.ThrowIfNull(filters);
 
         // A caller-chosen budget may only tighten an explicitly configured document-wide cap, never widen it.
-        var context = new PdfFilterContext(_hasExplicitBudget ? Math.Min(maxDecodedBytes, _maxDecodedStreamBytes) : maxDecodedBytes, strict) { Meter = meter };
+        var context = new PdfFilterContext(_hasExplicitBudget ? Math.Min(maxDecodedBytes, _maxDecodedStreamBytes) : maxDecodedBytes, strict)
+        {
+            Meter = meter,
+            TolerateChecksum = tolerateChecksum,
+        };
         ReadOnlyMemory<byte> current = data;
         byte[]? decoded = null; // the latest filter output, reused to avoid a final copy
 
@@ -220,11 +225,15 @@ public sealed class PdfFilterPipeline
     /// <param name="stream">The stream.</param>
     /// <param name="resolver">Resolves indirect filter entries.</param>
     /// <param name="meter">The document's total budget for structural streams, if any.</param>
+    /// <param name="tolerateChecksum">
+    /// True to accept Flate data that is complete but has a wrong or missing Adler-32 checksum, noting it in
+    /// <paramref name="meter"/>. Anything else that is wrong with the data is still rejected.
+    /// </param>
     /// <exception cref="PdfFilterException">The stream cannot be decoded completely and cleanly, or exceeds a budget.</exception>
-    internal byte[] DecodeStructural(PdfStream stream, IPdfObjectResolver? resolver, PdfDecodeMeter? meter)
+    internal byte[] DecodeStructural(PdfStream stream, IPdfObjectResolver? resolver, PdfDecodeMeter? meter, bool tolerateChecksum = false)
     {
         ArgumentNullException.ThrowIfNull(stream);
-        PdfDecodedStream decoded = Decode(stream.RawData, GetFilters(stream.Dictionary, resolver), strict: true, _maxDecodedStreamBytes, meter);
+        PdfDecodedStream decoded = Decode(stream.RawData, GetFilters(stream.Dictionary, resolver), strict: true, _maxDecodedStreamBytes, meter, tolerateChecksum);
         if (!decoded.IsFullyDecoded)
         {
             throw new PdfFilterException($"A structural stream cannot use the image filter /{decoded.RemainingFilters[0].Name}");
@@ -233,7 +242,7 @@ public sealed class PdfFilterPipeline
         return decoded.Data;
     }
 
-    /// <inheritdoc cref="DecodeStructural(PdfStream, IPdfObjectResolver?, PdfDecodeMeter?)"/>
+    /// <inheritdoc cref="DecodeStructural(PdfStream, IPdfObjectResolver?, PdfDecodeMeter?, bool)"/>
     public byte[] DecodeStructural(PdfStream stream, IPdfObjectResolver? resolver = null) => DecodeStructural(stream, resolver, meter: null);
 
     private static PdfDictionary? ParmsAt(PdfObject? parms, int index, IPdfObjectResolver? resolver) => parms switch

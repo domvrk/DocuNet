@@ -120,7 +120,7 @@ public sealed class JpegCodec : IFormatCodec
         }
 
         byte[] data = await ImageIO.ReadAllAsync(input, _limits, "JPEG", cancellationToken).ConfigureAwait(false);
-        return Document.FromRaster(JpegDecoder.Decode(data, _limits), DocumentFormat.Jpeg);
+        return Document.FromRaster(JpegDecoder.Decode(data, _limits, cancellationToken), DocumentFormat.Jpeg);
     }
 
     /// <inheritdoc />
@@ -133,12 +133,14 @@ public sealed class JpegCodec : IFormatCodec
         ArgumentNullException.ThrowIfNull(document);
         ArgumentNullException.ThrowIfNull(output);
         options ??= EncodeOptions.Default;
-        return ImageIO.EncodeBufferedAsync(output, buffer => JpegEncoder.Encode(ImageIO.RenderFirstPage(document, options.RenderDpi, "JPEG", cancellationToken), buffer, options.Quality ?? JpegEncoder.DefaultQuality, _encoderOptions), cancellationToken);
+        return ImageIO.EncodeBufferedAsync(output, buffer => JpegEncoder.Encode(ImageIO.RenderFirstPage(document, options.RenderDpi, "JPEG", cancellationToken), buffer, options.Quality ?? JpegEncoder.DefaultQuality, _encoderOptions, cancellationToken), cancellationToken);
     }
 
     /// <inheritdoc />
     /// <remarks>
-    /// Reads the marker segments up to the frame header; the tables and scans after it are neither read nor validated.
+    /// Reads the marker segments up to the frame header; the tables and scans after it are neither read nor validated. An
+    /// EXIF segment after the frame header, which decoding does honor, is therefore not seen: its orientation and resolution
+    /// are not reported.
     /// The dimension and input size limits apply; the pixel buffer limits do not, as no pixels are decoded.
     /// </remarks>
     /// <exception cref="ImageCodecException">The headers are not those of a supported JPEG, or exceed the decode limits.</exception>

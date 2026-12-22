@@ -164,6 +164,12 @@ internal static class ImageIO
         return CheckBuffer(stride * height, limits, format, "pixel buffer");
     }
 
+    /// <summary>How many bytes are inflated between two checks of the cancellation token.</summary>
+    private const int InflateChunk = 1024 * 1024;
+
+    /// <summary>How many bytes are compressed between two checks of the cancellation token.</summary>
+    private const int DeflateChunk = 256 * 1024;
+
     /// <summary>
     /// Inflates a zlib stream into exactly <paramref name="output"/>.Length bytes and verifies that the stream
     /// ends there: no further decompressed bytes may follow, and the trailing Adler-32 checksum (the last four
@@ -174,7 +180,9 @@ internal static class ImageIO
     /// costs no more than the buffer itself.
     /// </remarks>
     /// <exception cref="ImageCodecException">The data is corrupt, truncated, overlong or fails its checksum.</exception>
-    public static void InflateExact(ReadOnlyMemory<byte> compressed, Span<byte> output, string format, string what)
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public static void InflateExact(
+        ReadOnlyMemory<byte> compressed, Span<byte> output, string format, string what, CancellationToken cancellationToken = default)
     {
         if (compressed.Length < 6)
         {
@@ -189,7 +197,8 @@ internal static class ImageIO
             int total = 0;
             while (total < output.Length)
             {
-                int read = inflater.Read(output[total..]);
+                cancellationToken.ThrowIfCancellationRequested();
+                int read = inflater.Read(output.Slice(total, Math.Min(InflateChunk, output.Length - total)));
                 if (read == 0)
                 {
                     throw new ImageCodecException($"{format}: {what} is truncated ({total} of {output.Length} bytes)");
@@ -315,13 +324,20 @@ internal static class ImageIO
         && Color.IccProfile.IsStructurallyValid(image.IccProfile, out Color.IccColorSpace colorSpace)
         && colorSpace == (grayChannels ? Color.IccColorSpace.Gray : Color.IccColorSpace.Rgb);
 
-    /// <summary>Compresses <paramref name="data"/> as a zlib stream.</summary>
-    public static byte[] ZlibCompress(ReadOnlySpan<byte> data)
+    /// <summary>Compresses <paramref name="data"/> as a zlib stream, checking for cancellation between chunks.</summary>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public static byte[] ZlibCompress(ReadOnlySpan<byte> data, CancellationToken cancellationToken = default)
     {
         using var output = new MemoryStream();
         using (var zlib = new ZLibStream(output, CompressionLevel.Optimal, leaveOpen: true))
         {
-            zlib.Write(data);
+            while (!data.IsEmpty)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                int length = Math.Min(DeflateChunk, data.Length);
+                zlib.Write(data[..length]);
+                data = data[length..];
+            }
         }
 
         return output.ToArray();
