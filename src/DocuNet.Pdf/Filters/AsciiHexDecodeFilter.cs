@@ -14,6 +14,9 @@ public sealed class AsciiHexDecodeFilter : IPdfStreamFilter
 {
     private const string FilterName = "ASCIIHexDecode";
 
+    /// <summary>Input bytes between cancellation checks: whitespace produces no output, whose metering checks as well.</summary>
+    private const int CancellationCheckInterval = 4096;
+
     /// <inheritdoc />
     public string Name => FilterName;
 
@@ -26,14 +29,18 @@ public sealed class AsciiHexDecodeFilter : IPdfStreamFilter
     {
         ReadOnlySpan<byte> span = input.Span;
 
-        // The output is at most half the input, so cap the buffer size safely without overflowing int.MaxValue.
-        var output = new byte[(int)Math.Min((span.Length + 1L) / 2, context.MaxDecodedBytes)];
-        int count = 0;
+        var output = new PdfOutputBuffer(context, FilterName, (span.Length + 1L) / 2);
         int high = -1;
         bool sawEod = false;
 
-        foreach (byte b in span)
+        for (int i = 0; i < span.Length; i++)
         {
+            if (i % CancellationCheckInterval == 0)
+            {
+                context.Meter?.CancellationToken.ThrowIfCancellationRequested();
+            }
+
+            byte b = span[i];
             if (b == (byte)'>')
             {
                 sawEod = true;
@@ -56,8 +63,7 @@ public sealed class AsciiHexDecodeFilter : IPdfStreamFilter
             }
             else
             {
-                context.EnsureWithinBudget(count + 1L, FilterName);
-                output[count++] = (byte)((high << 4) | nibble);
+                output.Add((byte)((high << 4) | nibble));
                 high = -1;
             }
         }
@@ -69,10 +75,9 @@ public sealed class AsciiHexDecodeFilter : IPdfStreamFilter
 
         if (high >= 0)
         {
-            context.EnsureWithinBudget(count + 1L, FilterName);
-            output[count++] = (byte)(high << 4);
+            output.Add((byte)(high << 4));
         }
 
-        return output.AsSpan(0, count).ToArray();
+        return output.ToArray();
     }
 }

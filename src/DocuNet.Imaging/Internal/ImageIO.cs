@@ -359,7 +359,7 @@ internal static class ImageIO
     }
 
     /// <summary>Returns the first page of a document as a raster, for single-image encoders.</summary>
-    public static RasterImage RenderFirstPage(Document document, double dpi, string format)
+    public static RasterImage RenderFirstPage(Document document, double dpi, string format, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(document);
         if (document.PageCount == 0)
@@ -367,7 +367,7 @@ internal static class ImageIO
             throw new ArgumentException($"{format}: the document has no pages to encode", nameof(document));
         }
 
-        return document.Pages[0].RenderToRaster(dpi);
+        return document.Pages[0].RenderToRaster(dpi, cancellationToken);
     }
 
     /// <summary>

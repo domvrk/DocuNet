@@ -33,6 +33,9 @@ internal sealed class PdfColorSpace
     private const int MaxComponents = 32;
     private const int MaxLookupBytes = 256 * MaxComponents;
 
+    /// <summary>Work charged to the render budget per resolved (or nested) color space.</summary>
+    private const long ResolveWork = 256;
+
     private readonly Kind _kind;
     private readonly PdfColorSpace? _base;
     private readonly byte[]? _lookup;
@@ -159,26 +162,28 @@ internal sealed class PdfColorSpace
     /// Returns the sRGB transform of an <c>ICCBased</c> profile stream (or null when the profile is unsupported); when
     /// omitted, <c>ICCBased</c> spaces use their device fallback.
     /// </param>
+    /// <param name="budget">The render budget charged for the resolution, if any.</param>
     public static PdfColorSpace? Resolve(
-        PdfObject? value, PdfDictionary resources, PdfDocument document, Func<PdfStream, IccTransform?>? icc = null) =>
-        Resolve(value, resources, document, icc, 0);
+        PdfObject? value, PdfDictionary resources, PdfDocument document, Func<PdfStream, IccTransform?>? icc = null, RenderBudget? budget = null) =>
+        Resolve(value, resources, document, icc, budget, 0);
 
-    private static PdfColorSpace? Resolve(PdfObject? value, PdfDictionary resources, PdfDocument document, Func<PdfStream, IccTransform?>? icc, int depth)
+    private static PdfColorSpace? Resolve(PdfObject? value, PdfDictionary resources, PdfDocument document, Func<PdfStream, IccTransform?>? icc, RenderBudget? budget, int depth)
     {
         if (depth > MaxDepth)
         {
             return null;
         }
 
+        budget?.AddWork(ResolveWork);
         switch (document.Resolve(value))
         {
             case PdfName name:
                 return FromName(name.Value)
                     ?? (resources.TryGetDictionary("ColorSpace", out PdfDictionary named, document) && named.Get(name.Value) is { } entry
-                        ? Resolve(entry, resources, document, icc, depth + 1)
+                        ? Resolve(entry, resources, document, icc, budget, depth + 1)
                         : null);
             case PdfArray { Count: > 0 } array when array.TryGetName(0, out PdfName family, document):
-                return FromArray(array, family.Value, resources, document, icc, depth);
+                return FromArray(array, family.Value, resources, document, icc, budget, depth);
             default:
                 return null;
         }
@@ -193,7 +198,7 @@ internal sealed class PdfColorSpace
         _ => null,
     };
 
-    private static PdfColorSpace? FromArray(PdfArray array, string family, PdfDictionary resources, PdfDocument document, Func<PdfStream, IccTransform?>? icc, int depth)
+    private static PdfColorSpace? FromArray(PdfArray array, string family, PdfDictionary resources, PdfDocument document, Func<PdfStream, IccTransform?>? icc, RenderBudget? budget, int depth)
     {
         switch (family)
         {
@@ -203,22 +208,22 @@ internal sealed class PdfColorSpace
                     return null;
                 }
 
-                return FromIccBased(profile, resources, document, icc, depth);
+                return FromIccBased(profile, resources, document, icc, budget, depth);
             case "Indexed" or "I":
-                return ParseIndexed(array, resources, document, icc, depth);
+                return ParseIndexed(array, resources, document, icc, budget, depth);
             case "Separation":
-                return ParseTint(array, components: 1, alternateIndex: 2, resources, document, icc, depth);
+                return ParseTint(array, components: 1, alternateIndex: 2, resources, document, icc, budget, depth);
             case "DeviceN":
                 int count = array.TryGetArray(1, out PdfArray names, document) ? names.Count : 0;
-                return count is > 0 and <= MaxComponents ? ParseTint(array, count, alternateIndex: 2, resources, document, icc, depth) : null;
+                return count is > 0 and <= MaxComponents ? ParseTint(array, count, alternateIndex: 2, resources, document, icc, budget, depth) : null;
             case "Lab":
                 PdfDictionary lab = array.TryGetDictionary(1, out PdfDictionary labDictionary, document) ? labDictionary : PdfDictionary.Empty;
-                double[] white = lab.TryGetArray("WhitePoint", out PdfArray wp, document) && wp.TryGetNumbers(out double[] values, document)
-                    && values.Length == 3 && values.All(v => double.IsFinite(v) && v > 0)
+                double[] white = lab.TryGetArray("WhitePoint", out PdfArray wp, document) && wp.Count == 3
+                    && wp.TryGetNumbers(out double[] values, document) && values.All(v => double.IsFinite(v) && v > 0)
                     ? values
                     : [0.9505, 1.0, 1.089];
-                double[] range = lab.TryGetArray("Range", out PdfArray r, document) && r.TryGetNumbers(out double[] bounds, document)
-                    && bounds.Length == 4 && bounds.All(double.IsFinite) && bounds[0] <= bounds[1] && bounds[2] <= bounds[3]
+                double[] range = lab.TryGetArray("Range", out PdfArray r, document) && r.Count == 4
+                    && r.TryGetNumbers(out double[] bounds, document) && bounds.All(double.IsFinite) && bounds[0] <= bounds[1] && bounds[2] <= bounds[3]
                     ? bounds
                     : [-100, 100, -100, 100];
                 return new PdfColorSpace(white, range);
@@ -236,7 +241,7 @@ internal sealed class PdfColorSpace
     /// else the default device space for <c>/N</c> (<c>/DeviceGray</c>, <c>/DeviceRGB</c>, <c>/DeviceCMYK</c>).
     /// </summary>
     private static PdfColorSpace? FromIccBased(
-        PdfStream profile, PdfDictionary resources, PdfDocument document, Func<PdfStream, IccTransform?>? icc, int depth)
+        PdfStream profile, PdfDictionary resources, PdfDocument document, Func<PdfStream, IccTransform?>? icc, RenderBudget? budget, int depth)
     {
         bool hasN = profile.Dictionary.TryGetInt("N", out int n, document);
         PdfColorSpace? device = !hasN ? null : n switch { 1 => DeviceGray, 3 => DeviceRgb, 4 => DeviceCmyk, _ => null };
@@ -246,7 +251,7 @@ internal sealed class PdfColorSpace
         }
 
         PdfColorSpace? alternate = profile.Dictionary.Get("Alternate", document) is { } value and not PdfNull
-            ? Resolve(value, resources, document, icc, depth + 1)
+            ? Resolve(value, resources, document, icc, budget, depth + 1)
             : null;
         if (alternate is not null && alternate._kind is Kind.Pattern or Kind.Indexed)
         {
@@ -261,34 +266,36 @@ internal sealed class PdfColorSpace
         return alternate is not null && alternate.Components == n ? alternate : device;
     }
 
-    private static PdfColorSpace? ParseIndexed(PdfArray array, PdfDictionary resources, PdfDocument document, Func<PdfStream, IccTransform?>? icc, int depth)
+    private static PdfColorSpace? ParseIndexed(PdfArray array, PdfDictionary resources, PdfDocument document, Func<PdfStream, IccTransform?>? icc, RenderBudget? budget, int depth)
     {
         if (array.Count < 4 || !array.TryGetInt(2, out int hival, document) || hival is < 0 or > 255)
         {
             return null;
         }
 
-        PdfColorSpace? baseSpace = Resolve(array[1], resources, document, icc, depth + 1);
+        PdfColorSpace? baseSpace = Resolve(array[1], resources, document, icc, budget, depth + 1);
         if (baseSpace is null || baseSpace._kind is Kind.Indexed or Kind.Pattern)
         {
             return null;
         }
 
+        int required = (hival + 1) * baseSpace.Components;
         byte[]? lookup = array.Get(3, document) switch
         {
-            PdfString text => text.Bytes.ToArray(),
-            PdfStream stream => DecodeLookup(stream, document),
+            PdfString text => text.Bytes[..Math.Min(text.Bytes.Length, required)].ToArray(), // longer tables are allowed, not kept
+            PdfStream stream => DecodeLookup(stream, document, budget),
             _ => null,
         };
 
-        return lookup is not null && lookup.Length >= (hival + 1) * baseSpace.Components ? new PdfColorSpace(baseSpace, hival, lookup) : null;
+        return lookup is not null && lookup.Length >= required ? new PdfColorSpace(baseSpace, hival, lookup) : null;
     }
 
-    private static byte[]? DecodeLookup(PdfStream stream, PdfDocument document)
+    private static byte[]? DecodeLookup(PdfStream stream, PdfDocument document, RenderBudget? budget)
     {
+        budget?.AddWork(stream.RawData.Length);
         try
         {
-            return document.DecodeStreamDetailed(stream, MaxLookupBytes).Data;
+            return document.DecodeStreamDetailed(stream, MaxLookupBytes, budget?.CancellationToken ?? CancellationToken.None).Data;
         }
         catch (PdfFilterException ex) when (!ex.IsLimitExceeded)
         {
@@ -296,14 +303,14 @@ internal sealed class PdfColorSpace
         }
     }
 
-    private static PdfColorSpace? ParseTint(PdfArray array, int components, int alternateIndex, PdfDictionary resources, PdfDocument document, Func<PdfStream, IccTransform?>? icc, int depth)
+    private static PdfColorSpace? ParseTint(PdfArray array, int components, int alternateIndex, PdfDictionary resources, PdfDocument document, Func<PdfStream, IccTransform?>? icc, RenderBudget? budget, int depth)
     {
         if (array.Count <= alternateIndex)
         {
             return null;
         }
 
-        PdfColorSpace alternate = Resolve(array[alternateIndex], resources, document, icc, depth + 1) ?? DeviceGray;
+        PdfColorSpace alternate = Resolve(array[alternateIndex], resources, document, icc, budget, depth + 1) ?? DeviceGray;
         if (alternate._kind is Kind.Pattern or Kind.Indexed or Kind.Tint)
         {
             alternate = DeviceGray;
@@ -315,16 +322,39 @@ internal sealed class PdfColorSpace
         if (components == 1 && array.Get(alternateIndex + 1, document) is PdfDictionary function
             && function.TryGetInt("FunctionType", out int type, document) && type == 2)
         {
-            c0 = function.TryGetArray("C0", out PdfArray a0, document) && a0.TryGetNumbers(out double[] v0, document) ? v0 : [0.0];
-            c1 = function.TryGetArray("C1", out PdfArray a1, document) && a1.TryGetNumbers(out double[] v1, document) ? v1 : [1.0];
+            c0 = ReadTintColor(function, "C0", 0.0, alternate.Components, document);
+            c1 = ReadTintColor(function, "C1", 1.0, alternate.Components, document);
             exponent = function.TryGetNumber("N", out double nValue, document) && double.IsFinite(nValue) ? nValue : 1;
-            if (c0.Length != alternate.Components || c1.Length != alternate.Components)
+            if (c0 is null || c1 is null)
             {
                 c0 = c1 = null;
             }
         }
 
         return new PdfColorSpace(components, alternate, c0, c1, exponent);
+    }
+
+    /// <summary>
+    /// The <c>/C0</c> or <c>/C1</c> of an exponential function: <paramref name="components"/> numbers, one default value
+    /// when it is absent or malformed, or null when the count is wrong (checked before any number is read).
+    /// </summary>
+    private static double[]? ReadTintColor(PdfDictionary function, string key, double defaultValue, int components, PdfDocument document)
+    {
+        double[] values = [defaultValue];
+        if (function.TryGetArray(key, out PdfArray array, document))
+        {
+            if (array.Count != components)
+            {
+                return null;
+            }
+
+            if (array.TryGetNumbers(out double[] numbers, document))
+            {
+                values = numbers;
+            }
+        }
+
+        return values.Length == components ? values : null;
     }
 
     private RgbColor IndexedToRgb(double index)

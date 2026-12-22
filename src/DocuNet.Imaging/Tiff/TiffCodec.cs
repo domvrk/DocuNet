@@ -75,7 +75,7 @@ public sealed class TiffCodec : IFormatCodec
     /// The header, the IFD chain and the structure of every requested page are validated (and the pixel budgets
     /// charged) here; each page's strips are read and decompressed only when the page is rendered, so a conversion
     /// holds one page's pixels at a time. Corrupt compressed strip data is therefore reported by
-    /// <see cref="DocumentPage.RenderToRaster"/>, not by this method.
+    /// <see cref="DocumentPage.RenderToRaster(double)"/>, not by this method.
     /// </para>
     /// <para>
     /// A seekable <paramref name="input"/> is read in place, starting at its current position: it must stay open

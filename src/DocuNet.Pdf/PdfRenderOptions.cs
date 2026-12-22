@@ -28,7 +28,8 @@ public sealed record PdfRenderOptions
 /// <summary>A rendered page and the problems recovered from while rendering it.</summary>
 /// <param name="Image">The rendered page.</param>
 /// <param name="Warnings">
-/// One concise message per damaged element that was skipped or repaired (empty for an intact page, and in strict mode
-/// for elements that are skipped silently). At most <see cref="PdfRenderOptions.MaxWarnings"/> entries.
+/// One concise message per damaged element that was skipped or repaired, and per kind of unsupported content that was
+/// not drawn as intended (empty for an intact, fully supported page, and in strict mode for damaged elements that are
+/// skipped silently). At most <see cref="PdfRenderOptions.MaxWarnings"/> entries.
 /// </param>
 public sealed record PdfRenderResult(RasterImage Image, IReadOnlyList<string> Warnings);

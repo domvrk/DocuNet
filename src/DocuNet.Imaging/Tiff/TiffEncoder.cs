@@ -114,7 +114,7 @@ internal sealed class TiffEncoder
 
             // Out of line (no raster reference survives into this state machine), then written while only the page's
             // encoded bytes are alive.
-            encoder.EncodePage(document, i, pageCount, dpi);
+            encoder.EncodePage(document, i, pageCount, dpi, cancellationToken);
             await encoder.DrainAsync(cancellationToken).ConfigureAwait(false);
         }
 
@@ -182,9 +182,9 @@ internal sealed class TiffEncoder
     /// caller's frame while the next page is rendered.
     /// </summary>
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-    private void EncodePage(Document document, int pageIndex, int pageCount, double dpi)
+    private void EncodePage(Document document, int pageIndex, int pageCount, double dpi, CancellationToken cancellationToken = default)
     {
-        RasterImage image = document.Pages[pageIndex].RenderToRaster(dpi);
+        RasterImage image = document.Pages[pageIndex].RenderToRaster(dpi, cancellationToken);
         var strips = new List<byte[]>();
         List<IfdEntry> entries = BuildPage(image, pageIndex, pageCount, strips);
         WritePage(entries, strips, isLastPage: pageIndex == pageCount - 1);

@@ -34,6 +34,12 @@ namespace DocuNet.Pdf;
 ///   <item>The <c>/Decode</c> array (e.g. <c>[1 0]</c> inverts a grayscale image) and <c>/ImageMask</c> stencils.</item>
 ///   <item>An <c>/SMask</c> soft mask, which turns the result into <see cref="PixelFormat.Rgba32"/>.</item>
 ///   <item>
+///     A <c>/Mask</c> (when there is no <c>/SMask</c>), which also gives <see cref="PixelFormat.Rgba32"/>: a color key
+///     array makes the pixels whose samples all lie in its ranges transparent, and an explicit <c>/ImageMask</c> stream
+///     those it masks out. An explicit mask with more samples than the image keeps its detail: the result then has the
+///     larger width and height of the two.
+///   </item>
+///   <item>
 ///     The ICC profile of an <c>/ICCBased</c> image (or <c>/Indexed</c> image over an <c>/ICCBased</c> base), or else the
 ///     <c>APP2</c> profile of a <c>/DCTDecode</c> image, is attached to the result (<see cref="RasterImage.HasIccProfile"/>)
 ///     when it is structurally valid and matches the <em>source</em> color space and <c>/N</c>. A gray image expanded to
@@ -45,7 +51,7 @@ namespace DocuNet.Pdf;
 /// </list>
 /// <para>Output formats: 1-bit gray images and stencil masks give <c>Mono1</c> (1 = white / unpainted),
 /// other gray images <c>Gray8</c>, color images <c>Rgb24</c> (16-bit samples keep their high byte), and images
-/// with a soft mask <c>Rgba32</c>.</para>
+/// with a soft mask, explicit mask or color key <c>Rgba32</c>.</para>
 /// <para>
 /// Every size is validated against <see cref="ImageDecodeLimits"/> before anything is allocated. Malformed or
 /// unsupported images raise <see cref="PdfParseException"/>; images over the limits (and corrupt JPEG data) raise
@@ -73,7 +79,7 @@ public static class PdfImageExtractor
     /// Decodes <paramref name="image"/>; in lenient mode (<paramref name="warnings"/>) damaged data is repaired where
     /// possible and each repair is recorded: truncated JPEG or fax data keeps the part decoded before the damage,
     /// short sample data is zero-padded, a missing fax <c>/Columns</c> defaults to <c>/Width</c>, and a broken
-    /// <c>/SMask</c> or <c>/Matte</c> is dropped. Limits are enforced in every mode.
+    /// <c>/SMask</c>, <c>/Matte</c> or <c>/Mask</c> is dropped. Limits are enforced in every mode.
     /// </summary>
     internal static RasterImage DecodeImage(PdfImageXObject image, ImageDecodeLimits limits, PdfWarnings warnings) =>
         DecodeImage(image, limits, warnings, new PdfIccProfileCache(image.Document, limits));
@@ -169,7 +175,18 @@ public static class PdfImageExtractor
             }
         }
 
-        RasterImage result = DecodeBase(image, limits, mask, alpha, warnings, iccProfiles, out ColorSpaceInfo colorSpace, out bool matteHandledInParentSpace);
+        // An /SMask overrides /Mask (§11.6.5.3); a stencil has neither.
+        PdfObject? maskEntry = allowSoftMask && !image.IsImageMask && image.Stream.Dictionary.Get("SMask", document) is not PdfStream
+            ? image.Stream.Dictionary.Get("Mask", document)
+            : null;
+        if (maskEntry is not (null or PdfNull or PdfArray or PdfStream))
+        {
+            RejectMask($"Image /{image.Name}: /Mask must be an array or a stream, found {maskEntry}", warnings);
+        }
+
+        ColorKey? colorKey = maskEntry is PdfArray ranges ? new ColorKey(ranges, image, limits, warnings) : null;
+
+        RasterImage result = DecodeBase(image, limits, mask, alpha, colorKey, warnings, iccProfiles, out ColorSpaceInfo colorSpace, out bool matteHandledInParentSpace);
 
         // The profile describes the source samples, so it is chosen (and validated) before the soft mask expands them.
         (byte[]? profile, IccColorSpace profileSpace) = SourceProfile(image, colorSpace, result, iccProfiles);
@@ -191,8 +208,17 @@ public static class PdfImageExtractor
             if (applyMask)
             {
                 // /Matte is undone in the source color space; a gray profile is then applied to the expanded channels.
-                result = ApplySoftMask(result, alpha, matte, limits, image.Name);
+                result = ApplySoftMask(result, alpha, matte, limits, image.Name, warnings.CancellationToken);
             }
+        }
+
+        if (colorKey?.Alpha is { } keyed)
+        {
+            result = ApplySoftMask(result, keyed, matte: null, limits, image.Name, warnings.CancellationToken);
+        }
+        else if (maskEntry is PdfStream explicitMask)
+        {
+            result = ApplyExplicitMask(result, image, explicitMask, limits, warnings, iccProfiles);
         }
 
         return IccColorConverter.AttachSourceProfile(result, profile, profileSpace);
@@ -227,12 +253,25 @@ public static class PdfImageExtractor
         return (null, IccColorSpace.Unknown);
     }
 
+    /// <summary>Reports a malformed <c>/Mask</c>, which lenient mode ignores.</summary>
+    /// <exception cref="PdfParseException">Strict mode.</exception>
+    private static void RejectMask(string message, PdfWarnings warnings)
+    {
+        if (!warnings.Lenient)
+        {
+            throw new PdfParseException(message);
+        }
+
+        warnings.Add(message + "; it was ignored");
+    }
+
     /// <summary>Decodes the image's own samples (no soft mask applied yet).</summary>
     private static RasterImage DecodeBase(
         PdfImageXObject image,
         ImageDecodeLimits limits,
         PdfImageXObject? mask,
         RasterImage? alpha,
+        ColorKey? colorKey,
         PdfWarnings warnings,
         PdfIccProfileCache iccProfiles,
         out ColorSpaceInfo colorSpace,
@@ -241,8 +280,8 @@ public static class PdfImageExtractor
         matteHandledInParentSpace = false;
         return image.ImageCodecFilter switch
         {
-            null or "CCITTFaxDecode" => DecodeSamples(image, limits, mask, alpha, warnings, iccProfiles, out colorSpace, out matteHandledInParentSpace),
-            "DCTDecode" => DecodeJpeg(image, limits, mask, alpha, warnings, iccProfiles, out colorSpace, out matteHandledInParentSpace),
+            null or "CCITTFaxDecode" => DecodeSamples(image, limits, mask, alpha, colorKey, warnings, iccProfiles, out colorSpace, out matteHandledInParentSpace),
+            "DCTDecode" => DecodeJpeg(image, limits, mask, alpha, colorKey, warnings, iccProfiles, out colorSpace, out matteHandledInParentSpace),
             string codec => throw new PdfParseException($"Image /{image.Name} uses the unsupported image codec /{codec}"),
         };
     }
@@ -316,6 +355,7 @@ public static class PdfImageExtractor
         ImageDecodeLimits limits,
         PdfImageXObject? mask,
         RasterImage? alpha,
+        ColorKey? colorKey,
         PdfWarnings warnings,
         PdfIccProfileCache iccProfiles,
         out ColorSpaceInfo colorSpace,
@@ -345,7 +385,7 @@ public static class PdfImageExtractor
         long expected = (long)image.Width * image.Height * declared;
         long dctCap = (2 * expected) + (1L << 20) + limits.MaxIccProfileBytes;
         long budget = Math.Min(limits.MaxInputBytes, Math.Min(limits.MaxPixelBufferBytes + limits.MaxIccProfileBytes, dctCap));
-        byte[] jpeg = DecodeStreamData(image, budget).Data;
+        byte[] jpeg = DecodeStreamData(image, budget, warnings.CancellationToken).Data;
         if (jpeg.Length > limits.MaxInputBytes)
         {
             throw ImageCodecException.LimitExceeded($"PDF: image /{image.Name} JPEG data of {jpeg.Length} bytes exceeds the {limits.MaxInputBytes} byte limit");
@@ -390,8 +430,12 @@ public static class PdfImageExtractor
         {
             // CMYK samples go through /Decode, /Matte and the conversion to RGB like those of any other CMYK image.
             var layout = new SampleLayout(result.Width, result.Height, components, BitsPerComponent: 8, RowBytes: result.Width * components);
+            colorKey?.Build(result.CmykSamples!, layout);
             return DecodeCmyk(image, result.CmykSamples!, layout, colorSpace, limits, mask, alpha, warnings, out matteHandledInParentSpace);
         }
+
+        colorKey?.Build(
+            decoded.ReadOnlyData, new SampleLayout(result.Width, result.Height, components, BitsPerComponent: 8, RowBytes: decoded.Stride));
 
         // The JPEG's own ICC profile (if any) is kept for the caller, which uses it only when the PDF color space has
         // no /ICCBased profile of its own. `decoded` is freshly allocated and owned exclusively here, so no copy is needed.
@@ -431,6 +475,7 @@ public static class PdfImageExtractor
         ImageDecodeLimits limits,
         PdfImageXObject? mask,
         RasterImage? alpha,
+        ColorKey? colorKey,
         PdfWarnings warnings,
         PdfIccProfileCache iccProfiles,
         out ColorSpaceInfo colorSpace,
@@ -468,7 +513,7 @@ public static class PdfImageExtractor
             }
 
             long decodeBudget = Math.Min(limits.MaxPixelBufferBytes, expected + height + Math.Max(4096, expected / 16));
-            samples = DecodeStreamData(image, decodeBudget).Data;
+            samples = DecodeStreamData(image, decodeBudget, warnings.CancellationToken).Data;
         }
         else
         {
@@ -497,6 +542,7 @@ public static class PdfImageExtractor
         }
 
         var layout = new SampleLayout(width, height, components, bpc, (int)rowBytes);
+        colorKey?.Build(samples, layout);
 
         if (image.IsImageMask)
         {
@@ -511,12 +557,12 @@ public static class PdfImageExtractor
 
         if (colorSpace.Model == ColorModel.Indexed)
         {
-            return DecodeIndexed(image, samples, layout, colorSpace, limits);
+            return DecodeIndexed(image, samples, layout, colorSpace, limits, warnings.CancellationToken);
         }
 
         return colorSpace.Model == ColorModel.Cmyk
             ? DecodeCmyk(image, samples, layout, colorSpace, limits, mask, alpha, warnings, out matteHandledInParentSpace)
-            : DecodeDirect(image, samples, layout, colorSpace, limits);
+            : DecodeDirect(image, samples, layout, colorSpace, limits, warnings.CancellationToken);
     }
 
     /// <summary>Converts CMYK samples to RGB, undoing the soft mask's <c>/Matte</c> (if any) in CMYK space.</summary>
@@ -557,7 +603,7 @@ public static class PdfImageExtractor
             }
         }
 
-        return DecodeDirect(image, samples, layout, colorSpace, limits, cmykMatte, cmykAlpha);
+        return DecodeDirect(image, samples, layout, colorSpace, limits, warnings.CancellationToken, cmykMatte, cmykAlpha);
     }
 
     /// <summary>
@@ -583,7 +629,7 @@ public static class PdfImageExtractor
         }
 
         CheckBuffer(CcittGroup4.ScratchBytes(image.Width), limits, image.Name, "CCITT change-position buffers");
-        PdfDecodedStream encoded = DecodeStreamData(image, Math.Min(limits.MaxInputBytes, limits.MaxPixelBufferBytes));
+        PdfDecodedStream encoded = DecodeStreamData(image, Math.Min(limits.MaxInputBytes, limits.MaxPixelBufferBytes), warnings.CancellationToken);
         if (encoded.RemainingFilters.Count != 1)
         {
             throw new PdfParseException($"Image /{image.Name}: no filter may follow /CCITTFaxDecode");
@@ -752,6 +798,7 @@ public static class PdfImageExtractor
         SampleLayout layout,
         ColorSpaceInfo colorSpace,
         ImageDecodeLimits limits,
+        CancellationToken cancellationToken,
         byte[]? cmykMatte = null,
         RasterImage? cmykAlpha = null)
     {
@@ -766,6 +813,7 @@ public static class PdfImageExtractor
         int o = 0;
         for (int y = 0; y < layout.Height; y++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             ReadOnlySpan<byte> row = samples.AsSpan(y * layout.RowBytes, layout.RowBytes);
             ReadOnlySpan<byte> alphaRow = cmykAlpha is not null ? cmykAlpha.GetReadOnlyRowSpan(y) : default;
             for (int x = 0; x < layout.Width; x++)
@@ -793,7 +841,8 @@ public static class PdfImageExtractor
         byte[] samples,
         SampleLayout layout,
         ColorSpaceInfo colorSpace,
-        ImageDecodeLimits limits)
+        ImageDecodeLimits limits,
+        CancellationToken cancellationToken)
     {
         int bpc = layout.BitsPerComponent;
         int maxSample = (1 << bpc) - 1;
@@ -823,6 +872,7 @@ public static class PdfImageExtractor
         int o = 0;
         for (int y = 0; y < layout.Height; y++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             ReadOnlySpan<byte> row = samples.AsSpan(y * layout.RowBytes, layout.RowBytes);
             for (int x = 0; x < layout.Width; x++)
             {
@@ -877,7 +927,8 @@ public static class PdfImageExtractor
         return new RasterImage(layout.Width, layout.Height, PixelFormat.Mono1, output);
     }
 
-    private static RasterImage ApplySoftMask(RasterImage color, RasterImage alpha, byte[]? matte, ImageDecodeLimits limits, string name)
+    private static RasterImage ApplySoftMask(
+        RasterImage color, RasterImage alpha, byte[]? matte, ImageDecodeLimits limits, string name, CancellationToken cancellationToken)
     {
         if (alpha.Format != PixelFormat.Gray8)
         {
@@ -892,6 +943,7 @@ public static class PdfImageExtractor
         // The soft mask may have its own resolution; sample it nearest-neighbour onto the image grid (§11.6.5.3).
         for (int y = 0; y < color.Height; y++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             int maskY = (int)((long)y * gray.Height / color.Height);
             ReadOnlySpan<byte> maskRow = gray.GetReadOnlyRowSpan(maskY);
             int rowOffset = y * rgba.Stride;
@@ -910,6 +962,59 @@ public static class PdfImageExtractor
 
         return rgba;
     }
+
+    /// <summary>
+    /// Applies an explicit <c>/Mask</c> image (§8.9.6.3): image pixels under a masked-out stencil sample become
+    /// transparent. The two may differ in resolution; the result takes the larger size in each direction, so a
+    /// high-resolution mask over a low-resolution (even 1 × 1) image keeps its detail.
+    /// </summary>
+    private static RasterImage ApplyExplicitMask(
+        RasterImage color, PdfImageXObject image, PdfStream maskStream, ImageDecodeLimits limits, PdfWarnings warnings, PdfIccProfileCache iccProfiles)
+    {
+        RasterImage stencil;
+        try
+        {
+            var mask = new PdfImageXObject(image.Document, image.Name + "/Mask", maskStream);
+            if (!mask.IsImageMask)
+            {
+                throw new PdfParseException($"Image /{mask.Name} must be an /ImageMask stencil");
+            }
+
+            stencil = Decode(mask, limits, allowSoftMask: false, warnings, iccProfiles);
+        }
+        catch (Exception ex) when (warnings.Lenient && IsCorruptData(ex))
+        {
+            warnings.Add($"Image /{image.Name}: the broken /Mask was ignored ({ex.Message})");
+            return color;
+        }
+
+        int width = Math.Max(color.Width, stencil.Width);
+        int height = Math.Max(color.Height, stencil.Height);
+        byte[] output = new byte[CheckPixelBuffer(width, height, PixelFormat.Rgba32, limits, image.Name)];
+        CheckPixelBuffer(color.Width, color.Height, PixelFormat.Rgba32, limits, image.Name);
+        RasterImage source = color.Format == PixelFormat.Rgba32 ? color : color.ConvertTo(PixelFormat.Rgba32);
+        for (int y = 0; y < height; y++)
+        {
+            warnings.CancellationToken.ThrowIfCancellationRequested();
+            ReadOnlySpan<byte> colorRow = source.GetReadOnlyRowSpan(NearestSample(y, source.Height, height));
+            ReadOnlySpan<byte> stencilRow = stencil.GetReadOnlyRowSpan(NearestSample(y, stencil.Height, height)); // Mono1: 0 paints
+            Span<byte> row = output.AsSpan(y * width * 4, width * 4);
+            for (int x = 0; x < width; x++)
+            {
+                colorRow.Slice(NearestSample(x, source.Width, width) * 4, 4).CopyTo(row.Slice(x * 4, 4));
+                int s = NearestSample(x, stencil.Width, width);
+                if ((stencilRow[s >> 3] & (0x80 >> (s & 7))) != 0)
+                {
+                    row[(x * 4) + 3] = 0;
+                }
+            }
+        }
+
+        return new RasterImage(width, height, PixelFormat.Rgba32, output, color.DpiX, color.DpiY);
+    }
+
+    /// <summary>The sample, of <paramref name="sourceSize"/>, under the centre of pixel <paramref name="index"/> of <paramref name="size"/>.</summary>
+    private static int NearestSample(int index, int sourceSize, int size) => (int)(((2L * index) + 1) * sourceSize / (2L * size));
 
     /// <summary>
     /// Undoes <c>/Matte</c> pre-blending (§11.6.5.3): the stored color is <c>c = m + α(c' − m)</c>, so the straight
@@ -1200,11 +1305,11 @@ public static class PdfImageExtractor
         }
     }
 
-    private static PdfDecodedStream DecodeStreamData(PdfImageXObject image, long maxDecodedBytes)
+    private static PdfDecodedStream DecodeStreamData(PdfImageXObject image, long maxDecodedBytes, CancellationToken cancellationToken)
     {
         try
         {
-            return image.Decode((int)Math.Clamp(maxDecodedBytes, 1, Array.MaxLength));
+            return image.Decode((int)Math.Clamp(maxDecodedBytes, 1, Array.MaxLength), cancellationToken);
         }
         catch (PdfFilterException ex) when (ex.IsLimitExceeded)
         {
@@ -1230,6 +1335,69 @@ public static class PdfImageExtractor
         }
 
         return (int)bytes;
+    }
+
+    /// <summary>
+    /// A color key <c>/Mask</c> array <c>[min1 max1 ... minN maxN]</c> (§8.9.6.4): pixels whose samples, as stored (before
+    /// <c>/Decode</c> and palette lookup), all lie in their component's range are masked out. A malformed array (a wrong
+    /// count, or bounds that are not integers with <c>0 ≤ min ≤ max ≤ 2^BitsPerComponent − 1</c>) is an error in strict
+    /// mode and ignored in lenient mode.
+    /// </summary>
+    private sealed class ColorKey(PdfArray ranges, PdfImageXObject image, ImageDecodeLimits limits, PdfWarnings warnings)
+    {
+        /// <summary>The opacity of each pixel (0 or 255), once <see cref="Build"/> has run; null when the array was ignored.</summary>
+        public RasterImage? Alpha { get; private set; }
+
+        public void Build(ReadOnlySpan<byte> samples, SampleLayout layout)
+        {
+            if (ranges.Count != 2 * layout.Components || !ranges.TryGetNumbers(out double[] bounds, image.Document))
+            {
+                RejectMask($"Image /{image.Name}: the color key /Mask must hold {2 * layout.Components} numbers", warnings);
+                return;
+            }
+
+            int maxSample = (1 << layout.BitsPerComponent) - 1;
+            for (int i = 0; i < bounds.Length; i += 2)
+            {
+                (double min, double max) = (bounds[i], bounds[i + 1]);
+                if (!(double.IsInteger(min) && double.IsInteger(max) && min >= 0 && min <= max && max <= maxSample))
+                {
+                    RejectMask($"Image /{image.Name}: the color key /Mask range [{min} {max}] is not an ascending pair of integers from 0 to {maxSample}", warnings);
+                    return;
+                }
+            }
+
+            byte[] alpha = new byte[CheckPixelBuffer(layout.Width, layout.Height, PixelFormat.Gray8, limits, image.Name + "/Mask")];
+            for (int y = 0; y < layout.Height; y++)
+            {
+                warnings.CancellationToken.ThrowIfCancellationRequested();
+                ReadOnlySpan<byte> row = samples.Slice(y * layout.RowBytes, layout.RowBytes);
+                Span<byte> output = alpha.AsSpan(y * layout.Width, layout.Width);
+                for (int x = 0; x < layout.Width; x++)
+                {
+                    output[x] = IsKeyed(row, x * layout.Components, layout, bounds) ? (byte)0 : (byte)255;
+                }
+            }
+
+            Alpha = new RasterImage(layout.Width, layout.Height, PixelFormat.Gray8, alpha);
+        }
+
+        private static bool IsKeyed(ReadOnlySpan<byte> row, int first, SampleLayout layout, double[] bounds)
+        {
+            for (int c = 0; c < layout.Components; c++)
+            {
+                int index = first + c;
+                int sample = layout.BitsPerComponent == 16
+                    ? (row[index * 2] << 8) | row[(index * 2) + 1]
+                    : ReadSample(row, index, layout.BitsPerComponent);
+                if (!(sample >= bounds[2 * c] && sample <= bounds[(2 * c) + 1]))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
     }
 
     private readonly record struct SampleLayout(int Width, int Height, int Components, int BitsPerComponent, int RowBytes);

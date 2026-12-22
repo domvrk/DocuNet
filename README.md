@@ -692,6 +692,12 @@ RasterImage srgb = IccColorConverter.ConvertToSrgb(photo);
 - **16-bit images** are decoded at full precision only from PNG (with `PngCodec.PreserveHighBitDepth`); TIFF reads 16-bit samples as 8 bits. ICC conversion of 16-bit images and dithering to `Mono1` work at 8-bit precision.
 - **CCITT uncompressed mode** (TIFF `T4Options`/`T6Options` bit 1) is not supported; the TIFF encoder writes Group 3 as one-dimensional T.4 only (two-dimensional Group 3 is read, and written by `CcittGroup3.Encode`).
 - **PDF text rendering** uses a built-in scalable vector fallback font rather than rasterizing embedded font programs.
+- **PDF rendering** does not support these features; each kind found on a page adds a warning to `PdfPage.RenderWithDiagnostics`:
+  - Shading fills (`sh`) and pattern colors (tiling and shading patterns): what they would paint is left out.
+  - Blend modes (`/ExtGState` `/BM`) other than `/Normal`: painted as `/Normal`.
+  - Soft masks of the graphics state (`/ExtGState` `/SMask`): ignored, so the content is painted unmasked. The `/SMask` and `/Mask` (explicit and color key) of images are supported.
+- **PDF annotations and form fields** are rendered from their normal appearance stream (`/AP` `/N`, for the current `/AS` state) only; one without an appearance stream (e.g. a form relying on `/NeedAppearances`) is not drawn. Annotations flagged `Hidden` or `NoView` and pop-ups are skipped; `NoRotate` is honored on rotated pages, while `NoZoom` is ignored (the appearance scales with the DPI); optional content (layers) is always drawn.
+- **PDF render cancellation** (`PdfPage.Render(…, cancellationToken)`, `ConvertAsync`) takes effect between drawing steps and while decoding streams; decoding a single JPEG or CCITT fax image is not interrupted.
 - **Raster text** (`RasterCanvas.DrawText`) covers printable ASCII in one built-in stroke font; TrueType/OpenType fonts, kerning and shaping are not supported.
 - **Thread safety**: a single `PdfDocument` serializes object loading under an internal lock (open separate instances for parallel rendering), and `OpenStreaming` advances the caller's seekable stream `Position` while open.
 - **`RasterImage(…, byte[] pixelBuffer)`** aliases the caller's array directly without copying.

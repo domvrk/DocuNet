@@ -11,7 +11,7 @@ namespace DocuNet.Core.Documents;
 public sealed class DocumentPage
 {
     private readonly RasterImage? _rasterImage;
-    private readonly Func<double, RasterImage>? _rasterizer;
+    private readonly Func<double, CancellationToken, RasterImage>? _rasterizer;
 
     /// <summary>The clockwise rotation applied to <see cref="_rasterizer"/>'s output (vector pages only).</summary>
     private readonly RotationAngle _pendingRotation;
@@ -54,7 +54,7 @@ public sealed class DocumentPage
         double widthPoints,
         double heightPoints,
         RasterImage? rasterImage,
-        Func<double, RasterImage>? rasterizer,
+        Func<double, CancellationToken, RasterImage>? rasterizer,
         RotationAngle pendingRotation = RotationAngle.None,
         AnimationFrameMetadata? frameMetadata = null,
         ExifOrientation? lazyOrientation = null,
@@ -99,6 +99,17 @@ public sealed class DocumentPage
     public static DocumentPage FromVector(double widthPoints, double heightPoints, Func<double, RasterImage> rasterizer)
     {
         ArgumentNullException.ThrowIfNull(rasterizer);
+        return new DocumentPage(widthPoints, heightPoints, rasterImage: null, (dpi, _) => rasterizer(dpi));
+    }
+
+    /// <summary>
+    /// Like <see cref="FromVector"/>, for a rasterizer that can stop early: it receives the token given to
+    /// <see cref="RenderToRaster(double, CancellationToken)"/>.
+    /// </summary>
+    internal static DocumentPage FromCancellableVector(
+        double widthPoints, double heightPoints, Func<double, CancellationToken, RasterImage> rasterizer)
+    {
+        ArgumentNullException.ThrowIfNull(rasterizer);
         return new DocumentPage(widthPoints, heightPoints, rasterImage: null, rasterizer);
     }
 
@@ -110,7 +121,7 @@ public sealed class DocumentPage
     internal static DocumentPage FromOrientedVector(double widthPoints, double heightPoints, Func<double, RasterImage> rasterizer, ExifOrientation? orientation)
     {
         ArgumentNullException.ThrowIfNull(rasterizer);
-        return new DocumentPage(widthPoints, heightPoints, rasterImage: null, rasterizer, lazyOrientation: orientation, orientationKnown: true);
+        return new DocumentPage(widthPoints, heightPoints, rasterImage: null, (dpi, _) => rasterizer(dpi), lazyOrientation: orientation, orientationKnown: true);
     }
 
     /// <summary>
@@ -129,7 +140,18 @@ public sealed class DocumentPage
     /// </summary>
     /// <param name="dpi">The resolution for vector pages (finite, greater than zero); ignored by raster pages.</param>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="dpi"/> is not a finite number greater than zero.</exception>
-    public RasterImage RenderToRaster(double dpi = 150.0)
+    public RasterImage RenderToRaster(double dpi = 150.0) => RenderToRaster(dpi, CancellationToken.None);
+
+    /// <summary>
+    /// Returns the page as a <see cref="RasterImage"/>, as <see cref="RenderToRaster(double)"/> does, observing
+    /// <paramref name="cancellationToken"/>: PDF pages stop rendering soon after it is cancelled, other pages check it
+    /// before they start.
+    /// </summary>
+    /// <param name="dpi">The resolution for vector pages (finite, greater than zero); ignored by raster pages.</param>
+    /// <param name="cancellationToken">Cancels rendering a vector page.</param>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="dpi"/> is not a finite number greater than zero.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public RasterImage RenderToRaster(double dpi, CancellationToken cancellationToken)
     {
         Guard.ThrowIfNotFinitePositive(dpi);
         if (_rasterImage is not null)
@@ -137,7 +159,8 @@ public sealed class DocumentPage
             return _rasterImage;
         }
 
-        RasterImage rendered = _rasterizer!(dpi);
+        cancellationToken.ThrowIfCancellationRequested();
+        RasterImage rendered = _rasterizer!(dpi, cancellationToken);
         if (_pendingRotation != RotationAngle.None)
         {
             return rendered.Rotate(_pendingRotation);
@@ -197,7 +220,7 @@ public sealed class DocumentPage
     /// allocated image).
     /// </para>
     /// <para>
-    /// A vector (lazily decoded) page stays lazy: nothing is rendered now, and every <see cref="RenderToRaster"/> call
+    /// A vector (lazily decoded) page stays lazy: nothing is rendered now, and every <see cref="RenderToRaster(double)"/> call
     /// renders this page (including any pending rotation) and flips the result. <see cref="WidthPoints"/> and
     /// <see cref="HeightPoints"/> are unchanged. The rasterizer is shared, so whatever it depends on (such as the
     /// decoded document's backing resource) must stay alive while the flipped page is rendered.
@@ -219,7 +242,7 @@ public sealed class DocumentPage
             WidthPoints,
             HeightPoints,
             rasterImage: null,
-            dpi => RenderToRaster(dpi).Flip(mode),
+            (dpi, token) => RenderToRaster(dpi, token).Flip(mode),
             frameMetadata: FrameMetadata,
             lazyOrientation: Reoriented(_lazyOrientation),
             orientationKnown: _orientationKnown);
@@ -235,7 +258,7 @@ public sealed class DocumentPage
     /// image, also when there is nothing to do), whose size in points comes from that image.
     /// </para>
     /// <para>
-    /// A vector (lazily decoded) page stays lazy: every <see cref="RenderToRaster"/> call renders this page (including any
+    /// A vector (lazily decoded) page stays lazy: every <see cref="RenderToRaster(double)"/> call renders this page (including any
     /// pending rotation) and auto-orients the result. When the decoder knows the orientation up front (TIFF pages read
     /// it from their <c>Orientation</c> tag), <see cref="WidthPoints"/> and <see cref="HeightPoints"/> swap for
     /// orientations 5 to 8, and a page that is already upright (orientation 1, or no <c>Orientation</c> tag at all) is
@@ -264,7 +287,7 @@ public sealed class DocumentPage
             swap ? HeightPoints : WidthPoints,
             swap ? WidthPoints : HeightPoints,
             rasterImage: null,
-            dpi => RenderToRaster(dpi).AutoOrient(),
+            (dpi, token) => RenderToRaster(dpi, token).AutoOrient(),
             frameMetadata: FrameMetadata,
             lazyOrientation: Reoriented(_lazyOrientation),
             orientationKnown: _orientationKnown);
@@ -283,7 +306,7 @@ public sealed class DocumentPage
     /// whose <see cref="WidthPoints"/> and <see cref="HeightPoints"/> come from that result.
     /// </para>
     /// <para>
-    /// A vector page stays lazy: nothing is rendered now, and every <see cref="RenderToRaster"/> call renders this page
+    /// A vector page stays lazy: nothing is rendered now, and every <see cref="RenderToRaster(double)"/> call renders this page
     /// (including any pending <see cref="Rotate(RotationAngle)"/>, which is applied first) and then invokes
     /// <paramref name="transform"/> on the result, so a multi-page document is still processed one page at a time.
     /// Rotations and transforms applied afterwards run after this one, in call order. Because the transformed size is
@@ -316,7 +339,7 @@ public sealed class DocumentPage
             WidthPoints,
             HeightPoints,
             rasterImage: null,
-            dpi => ApplyTransform(transform, RenderToRaster(dpi)),
+            (dpi, token) => ApplyTransform(transform, RenderToRaster(dpi, token)),
             frameMetadata: FrameMetadata);
     }
 

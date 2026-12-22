@@ -1,4 +1,5 @@
 using DocuNet.Imaging;
+using DocuNet.Pdf.Filters;
 using DocuNet.Pdf.Objects;
 using DocuNet.Pdf.Parsing;
 
@@ -19,8 +20,12 @@ internal sealed partial class ContentInterpreter
         {
             InlineImage(lexer, parser);
         }
+        else if (op == ContentOperator.ShadingFill)
+        {
+            _context.Warnings.Add("Shading fills (sh) are not supported: the shading was not painted");
+        }
 
-        // Everything else (shadings, marked content, compatibility sections, Type 3 metrics, ...) paints nothing here.
+        // Everything else (marked content, compatibility sections, Type 3 metrics, ...) paints nothing here.
     }
 
     private void PaintXObject(string name)
@@ -73,13 +78,7 @@ internal sealed partial class ContentInterpreter
 
             PdfDictionary dictionary = form.Dictionary;
             GraphicsState state = _state.Clone();
-            if (dictionary.TryGetArray("Matrix", out PdfArray matrixArray, Document)
-                && matrixArray.Count == 6
-                && matrixArray.TryGetNumbers(out double[] values, Document)
-                && PdfMatrix.TryFromArray(values, out PdfMatrix matrix))
-            {
-                state.Ctm = matrix.Multiply(state.Ctm);
-            }
+            state.Ctm = FormMatrix(dictionary).Multiply(state.Ctm);
 
             if (PdfRectangle.TryFromArray(dictionary.Get("BBox", Document), out PdfRectangle box, Document))
             {
@@ -102,6 +101,128 @@ internal sealed partial class ContentInterpreter
             _context.ActiveForms.Remove(form);
         }
     }
+
+    /// <summary>
+    /// Draws the normal appearance (<c>/AP /N</c>, §12.5.5) of the page's visible annotations on top of its content,
+    /// form fields included: the appearance's <c>/BBox</c>, transformed by its <c>/Matrix</c>, is fitted into the
+    /// annotation's <c>/Rect</c>. Annotations that are hidden (<c>Hidden</c> or <c>NoView</c> flag), pop-ups, and those
+    /// without an appearance stream (or without one for their <c>/AS</c> state) draw nothing. On a rotated page a
+    /// <c>NoRotate</c> annotation stays upright, its rectangle's upper-left corner fixed to the page.
+    /// </summary>
+    /// <param name="page">The page dictionary.</param>
+    /// <param name="rotation">The page's clockwise <c>/Rotate</c> (0, 90, 180 or 270), applied to the finished raster.</param>
+    /// <exception cref="ImageCodecException">The appearances exceed a limit of the render budget.</exception>
+    public void PaintAnnotations(PdfDictionary page, int rotation)
+    {
+        if (!page.TryGetArray("Annots", out PdfArray annotations, Document))
+        {
+            return;
+        }
+
+        GraphicsState initial = _state;
+        for (int i = 0; i < annotations.Count; i++)
+        {
+            _context.Budget.CountOperator();
+            if (!annotations.TryGetDictionary(i, out PdfDictionary annotation, Document))
+            {
+                continue;
+            }
+
+            try
+            {
+                if (TryGetNormalAppearance(annotation, out PdfStream appearance)
+                    && TryGetAppearanceMatrix(annotation, appearance, rotation, out PdfMatrix placement))
+                {
+                    _state = initial.Clone();
+                    _state.Ctm = placement.Multiply(initial.Ctm);
+                    PaintForm(appearance);
+                }
+            }
+            catch (PdfFilterException ex) when (!ex.IsLimitExceeded)
+            {
+                _context.Warnings.Add($"An annotation appearance was skipped ({ex.Message})");
+            }
+            finally
+            {
+                _state = initial;
+            }
+        }
+    }
+
+    /// <summary>The appearance stream to draw for a visible annotation: <c>/N</c>, or its entry named by <c>/AS</c>.</summary>
+    private bool TryGetNormalAppearance(PdfDictionary annotation, out PdfStream appearance)
+    {
+        const int Hidden = 1 << 1;
+        const int NoView = 1 << 5;
+        appearance = null!;
+        if ((annotation.TryGetInt("F", out int flags, Document) && (flags & (Hidden | NoView)) != 0)
+            || annotation.IsName("Subtype", "Popup", Document)
+            || !annotation.TryGetDictionary("AP", out PdfDictionary appearances, Document))
+        {
+            return false;
+        }
+
+        // A single stream, or one per appearance state (check boxes and radio buttons).
+        return appearances.TryGetStream("N", out appearance, Document)
+            || (appearances.TryGetDictionary("N", out PdfDictionary states, Document)
+                && annotation.TryGetName("AS", out PdfName state, Document)
+                && states.TryGetStream(state.Value, out appearance, Document));
+    }
+
+    /// <summary>
+    /// The matrix <c>A</c> of §12.5.5 (algorithm 8.1): scales and moves the bounding box of the appearance's
+    /// <c>/BBox</c>, transformed by its <c>/Matrix</c>, onto the annotation's <c>/Rect</c>, then turns a <c>NoRotate</c>
+    /// annotation against the page's <paramref name="rotation"/>. False when either box is missing or degenerate.
+    /// </summary>
+    private bool TryGetAppearanceMatrix(PdfDictionary annotation, PdfStream appearance, int rotation, out PdfMatrix placement)
+    {
+        placement = PdfMatrix.Identity;
+        if (!PdfRectangle.TryFromArray(annotation.Get("Rect", Document), out PdfRectangle rect, Document)
+            || !PdfRectangle.TryFromArray(appearance.Dictionary.Get("BBox", Document), out PdfRectangle box, Document))
+        {
+            return false;
+        }
+
+        PdfMatrix matrix = FormMatrix(appearance.Dictionary);
+        (double x0, double y0) = matrix.Apply(box.Left, box.Bottom);
+        (double x1, double y1) = matrix.Apply(box.Right, box.Bottom);
+        (double x2, double y2) = matrix.Apply(box.Left, box.Top);
+        (double x3, double y3) = matrix.Apply(box.Right, box.Top);
+        double left = Math.Min(Math.Min(x0, x1), Math.Min(x2, x3));
+        double bottom = Math.Min(Math.Min(y0, y1), Math.Min(y2, y3));
+        double width = Math.Max(Math.Max(x0, x1), Math.Max(x2, x3)) - left;
+        double height = Math.Max(Math.Max(y0, y1), Math.Max(y2, y3)) - bottom;
+        if (!(width > 0 && height > 0))
+        {
+            return false;
+        }
+
+        double scaleX = rect.Width / width;
+        double scaleY = rect.Height / height;
+        placement = new PdfMatrix(scaleX, 0, 0, scaleY, rect.Left - (left * scaleX), rect.Bottom - (bottom * scaleY));
+
+        const int NoRotate = 1 << 4;
+        if (rotation != 0 && annotation.TryGetInt("F", out int flags, Document) && (flags & NoRotate) != 0)
+        {
+            // Counterclockwise by the page's clockwise rotation, about the rectangle's upper-left corner (§12.5.3).
+            PdfMatrix turn = rotation switch
+            {
+                90 => new PdfMatrix(0, 1, -1, 0, 0, 0),
+                180 => new PdfMatrix(-1, 0, 0, -1, 0, 0),
+                _ => new PdfMatrix(0, -1, 1, 0, 0, 0),
+            };
+            placement = placement.Multiply(PdfMatrix.Translation(-rect.Left, -rect.Top)).Multiply(turn).Multiply(PdfMatrix.Translation(rect.Left, rect.Top));
+        }
+
+        return placement.IsFinite;
+    }
+
+    /// <summary>A form's <c>/Matrix</c>, or the identity when it is absent or malformed.</summary>
+    private PdfMatrix FormMatrix(PdfDictionary form) =>
+        form.TryGetArray("Matrix", out PdfArray array, Document) && array.Count == 6
+            && array.TryGetNumbers(out double[] values, Document) && PdfMatrix.TryFromArray(values, out PdfMatrix matrix)
+            ? matrix
+            : PdfMatrix.Identity;
 
     /// <summary>Reads <c>BI</c> &lt;entries&gt; <c>ID</c> &lt;data&gt; <c>EI</c> and paints the image.</summary>
     /// <exception cref="PdfParseException">The image dictionary is malformed (ends the content stream).</exception>

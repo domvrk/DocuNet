@@ -124,13 +124,14 @@ internal sealed class PdfByteSource
     /// For in-memory data the lexer spans the whole file and is positioned at <paramref name="offset"/> (positions are
     /// file offsets). For a stream the lexer spans a window starting at <paramref name="offset"/> and is positioned at
     /// 0 (positions are relative to the window). <paramref name="parse"/> may run more than once, so it must not have
-    /// side effects that a retry would repeat.
+    /// side effects that a retry would repeat. The bytes examined, and those read again into a larger window, are
+    /// counted against <paramref name="budget"/> when it is given.
     /// </remarks>
-    public T Parse<T>(long offset, Func<PdfLexer, T> parse, int initialWindow = DefaultWindowSize)
+    public T Parse<T>(long offset, Func<PdfLexer, T> parse, int initialWindow = DefaultWindowSize, PdfScanBudget? budget = null)
     {
         if (_backend is null)
         {
-            return parse(new PdfLexer(_memory, (int)Math.Min(offset, Length)));
+            return parse(new PdfLexer(_memory, (int)Math.Min(offset, Length)) { ScanBudget = budget });
         }
 
         if (TestInitialWindowOverride > 0)
@@ -147,7 +148,7 @@ internal sealed class PdfByteSource
             bool truncated = size < remaining;
             try
             {
-                return parse(new PdfLexer(window, 0, truncated));
+                return parse(new PdfLexer(window, 0, truncated) { ScanBudget = budget });
             }
             catch (PdfWindowExhaustedException ex) when (truncated)
             {
@@ -163,7 +164,7 @@ internal sealed class PdfByteSource
                     }
                     else
                     {
-                        long needed = ScanForEndStream(offset + ex.EndStreamSearchFrom, MaxEndStreamScanBytes);
+                        long needed = ScanForEndStream(offset + ex.EndStreamSearchFrom, MaxEndStreamScanBytes, budget);
                         if (needed < 0)
                         {
                             throw new PdfParseException("Stream is missing its 'endstream' keyword", offset + ex.EndStreamSearchFrom);
@@ -176,7 +177,7 @@ internal sealed class PdfByteSource
                 {
                     // A stream without a usable /Length: rather than growing the window towards the end of the file,
                     // scan ahead in small chunks for the bytes the endstream search needs, and read just those.
-                    long needed = ScanForEndStream(offset + ex.EndStreamSearchFrom, MaxEndStreamScanBytes);
+                    long needed = ScanForEndStream(offset + ex.EndStreamSearchFrom, MaxEndStreamScanBytes, budget);
                     if (needed < 0)
                     {
                         throw new PdfParseException("Stream is missing its 'endstream' keyword", offset + ex.EndStreamSearchFrom);
@@ -192,6 +193,7 @@ internal sealed class PdfByteSource
                 }
 
                 size = (int)Math.Min(next, remaining);
+                budget?.Charge(size);
             }
         }
     }
@@ -204,7 +206,7 @@ internal sealed class PdfByteSource
     /// file contains no <c>endstream</c> at all.
     /// </summary>
     /// <exception cref="PdfParseException">The search does not settle within <paramref name="budget"/> bytes.</exception>
-    internal long ScanForEndStream(long dataStart, long budget)
+    internal long ScanForEndStream(long dataStart, long budget, PdfScanBudget? work = null)
     {
         const int Overlap = 8; // "endstream".Length - 1: a keyword split across two chunks is found in the second
         long maxEnd = budget >= Length - dataStart ? Length : dataStart + budget;
@@ -215,6 +217,7 @@ internal sealed class PdfByteSource
         while (chunkStart < maxEnd)
         {
             int length = (int)Math.Min(EndStreamScanChunk, maxEnd - chunkStart);
+            work?.Charge(length);
             ReadOnlySpan<byte> chunk = GetBytes(chunkStart, length).Span;
             int pos = (int)Math.Max(0, searchFrom - chunkStart);
             while (pos < chunk.Length)
@@ -229,6 +232,7 @@ internal sealed class PdfByteSource
                 pos += relative + 1;
                 searchFrom = candidate + 1;
                 int score = RankEndStreamCandidate(candidate, dataStart, maxEnd, out long candidateNeeds);
+                work?.Charge(candidateNeeds - candidate);
                 needed = Math.Max(needed, candidateNeeds);
                 if (search.Offer(candidate, score))
                 {

@@ -399,7 +399,7 @@ public sealed class PdfDocumentBuilder
 
             // Rendered and encoded out of line, so no reference to the raster is captured by this state machine; only
             // the page's serialized objects are queued, then written.
-            WritePage(stream, RenderImagePage(pages[i], dpi, options));
+            WritePage(stream, RenderImagePage(pages[i], dpi, options, cancellationToken));
             await stream.Writer.WritePendingAsync(cancellationToken).ConfigureAwait(false);
         }
 
@@ -413,8 +413,9 @@ public sealed class PdfDocumentBuilder
     /// this frame and becomes unreachable as soon as its encoded image exists.
     /// </summary>
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-    private static ImagePage RenderImagePage(DocumentPage page, double dpi, PdfImageEncodingOptions? options) =>
-        CreateImagePage(page.RenderToRaster(dpi), options);
+    private static ImagePage RenderImagePage(
+        DocumentPage page, double dpi, PdfImageEncodingOptions? options, CancellationToken cancellationToken = default) =>
+        CreateImagePage(page.RenderToRaster(dpi, cancellationToken), options);
 
     /// <summary>Writes one page (and the resources it needs that are not written yet) and records it in the page tree.</summary>
     private static void WritePage(PageStream stream, IPageEntry page) => stream.Kids.Add(page switch

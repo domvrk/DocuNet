@@ -22,12 +22,14 @@ internal sealed class PdfOutputBuffer
 
     public void Add(byte value)
     {
+        _context.Meter?.Charge(1);
         Reserve(1);
         _buffer[_count++] = value;
     }
 
     public void Add(ReadOnlySpan<byte> values)
     {
+        _context.Meter?.Charge(values.Length);
         Reserve(values.Length);
         values.CopyTo(_buffer.AsSpan(_count));
         _count += values.Length;
@@ -35,6 +37,7 @@ internal sealed class PdfOutputBuffer
 
     public void AddRepeated(byte value, int repeat)
     {
+        _context.Meter?.Charge(repeat);
         Reserve(repeat);
         _buffer.AsSpan(_count, repeat).Fill(value);
         _count += repeat;

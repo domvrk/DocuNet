@@ -25,6 +25,7 @@ internal sealed class RasterDevice : IRenderDevice
     private readonly PdfWarnings _warnings;
     private readonly ScanlineRasterizer _rasterizer = new();
     private readonly Dictionary<PdfStream, RasterImage?> _images = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<(PdfStream Image, int FactorX, int FactorY), RasterImage> _reducedImages = []; // PdfStream compares by reference
     private readonly PdfIccProfileCache _iccProfiles;
 
     /// <param name="canvas">The RGB24 canvas (already filled with the page background).</param>
@@ -41,6 +42,9 @@ internal sealed class RasterDevice : IRenderDevice
         _warnings = warnings;
         FullClip = ClipRegion.FromRectangle(new PixelRect(0, 0, canvas.Width, canvas.Height));
     }
+
+    /// <summary>The number of reduced copies kept for image XObjects (for tests).</summary>
+    internal int ReducedImageCount => _reducedImages.Count;
 
     /// <summary>The initial clip region: the whole canvas.</summary>
     public ClipRegion FullClip { get; }
@@ -169,9 +173,11 @@ internal sealed class RasterDevice : IRenderDevice
         }
 
         _budget.AddWork(area.Area);
-        var paint = new ImagePaint(rgba, inverse, image.IsImageMask, state.FillColor, state.FillAlpha);
+        var paint = new ImagePaint(
+            CreateSampler(rgba, inverse, isInline ? null : image.Stream, area.Area), inverse, image.IsImageMask, state.FillColor, state.FillAlpha);
         for (int y = area.Y0; y < area.Y1; y++)
         {
+            _budget.CancellationToken.ThrowIfCancellationRequested();
             PaintImageRow(paint, clip, y, area.X0, area.X1);
         }
     }
@@ -265,12 +271,11 @@ internal sealed class RasterDevice : IRenderDevice
     }
 
     /// <summary>
-    /// Paints one canvas row of an image: every pixel whose centre maps into the unit square takes the nearest image
-    /// sample (stencil masks paint the fill color where the sample is black).
+    /// Paints one canvas row of an image: every pixel whose centre maps into the unit square takes the image color there
+    /// (the fill color for stencil masks) with the image's opacity.
     /// </summary>
     private void PaintImageRow(ImagePaint paint, ClipRegion clip, int y, int x0, int x1)
     {
-        RasterImage image = paint.Image;
         Span<byte> row = _canvas.GetRowSpan(y);
         ReadOnlySpan<byte> mask = clip.MaskRow(y);
         PdfMatrix inv = paint.Inverse;
@@ -282,17 +287,7 @@ internal sealed class RasterDevice : IRenderDevice
                 continue; // outside the unit square (or NaN)
             }
 
-            // Image row 0 is the top of the unit square (v = 1).
-            int sx = Math.Clamp((int)(u * image.Width), 0, image.Width - 1);
-            int sy = Math.Clamp((int)((1 - v) * image.Height), 0, image.Height - 1);
-            ReadOnlySpan<byte> sample = image.GetReadOnlyRowSpan(sy).Slice(sx * 4, 4);
-
-            int alpha = sample[3];
-            if (paint.IsStencil)
-            {
-                alpha = sample[0] < 128 ? 255 : 0;
-            }
-
+            (RgbColor color, int alpha) = paint.Sampler.Sample(u, v);
             if (paint.Opacity < 1)
             {
                 alpha = (int)((alpha * paint.Opacity) + 0.5);
@@ -303,9 +298,45 @@ internal sealed class RasterDevice : IRenderDevice
                 alpha = ((alpha * mask[x - clip.Bounds.X0]) + 127) / 255;
             }
 
-            RgbColor color = paint.IsStencil ? paint.Fill : new RgbColor(sample[0], sample[1], sample[2]);
-            Blend(row, x * 3, color, alpha);
+            Blend(row, x * 3, paint.IsStencil ? paint.Fill : color, alpha);
         }
+    }
+
+    /// <summary>
+    /// The sampler for drawing <paramref name="rgba"/> with <paramref name="inverse"/>. A strongly minified image is first
+    /// averaged down by powers of two (once per image and size, for image XObjects), so drawing it many times does not
+    /// read all its samples each time. Without room for the reduced copy (and the scratch memory to make it) the full image is averaged directly, and that
+    /// work charged.
+    /// </summary>
+    private ImageSampler CreateSampler(RasterImage rgba, PdfMatrix inverse, PdfStream? cacheKey, long pixels)
+    {
+        var sampler = new ImageSampler(rgba, 1, 1, inverse);
+        (int factorX, int factorY) = sampler.ReductionFactors;
+        if (factorX > 1 || factorY > 1)
+        {
+            (PdfStream, int, int)? key = cacheKey is null ? null : (cacheKey, factorX, factorY);
+            if (key is null || !_reducedImages.TryGetValue(key.Value, out RasterImage? reduced))
+            {
+                reduced = null;
+                if (_budget.TryAllocate(ImageSampler.ReducedBytes(rgba, factorX, factorY), ImageSampler.ReduceScratchBytes(rgba, factorX)))
+                {
+                    _budget.AddWork((long)rgba.Width * rgba.Height / 16);
+                    reduced = ImageSampler.Reduce(rgba, factorX, factorY, _budget.CancellationToken);
+                    if (key is not null)
+                    {
+                        _reducedImages[key.Value] = reduced;
+                    }
+                }
+            }
+
+            if (reduced is not null)
+            {
+                sampler = new ImageSampler(reduced, factorX, factorY, inverse, rgba.Width, rgba.Height);
+            }
+        }
+
+        _budget.AddWork((long)Math.Min(pixels * (sampler.SamplesPerPixel / 16), long.MaxValue / 4.0));
+        return sampler;
     }
 
     private RasterImage? CachedDecode(PdfImageXObject image)
@@ -320,7 +351,8 @@ internal sealed class RasterDevice : IRenderDevice
     }
 
     /// <summary>
-    /// Decodes an image and converts it to RGBA, checking the RGBA buffer size before converting. A malformed image
+    /// Decodes an image and converts it to RGBA (for a stencil mask, the alpha is its coverage), checking the RGBA buffer
+    /// size before converting. A malformed image
     /// is skipped (null), as is corrupt image data in lenient mode; exceeding a limit throws in every mode.
     /// </summary>
     private RasterImage? Decode(PdfImageXObject image)
@@ -351,8 +383,19 @@ internal sealed class RasterDevice : IRenderDevice
 
         long bytes = (long)decoded.Width * decoded.Height * 4;
         _budget.Allocate(bytes);
-        return decoded.Format == PixelFormat.Rgba32 ? decoded : decoded.ConvertTo(PixelFormat.Rgba32);
+        RasterImage rgba = decoded.Format == PixelFormat.Rgba32 ? decoded : decoded.ConvertTo(PixelFormat.Rgba32);
+        if (image.IsImageMask)
+        {
+            // A stencil's black samples paint and its white ones do not: keep that as opacity, which can be averaged.
+            Span<byte> pixels = rgba.Data;
+            for (int i = 0; i + 3 < pixels.Length; i += 4)
+            {
+                pixels[i + 3] = pixels[i] < 128 ? (byte)255 : (byte)0;
+            }
+        }
+
+        return rgba;
     }
 
-    private readonly record struct ImagePaint(RasterImage Image, PdfMatrix Inverse, bool IsStencil, RgbColor Fill, double Opacity);
+    private readonly record struct ImagePaint(ImageSampler Sampler, PdfMatrix Inverse, bool IsStencil, RgbColor Fill, double Opacity);
 }

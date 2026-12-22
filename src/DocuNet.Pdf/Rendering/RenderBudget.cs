@@ -35,11 +35,15 @@ internal sealed class RenderBudget
     private long _allocated;
     private int _imageDraws;
 
-    public RenderBudget(ImageDecodeLimits limits, long canvasPixels)
+    public RenderBudget(ImageDecodeLimits limits, long canvasPixels, CancellationToken cancellationToken = default)
     {
         Limits = limits;
+        CancellationToken = cancellationToken;
         MaxWork = Math.Max(256L * 1024 * 1024, canvasPixels * 64);
     }
+
+    /// <summary>Cancels the render; checked whenever work is charged.</summary>
+    public CancellationToken CancellationToken { get; }
 
     /// <summary>The caller's decode limits.</summary>
     public ImageDecodeLimits Limits { get; }
@@ -53,6 +57,7 @@ internal sealed class RenderBudget
     /// <exception cref="ImageCodecException">The page executes more than <see cref="MaxOperators"/> operators.</exception>
     public void CountOperator()
     {
+        CancellationToken.ThrowIfCancellationRequested();
         if (++_operators > MaxOperators)
         {
             throw ImageCodecException.LimitExceeded($"PDF: the page executes more than {MaxOperators} content operators");
@@ -73,11 +78,28 @@ internal sealed class RenderBudget
     /// <exception cref="ImageCodecException">The cumulative work exceeds <see cref="MaxWork"/>.</exception>
     public void AddWork(long units)
     {
+        CancellationToken.ThrowIfCancellationRequested();
         _work += Math.Max(0, units);
         if (_work > MaxWork)
         {
             throw ImageCodecException.LimitExceeded($"PDF: cumulative page render work exceeds the {MaxWork} unit budget");
         }
+    }
+
+    /// <summary>
+    /// Like <see cref="Allocate"/> for a buffer the render can do without: false, charging nothing, when it does not fit
+    /// together with the <paramref name="scratchBytes"/> needed to fill it (which are released again, so not charged).
+    /// </summary>
+    public bool TryAllocate(long bytes, long scratchBytes = 0)
+    {
+        long largest = Math.Max(bytes, scratchBytes);
+        if (largest > Limits.MaxPixelBufferBytes || largest > Array.MaxLength || bytes + scratchBytes > Limits.MaxTotalPixelBytes - _allocated)
+        {
+            return false;
+        }
+
+        _allocated += bytes;
+        return true;
     }
 
     /// <summary>Checks one buffer against <see cref="ImageDecodeLimits.MaxPixelBufferBytes"/> and charges it to the total.</summary>

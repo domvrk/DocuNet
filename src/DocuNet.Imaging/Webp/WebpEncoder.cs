@@ -25,7 +25,7 @@ internal static class WebpEncoder
 
         if (document.PageCount == 1)
         {
-            EncodeStill(document.Pages[0].RenderToRaster(renderDpi), output, cancellationToken);
+            EncodeStill(document.Pages[0].RenderToRaster(renderDpi, cancellationToken), output, cancellationToken);
             return;
         }
 
@@ -61,7 +61,7 @@ internal static class WebpEncoder
         foreach (DocumentPage page in document.Pages)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            RasterImage image = page.RenderToRaster(renderDpi);
+            RasterImage image = page.RenderToRaster(renderDpi, cancellationToken);
             frames.Add((image, page.FrameMetadata));
             canvasWidth = Math.Max(canvasWidth, image.Width);
             canvasHeight = Math.Max(canvasHeight, image.Height);

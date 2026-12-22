@@ -34,6 +34,9 @@ public readonly struct PdfFilterContext
     /// <summary>True to reject damaged data instead of returning a partial result.</summary>
     public bool Strict { get; }
 
+    /// <summary>The budget shared with other decodes that the output is also counted against, if any.</summary>
+    internal PdfDecodeMeter? Meter { get; init; }
+
     /// <summary>Throws if an output of <paramref name="size"/> bytes would exceed <see cref="MaxDecodedBytes"/>.</summary>
     /// <exception cref="PdfFilterException">The budget is exceeded.</exception>
     public void EnsureWithinBudget(long size, string filterName)

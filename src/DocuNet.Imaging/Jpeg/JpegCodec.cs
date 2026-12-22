@@ -133,7 +133,7 @@ public sealed class JpegCodec : IFormatCodec
         ArgumentNullException.ThrowIfNull(document);
         ArgumentNullException.ThrowIfNull(output);
         options ??= EncodeOptions.Default;
-        return ImageIO.EncodeBufferedAsync(output, buffer => JpegEncoder.Encode(ImageIO.RenderFirstPage(document, options.RenderDpi, "JPEG"), buffer, options.Quality ?? JpegEncoder.DefaultQuality, _encoderOptions), cancellationToken);
+        return ImageIO.EncodeBufferedAsync(output, buffer => JpegEncoder.Encode(ImageIO.RenderFirstPage(document, options.RenderDpi, "JPEG", cancellationToken), buffer, options.Quality ?? JpegEncoder.DefaultQuality, _encoderOptions), cancellationToken);
     }
 
     /// <inheritdoc />

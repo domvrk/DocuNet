@@ -74,6 +74,9 @@ internal enum ContentOperator
     NextLineShowText,
     NextLineShowTextSpacing,
 
+    // Shadings (recognised only to report that they are not painted)
+    ShadingFill,
+
     // XObjects and inline images
     PaintXObject,
     BeginInlineImage,
@@ -124,7 +127,7 @@ internal static class ContentOperators
             ("Td", ContentOperator.MoveText), ("TD", ContentOperator.MoveTextSetLeading), ("Tm", ContentOperator.TextMatrix),
             ("T*", ContentOperator.NextLine), ("Tj", ContentOperator.ShowText), ("TJ", ContentOperator.ShowTextArray),
             ("'", ContentOperator.NextLineShowText), ("\"", ContentOperator.NextLineShowTextSpacing),
-            ("Do", ContentOperator.PaintXObject), ("BI", ContentOperator.BeginInlineImage),
+            ("sh", ContentOperator.ShadingFill), ("Do", ContentOperator.PaintXObject), ("BI", ContentOperator.BeginInlineImage),
         ];
 
         return entries.ToFrozenDictionary(e => Key(Encoding.ASCII.GetBytes(e.Keyword)), e => e.Op);

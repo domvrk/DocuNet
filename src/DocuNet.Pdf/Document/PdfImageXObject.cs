@@ -90,7 +90,8 @@ public sealed class PdfImageXObject
     public PdfDecodedStream Decode() => _document.DecodeStreamDetailed(Stream);
 
     /// <summary>Like <see cref="Decode()"/>, but no filter step may output more than <paramref name="maxDecodedBytes"/>.</summary>
-    internal PdfDecodedStream Decode(int maxDecodedBytes) => _document.DecodeStreamDetailed(Stream, maxDecodedBytes);
+    internal PdfDecodedStream Decode(int maxDecodedBytes, CancellationToken cancellationToken = default) =>
+        _document.DecodeStreamDetailed(Stream, maxDecodedBytes, cancellationToken);
 
     /// <summary>The decoded sample bytes, or for codec images the encoded image file (e.g. JPEG bytes).</summary>
     public byte[] GetDecodedBytes() => Decode().Data;

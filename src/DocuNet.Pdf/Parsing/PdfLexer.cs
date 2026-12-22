@@ -46,6 +46,9 @@ internal sealed class PdfLexer
     /// <summary>True when the data is a window that does not reach the end of the file.</summary>
     internal bool IsTruncated { get; }
 
+    /// <summary>When set, the bytes examined are counted against this budget.</summary>
+    internal PdfScanBudget? ScanBudget { get; init; }
+
     /// <summary>The complete input.</summary>
     public ReadOnlyMemory<byte> Data => _data;
 
@@ -118,6 +121,31 @@ internal sealed class PdfLexer
     /// <summary>Reads and returns the next token.</summary>
     /// <exception cref="PdfParseException">The input is malformed (e.g. an unterminated string).</exception>
     public PdfToken NextToken()
+    {
+        if (ScanBudget is null)
+        {
+            return ReadToken();
+        }
+
+        int start = Position;
+        PdfToken token;
+        try
+        {
+            token = ReadToken();
+        }
+        catch (PdfParseException)
+        {
+            // What was skipped before the malformed token counts too. A malformed string has charged its own bytes and
+            // left Position at its start. (An exhausted window is charged when it is read again, see PdfByteSource.Parse.)
+            ScanBudget.Charge(Position - start);
+            throw;
+        }
+
+        ScanBudget.Charge(Position - start);
+        return token;
+    }
+
+    private PdfToken ReadToken()
     {
         SkipWhitespaceAndComments();
         ReadOnlySpan<byte> data = _data.Span;
@@ -310,6 +338,7 @@ internal sealed class PdfLexer
         {
             if (!InRange(pos, data.Length))
             {
+                ScanBudget?.Charge(pos - start);
                 throw new PdfParseException("Unterminated literal string", start);
             }
 
@@ -416,6 +445,7 @@ internal sealed class PdfLexer
         {
             if (!InRange(pos, data.Length))
             {
+                ScanBudget?.Charge(pos - start);
                 throw new PdfParseException("Unterminated hex string", start);
             }
 
@@ -432,6 +462,7 @@ internal sealed class PdfLexer
 
             if (!TryHexValue(b, out int nibble))
             {
+                ScanBudget?.Charge(pos - start);
                 throw new PdfParseException($"Invalid character '{(char)b}' in hex string", pos - 1);
             }
 

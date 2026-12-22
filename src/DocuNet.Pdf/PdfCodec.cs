@@ -15,7 +15,7 @@ namespace DocuNet.Pdf;
 /// <remarks>
 /// <para>
 /// Decoding: every page becomes <see cref="DocumentPage.FromVector"/> with the page's visible size in points
-/// (width and height swapped for <c>/Rotate 90</c> and <c>270</c>), rendered on demand by <see cref="PdfPage.Render(double, ImageDecodeLimits?)"/>:
+/// (scaled by <c>/UserUnit</c>; width and height swapped for <c>/Rotate 90</c> and <c>270</c>), rendered on demand by <see cref="PdfPage.Render(double, ImageDecodeLimits?, CancellationToken)"/>:
 /// vector paths, text (with a built-in font) and images are rasterized onto a white canvas at the requested DPI,
 /// and a page that is one full-page image renders losslessly at the image's native resolution.
 /// </para>
@@ -150,7 +150,7 @@ public sealed class PdfCodec : IFormatCodec, ILeadingSignatureCodec
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            return CreateDocument(pdf, start, pageCount);
+            return CreateDocument(pdf, start, pageCount, cancellationToken);
         }
         catch
         {
@@ -160,10 +160,10 @@ public sealed class PdfCodec : IFormatCodec, ILeadingSignatureCodec
     }
 
     /// <summary>Wraps the requested pages of <paramref name="pdf"/> in a document that owns (and disposes) it.</summary>
-    private Document CreateDocument(PdfDocument pdf, int start, int? requestedCount)
+    private Document CreateDocument(PdfDocument pdf, int start, int? requestedCount, CancellationToken cancellationToken = default)
     {
         // The whole document must fit MaxPages, whatever range is requested.
-        IReadOnlyList<PdfPage> allPages = LoadPages(pdf);
+        IReadOnlyList<PdfPage> allPages = LoadPages(pdf, cancellationToken);
         int pageTotal = allPages.Count;
 
         // StartPage 0 of an empty document is an empty range; any later start is out of range, pages or not.
@@ -178,6 +178,7 @@ public sealed class PdfCodec : IFormatCodec, ILeadingSignatureCodec
         var pages = new List<DocumentPage>(Math.Max(count, 0));
         for (int i = start; i < start + count; i++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             pages.Add(CreatePage(pdf, allPages[i]));
         }
 
@@ -212,7 +213,7 @@ public sealed class PdfCodec : IFormatCodec, ILeadingSignatureCodec
     /// <remarks>
     /// Produces the same bytes as <see cref="Encode"/>, written with asynchronous writes and flushes only, so async-only
     /// outputs work: each page is rendered, encoded and written (its raster dropped) before the next is rendered, and
-    /// cancellation is checked between pages. A cancelled or failed encode leaves an incomplete PDF on the output.
+    /// cancellation is checked between pages and while rendering a PDF page. A cancelled or failed encode leaves an incomplete PDF on the output.
     /// </remarks>
     /// <exception cref="ArgumentException">The document has no pages.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
@@ -291,22 +292,24 @@ public sealed class PdfCodec : IFormatCodec, ILeadingSignatureCodec
             ? pages
             : throw ImageCodecException.LimitExceeded($"PDF: the document has more than {_limits.MaxPages} pages (the page limit)");
 
-    /// <summary>The page's visible size in points, as rotated by its <c>/Rotate</c> entry.</summary>
+    /// <summary>The page's visible size in points (<c>/UserUnit</c> applied), as rotated by its <c>/Rotate</c> entry.</summary>
     private static (double Width, double Height) VisibleSize(PdfPage page)
     {
         PdfRectangle box = PdfPageRenderer.VisibleBox(page);
-        return page.Rotation is 90 or 270 ? (box.Height, box.Width) : (box.Width, box.Height);
+        double width = box.Width * page.UserUnit;
+        double height = box.Height * page.UserUnit;
+        return page.Rotation is 90 or 270 ? (height, width) : (width, height);
     }
 
     private DocumentPage CreatePage(PdfDocument pdf, PdfPage page)
     {
         (double width, double height) = VisibleSize(page);
         ImageDecodeLimits limits = _limits;
-        return DocumentPage.FromVector(width, height, dpi =>
+        return DocumentPage.FromCancellableVector(width, height, (dpi, cancellationToken) =>
         {
             // Fail clearly (rather than render from cached objects only) once the document or its input is closed.
             pdf.EnsureReadable();
-            return page.Render(new PdfRenderOptions { Dpi = dpi, Limits = limits });
+            return page.Render(new PdfRenderOptions { Dpi = dpi, Limits = limits }, cancellationToken);
         });
     }
 }

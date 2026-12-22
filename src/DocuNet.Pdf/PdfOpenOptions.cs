@@ -12,7 +12,7 @@ namespace DocuNet.Pdf;
 /// <b>Lenient</b> behaves like a browser's PDF viewer and recovers what it can from damaged files: a header up to
 /// 8 KiB into the file (or none at all, when objects can still be found), references whose generation number is
 /// wrong, pages that are no longer linked from the page tree, truncated content and image streams, and broken
-/// images, which are skipped with a warning (see <see cref="PdfPage.RenderWithDiagnostics"/>).
+/// images, which are skipped with a warning (see <see cref="PdfPage.RenderWithDiagnostics(PdfRenderOptions?)"/>).
 /// </para>
 /// <para>
 /// Leniency never relaxes a resource budget: <see cref="DocuNet.Imaging.ImageDecodeLimits"/>, the render work caps

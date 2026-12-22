@@ -99,7 +99,7 @@ internal static class GifEncoder
     /// <summary>Renders a page and reduces it to color indices, keeping no reference to the raster.</summary>
     private static IndexedFrame RenderFrame(Document document, int pageIndex, double dpi, DitherMode dither, CancellationToken cancellationToken)
     {
-        RasterImage image = document.Pages[pageIndex].RenderToRaster(dpi);
+        RasterImage image = document.Pages[pageIndex].RenderToRaster(dpi, cancellationToken);
         CheckSize(image.Width, image.Height, $"page {pageIndex}");
         return GifPalettizer.Convert(image, dither, cancellationToken);
     }

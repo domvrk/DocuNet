@@ -41,6 +41,7 @@ public sealed class PdfPage
 
         Rotation = NormalizeRotation(inherited.Rotate, document);
         Resources = document.Resolve(inherited.Resources) as PdfDictionary ?? PdfDictionary.Empty;
+        UserUnit = ReadUserUnit();
     }
 
     /// <summary>The raw (unresolved) inheritable attributes in effect for this page, collected from its ancestors.</summary>
@@ -60,6 +61,13 @@ public sealed class PdfPage
 
     /// <summary>Clockwise display rotation in degrees: 0, 90, 180 or 270 (<c>/Rotate</c>, inherited).</summary>
     public int Rotation { get; }
+
+    /// <summary>
+    /// The size of one user space unit in points (<c>/UserUnit</c>, PDF 1.6; not inherited): 1 unless the page states
+    /// another positive, finite number. <see cref="MediaBox"/> and <see cref="CropBox"/> are in user space units, so a
+    /// page's physical size in points is their size times this factor; rendering applies it.
+    /// </summary>
+    public double UserUnit { get; }
 
     /// <summary>The page's resource dictionary (<c>/Font</c>, <c>/XObject</c>, <c>/ExtGState</c>, ...), inherited.</summary>
     public PdfDictionary Resources { get; }
@@ -153,6 +161,7 @@ public sealed class PdfPage
         var parts = new List<byte[]>();
         foreach (PdfObject entry in GetContentEntries())
         {
+            warnings.CancellationToken.ThrowIfCancellationRequested();
             PdfIndirectReference? reference = entry as PdfIndirectReference;
             if (reference is null || !decodedById.TryGetValue(reference.Id, out byte[]? bytes))
             {
@@ -163,12 +172,12 @@ public sealed class PdfPage
 
                 if (reference is not null)
                 {
-                    bytes = warnings.Lenient ? DecodeContentLeniently(stream, parts.Count, maxStep, warnings) : _document.DecodeStreamDetailed(stream, maxStep).Data;
+                    bytes = warnings.Lenient ? DecodeContentLeniently(stream, parts.Count, maxStep, warnings) : _document.DecodeStreamDetailed(stream, maxStep, warnings.CancellationToken).Data;
                     decodedById[reference.Id] = bytes;
                 }
                 else if (!decoded.TryGetValue(stream, out bytes))
                 {
-                    bytes = warnings.Lenient ? DecodeContentLeniently(stream, parts.Count, maxStep, warnings) : _document.DecodeStreamDetailed(stream, maxStep).Data;
+                    bytes = warnings.Lenient ? DecodeContentLeniently(stream, parts.Count, maxStep, warnings) : _document.DecodeStreamDetailed(stream, maxStep, warnings.CancellationToken).Data;
                     decoded[stream] = bytes;
                 }
             }
@@ -214,13 +223,13 @@ public sealed class PdfPage
     {
         try
         {
-            return _document.DecodeStreamStrictly(stream, maxStep);
+            return _document.DecodeStreamStrictly(stream, maxStep, warnings.CancellationToken);
         }
         catch (Filters.PdfFilterException ex) when (!ex.IsLimitExceeded)
         {
             try
             {
-                byte[] partial = _document.DecodeStreamDetailed(stream, maxStep).Data;
+                byte[] partial = _document.DecodeStreamDetailed(stream, maxStep, warnings.CancellationToken).Data;
                 warnings.Add($"Page {Index + 1}: content stream {index + 1} is damaged ({ex.Message}); {partial.Length} decoded bytes were recovered");
                 return partial;
             }
@@ -287,25 +296,52 @@ public sealed class PdfPage
     /// <param name="limits">Size and work limits (default <see cref="ImageDecodeLimits.Default"/>).</param>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="dpi"/> is not a positive finite number.</exception>
     /// <exception cref="ImageCodecException">The page exceeds a limit or contains corrupt JPEG data.</exception>
-    /// <remarks>In a lenient document (<see cref="PdfDocument.IsLenient"/>) broken elements are skipped, see <see cref="RenderWithDiagnostics"/>.</remarks>
-    public RasterImage Render(double dpi = 150.0, ImageDecodeLimits? limits = null) =>
-        Render(new PdfRenderOptions { Dpi = dpi, Limits = limits });
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    /// <param name="cancellationToken">
+    /// Cancels the render. It is checked for every content operator, while drawing and while decoding streams and
+    /// samples; decoding one JPEG or fax image is not interrupted.
+    /// </param>
+    /// <remarks>In a lenient document (<see cref="PdfDocument.IsLenient"/>) broken elements are skipped, see <see cref="RenderWithDiagnostics(PdfRenderOptions?)"/>.</remarks>
+#pragma warning disable S3427 // Render(double, ImageDecodeLimits?) is kept for binary compatibility and behaves the same.
+    public RasterImage Render(double dpi = 150.0, ImageDecodeLimits? limits = null, CancellationToken cancellationToken = default) =>
+        Render(new PdfRenderOptions { Dpi = dpi, Limits = limits }, cancellationToken);
+#pragma warning restore S3427
 
-    /// <summary>Renders the page with explicit <paramref name="options"/> (see <see cref="Render(double, ImageDecodeLimits?)"/>).</summary>
+    /// <summary>Renders the page (see <see cref="Render(double, ImageDecodeLimits?, CancellationToken)"/>).</summary>
+    /// <param name="dpi">The output resolution in dots per inch.</param>
+    /// <param name="limits">Size and work limits, or null for <see cref="ImageDecodeLimits.Default"/>.</param>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="dpi"/> is not a positive finite number.</exception>
+    /// <exception cref="ImageCodecException">The page exceeds a limit or contains corrupt JPEG data.</exception>
+    [System.Runtime.CompilerServices.OverloadResolutionPriority(1)] // keeps calls such as Render(default, default) unambiguous
+    public RasterImage Render(double dpi, ImageDecodeLimits? limits) => Render(dpi, limits, CancellationToken.None);
+
+    /// <summary>Renders the page with explicit <paramref name="options"/> (see <see cref="Render(double, ImageDecodeLimits?, CancellationToken)"/>).</summary>
     /// <exception cref="ArgumentOutOfRangeException">The DPI is not a positive finite number, or <see cref="PdfRenderOptions.MaxWarnings"/> is negative.</exception>
     /// <exception cref="ImageCodecException">The page exceeds a limit (in any mode), or, in strict mode, contains corrupt JPEG data.</exception>
     public RasterImage Render(PdfRenderOptions options) => RenderWithDiagnostics(options).Image;
+
+    /// <summary>Renders the page with explicit <paramref name="options"/>, observing <paramref name="cancellationToken"/>.</summary>
+    /// <inheritdoc cref="Render(PdfRenderOptions)"/>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public RasterImage Render(PdfRenderOptions options, CancellationToken cancellationToken) =>
+        RenderWithDiagnostics(options, cancellationToken).Image;
 
     /// <summary>
     /// Renders the page and reports what was recovered from. In lenient mode (<see cref="PdfRenderOptions.Lenient"/>,
     /// by default the document's <see cref="PdfDocument.IsLenient"/>) an image, inline image, form XObject or content
     /// stream that is corrupt is skipped or partially recovered, and the rest of the page is still drawn; each such
-    /// element adds a warning. Resource limits are never relaxed: exceeding one throws in every mode.
+    /// element adds a warning, as does each kind of content this renderer does not support (shadings, patterns, blend
+    /// modes, soft masks of the graphics state). Resource limits are never relaxed: exceeding one throws in every mode.
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">The DPI is not a positive finite number, or <see cref="PdfRenderOptions.MaxWarnings"/> is negative.</exception>
     /// <exception cref="ImageCodecException">The page exceeds a limit (in any mode), or, in strict mode, contains corrupt JPEG data.</exception>
-    public PdfRenderResult RenderWithDiagnostics(PdfRenderOptions? options = null)
+    public PdfRenderResult RenderWithDiagnostics(PdfRenderOptions? options = null) => RenderWithDiagnostics(options, CancellationToken.None);
+
+    /// <inheritdoc cref="RenderWithDiagnostics(PdfRenderOptions?)"/>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public PdfRenderResult RenderWithDiagnostics(PdfRenderOptions? options, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         options ??= PdfRenderOptions.Default;
 
         // A retained page of a disposed (or closed) stream-backed document fails even when drawing it would read
@@ -315,7 +351,8 @@ public sealed class PdfPage
         {
             throw new ArgumentOutOfRangeException(nameof(options), options.MaxWarnings, "MaxWarnings must not be negative.");
         }
-        var warnings = new PdfWarnings(options.Lenient ?? _document.IsLenient, options.MaxWarnings);
+        var warnings = new PdfWarnings(options.Lenient ?? _document.IsLenient, options.MaxWarnings) { CancellationToken = cancellationToken };
+        using PdfDocument.CancellationScope scope = PdfDocument.ObserveCancellation(cancellationToken);
         RasterImage image = PdfPageRenderer.Render(this, options.Dpi, options.Limits ?? ImageDecodeLimits.Default, warnings);
         return new PdfRenderResult(image, warnings.Messages);
     }
@@ -325,6 +362,20 @@ public sealed class PdfPage
 
     /// <inheritdoc />
     public override string ToString() => $"Page {Index + 1} {MediaBox} rotate {Rotation}";
+
+    /// <summary>The page's <c>/UserUnit</c>, or 1 when it is absent, invalid or gives the page no representable size.</summary>
+    private double ReadUserUnit()
+    {
+        if (!Dictionary.TryGetNumber("UserUnit", out double unit, _document) || !double.IsFinite(unit) || unit <= 0)
+        {
+            return 1;
+        }
+
+        PdfRectangle box = PdfPageRenderer.VisibleBox(this);
+        double width = box.Width * unit;
+        double height = box.Height * unit;
+        return double.IsFinite(width) && double.IsFinite(height) && width > 0 && height > 0 ? unit : 1;
+    }
 
     private static int NormalizeRotation(PdfObject? rotate, IPdfObjectResolver resolver)
     {

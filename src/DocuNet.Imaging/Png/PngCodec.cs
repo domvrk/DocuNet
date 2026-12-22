@@ -114,7 +114,7 @@ public sealed class PngCodec : IFormatCodec
         ArgumentNullException.ThrowIfNull(document);
         ArgumentNullException.ThrowIfNull(output);
         options ??= EncodeOptions.Default;
-        return ImageIO.EncodeBufferedAsync(output, buffer => PngEncoder.Encode(ImageIO.RenderFirstPage(document, options.RenderDpi, "PNG"), buffer), cancellationToken);
+        return ImageIO.EncodeBufferedAsync(output, buffer => PngEncoder.Encode(ImageIO.RenderFirstPage(document, options.RenderDpi, "PNG", cancellationToken), buffer), cancellationToken);
     }
 
     /// <inheritdoc />

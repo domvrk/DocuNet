@@ -101,7 +101,7 @@ public sealed class BmpCodec : IFormatCodec
         ArgumentNullException.ThrowIfNull(document);
         ArgumentNullException.ThrowIfNull(output);
         options ??= EncodeOptions.Default;
-        return ImageIO.EncodeBufferedAsync(output, buffer => BmpEncoder.Encode(ImageIO.RenderFirstPage(document, options.RenderDpi, "BMP"), buffer), cancellationToken);
+        return ImageIO.EncodeBufferedAsync(output, buffer => BmpEncoder.Encode(ImageIO.RenderFirstPage(document, options.RenderDpi, "BMP", cancellationToken), buffer), cancellationToken);
     }
 
     /// <inheritdoc />
