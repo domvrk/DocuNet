@@ -1,3 +1,5 @@
+using System.Buffers;
+
 namespace DocuNet.Core.Imaging;
 
 /// <content>
@@ -301,7 +303,13 @@ public sealed partial class RasterImage
     /// <param name="maxAngleDegrees">The largest skew considered, greater than 0 and at most 45.</param>
     /// <returns>The clockwise correction in degrees, within ±<paramref name="maxAngleDegrees"/>.</returns>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxAngleDegrees"/> is not in (0, 45].</exception>
-    public double DetectSkewAngle(double maxAngleDegrees = 15.0)
+    public double DetectSkewAngle(double maxAngleDegrees = 15.0) => DetectSkewAngleCore(maxAngleDegrees, workers: null);
+
+    /// <summary>
+    /// <see cref="DetectSkewAngle"/> with a fixed number of scoring workers (1 is fully sequential), or null to
+    /// choose by the amount of work. The result does not depend on <paramref name="workers"/>.
+    /// </summary>
+    internal double DetectSkewAngleCore(double maxAngleDegrees, int? workers)
     {
         ThrowIfNotMaxSkew(maxAngleDegrees);
 
@@ -362,20 +370,28 @@ public sealed partial class RasterImage
             }
         }
 
-        var profile = new SkewProfile(xs.AsSpan(0, points), ys.AsSpan(0, points), width, height);
-        double best = 0.0;
-        double bestScore = profile.Score(0.0);
+        var profile = new SkewProfile(xs, ys, points, width, height);
 
         // maxAngleDegrees is in [0.005, 45] here, so coarse is at least 0.00125 and there are at most 180 steps a side.
         double coarse = Math.Min(0.25, maxAngleDegrees / 4.0);
         int coarseSteps = (int)Math.Min(180.0, Math.Floor(maxAngleDegrees / coarse));
-        for (int i = -coarseSteps; i <= coarseSteps; i++)
+        int coarseCount = (2 * coarseSteps) + 1;
+
+        // The unrotated image comes first, so on a tie it wins; other ties go to the earliest candidate.
+        double[] candidates = new double[coarseCount + 3];
+        candidates[0] = 0.0;
+        for (int i = 0; i < coarseCount; i++)
         {
-            Consider(i * coarse, ref best, ref bestScore, ref profile);
+            candidates[i + 1] = (i - coarseSteps) * coarse;
         }
 
-        Consider(-maxAngleDegrees, ref best, ref bestScore, ref profile);
-        Consider(maxAngleDegrees, ref best, ref bestScore, ref profile);
+        candidates[^2] = -maxAngleDegrees;
+        candidates[^1] = maxAngleDegrees;
+
+        double best = 0.0;
+        double bestScore = double.NegativeInfinity;
+        double[] scores = new double[candidates.Length];
+        Consider(candidates.Length);
 
         // Two refinement passes, each searching ±one previous step at a fifth of it (0.25° → 0.05° → 0.01°).
         double fine = coarse;
@@ -383,26 +399,33 @@ public sealed partial class RasterImage
         {
             fine /= 5.0;
             double center = best;
+            int count = 0;
             for (int i = -5; i <= 5; i++)
             {
                 double angle = center + (i * fine);
                 if (Math.Abs(angle) <= maxAngleDegrees)
                 {
-                    Consider(angle, ref best, ref bestScore, ref profile);
+                    candidates[count++] = angle;
                 }
             }
+
+            Consider(count);
         }
 
         // Rounding can step past the search range (30.006 → 30.01), so clamp; adding +0.0 turns -0.0 into +0.0.
         return Math.Clamp(Math.Round(best, 2), -maxAngleDegrees, maxAngleDegrees) + 0.0;
 
-        static void Consider(double angle, ref double best, ref double bestScore, ref SkewProfile profile)
+        // Scores may be computed in any order, but are compared in candidate order, so the choice is deterministic.
+        void Consider(int candidateCount)
         {
-            double score = profile.Score(angle);
-            if (score > bestScore)
+            profile.ScoreAll(candidates, scores, candidateCount, workers);
+            for (int i = 0; i < candidateCount; i++)
             {
-                bestScore = score;
-                best = angle;
+                if (scores[i] > bestScore)
+                {
+                    bestScore = scores[i];
+                    best = candidates[i];
+                }
             }
         }
     }
@@ -869,40 +892,81 @@ public sealed partial class RasterImage
         return max;
     }
 
-    /// <summary>The horizontal projection profile of a point set, scored by its variance for candidate rotations.</summary>
-    private ref struct SkewProfile
+    /// <summary>
+    /// The horizontal projection profile of a point set, scored by its variance for candidate rotations. Immutable, so
+    /// candidates can be scored concurrently, each worker with its own bins.
+    /// </summary>
+    private sealed class SkewProfile
     {
-        private readonly ReadOnlySpan<float> _xs;
-        private readonly ReadOnlySpan<float> _ys;
-        private readonly int[] _bins;
+        private readonly float[] _xs;
+        private readonly float[] _ys;
+        private readonly int _points;
+        private readonly int _binCount;
         private readonly double _offset;
 
-        public SkewProfile(ReadOnlySpan<float> xs, ReadOnlySpan<float> ys, int width, int height)
+        public SkewProfile(float[] xs, float[] ys, int points, int width, int height)
         {
             _xs = xs;
             _ys = ys;
+            _points = points;
             double halfDiagonal = Math.Sqrt(((double)width * width) + ((double)height * height)) / 2.0;
             _offset = Math.Ceiling(halfDiagonal) + 2;
-            _bins = new int[(int)(2 * _offset) + 2];
+            _binCount = (int)(2 * _offset) + 2;
+        }
+
+        /// <summary>
+        /// Writes the score of each of the first <paramref name="count"/> angles to the same index of
+        /// <paramref name="scores"/>, in parallel when there is enough work (or with as many <paramref name="workers"/> as given).
+        /// </summary>
+        public void ScoreAll(double[] angles, double[] scores, int count, int? workers)
+        {
+            // One point projected for one angle costs about as much as one pixel of a simple row operation.
+            bool worthwhile = (long)(_points + _binCount) * count >= ParallelRows.PixelThreshold;
+            int degree = Math.Min(workers ?? (worthwhile ? Environment.ProcessorCount : 1), count);
+            if (degree <= 1)
+            {
+                int[] bins = ArrayPool<int>.Shared.Rent(_binCount);
+                for (int i = 0; i < count; i++)
+                {
+                    scores[i] = Score(angles[i], bins.AsSpan(0, _binCount));
+                }
+
+                ArrayPool<int>.Shared.Return(bins);
+                return;
+            }
+
+            Parallel.For(
+                0,
+                count,
+                new ParallelOptions { MaxDegreeOfParallelism = degree },
+                () => ArrayPool<int>.Shared.Rent(_binCount),
+                (i, _, bins) =>
+                {
+                    scores[i] = Score(angles[i], bins.AsSpan(0, _binCount));
+                    return bins;
+                },
+                bins => ArrayPool<int>.Shared.Return(bins));
         }
 
         /// <summary>
         /// The sum of squared bin counts (proportional to the profile variance, as the total is fixed) of the rows the
         /// points fall in after rotating them clockwise by <paramref name="degrees"/>.
         /// </summary>
-        public readonly double Score(double degrees)
+        private double Score(double degrees, Span<int> bins)
         {
             (double sin, double cos) = Math.SinCos(degrees * Math.PI / 180.0);
-            Array.Clear(_bins);
-            for (int i = 0; i < _xs.Length; i++)
+            bins.Clear();
+            ReadOnlySpan<float> xs = _xs.AsSpan(0, _points);
+            ReadOnlySpan<float> ys = _ys.AsSpan(0, _points);
+            for (int i = 0; i < xs.Length; i++)
             {
                 // Clockwise rotation in y-down coordinates: y' = x·sin + y·cos.
-                int bin = (int)((_xs[i] * sin) + (_ys[i] * cos) + _offset);
-                _bins[bin]++;
+                int bin = (int)((xs[i] * sin) + (ys[i] * cos) + _offset);
+                bins[bin]++;
             }
 
             double score = 0;
-            foreach (int count in _bins)
+            foreach (int count in bins)
             {
                 score += (double)count * count;
             }
