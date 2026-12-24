@@ -4,6 +4,12 @@ root = true
 # Avoid forcing LINQ Where() on hot-path foreach loops (incompatible with ReadOnlySpan<T> and adds allocations).
 dotnet_diagnostic.S3267.severity = none
 
+# CA5390 (hard-coded encryption key) and CA5403 (hard-coded certificate) run expensive interprocedural data-flow
+# analysis that dominates clean build time. The repo only does SHA-256 hashing: it has no encryption keys or X509
+# certificates for them to check. Re-enable both if encryption or certificate handling is ever added.
+dotnet_diagnostic.CA5390.severity = none
+dotnet_diagnostic.CA5403.severity = none
+
 [tests/**/*.cs]
 # Deterministic seeded Random is intentional in unit and fuzz tests; keep CA5394 active in production code.
 dotnet_diagnostic.CA5394.severity = none
