@@ -53,6 +53,9 @@ internal sealed class RenderBudget
     /// </summary>
     public long MaxWork { get; }
 
+    /// <summary>The work charged so far (for tests).</summary>
+    internal long Work => _work;
+
     /// <summary>Counts one executed operator.</summary>
     /// <exception cref="ImageCodecException">The page executes more than <see cref="MaxOperators"/> operators.</exception>
     public void CountOperator()
