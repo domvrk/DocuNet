@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
@@ -45,6 +46,9 @@ internal sealed class TiffEncoder
     /// </summary>
     private readonly List<ReadOnlyMemory<byte>> _pending = [];
     private readonly MemoryStream _small = new();
+
+    /// <summary>The LZW string table and output buffer, created by the first LZW strip and reused by all later ones.</summary>
+    private TiffLzw.EncodeScratch? _lzwScratch;
 
     /// <summary>Bytes written so far: the current offset relative to the start of the TIFF file.</summary>
     private long _position;
@@ -233,13 +237,10 @@ internal sealed class TiffEncoder
             cancellationToken.ThrowIfCancellationRequested();
             int firstRow = s * rowsPerStrip;
             int rows = Math.Min(rowsPerStrip, image.Height - firstRow);
-            byte[] raw = image.ReadOnlyData.Slice(firstRow * stride, rows * stride).ToArray();
-            if (usePredictor)
-            {
-                ApplyHorizontalDifferencing(raw, stride, samples);
-            }
-
-            byte[] packed = Compress(raw, stride, cancellationToken);
+            ReadOnlySpan<byte> raw = image.ReadOnlyData.Slice(firstRow * stride, rows * stride);
+            byte[] packed = usePredictor
+                ? CompressDifferenced(raw, stride, samples, cancellationToken)
+                : Compress(raw, stride, cancellationToken);
             stripByteCounts[s] = (uint)packed.Length;
             strips.Add(packed);
         }
@@ -431,12 +432,31 @@ internal sealed class TiffEncoder
         WriteUInt32(nextIfd);
     }
 
-    private byte[] Compress(byte[] raw, int stride, CancellationToken cancellationToken)
+    /// <summary>Applies the horizontal predictor to a pooled copy of <paramref name="raw"/> and compresses that.</summary>
+    private byte[] CompressDifferenced(ReadOnlySpan<byte> raw, int stride, int samples, CancellationToken cancellationToken)
+    {
+        byte[] rented = ArrayPool<byte>.Shared.Rent(raw.Length);
+        try
+        {
+            Span<byte> differenced = rented.AsSpan(0, raw.Length); // the rented array may be longer
+            raw.CopyTo(differenced);
+            ApplyHorizontalDifferencing(differenced, stride, samples);
+            return Compress(differenced, stride, cancellationToken);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    /// <summary>Compresses one strip. The result is always a new array: it is queued until the page is written.</summary>
+    private byte[] Compress(ReadOnlySpan<byte> raw, int stride, CancellationToken cancellationToken)
     {
         switch (_compression)
         {
             case TiffCompression.Lzw:
-                return TiffLzw.Encode(raw);
+                _lzwScratch ??= new TiffLzw.EncodeScratch();
+                return TiffLzw.Encode(raw, _lzwScratch);
             case TiffCompression.Deflate:
                 return ImageIO.ZlibCompress(raw, cancellationToken);
             case TiffCompression.PackBits:
@@ -444,19 +464,19 @@ internal sealed class TiffEncoder
                 {
                     for (int offset = 0; offset < raw.Length; offset += stride)
                     {
-                        TiffPackBits.EncodeRow(raw.AsSpan(offset, stride), packed);
+                        TiffPackBits.EncodeRow(raw.Slice(offset, stride), packed);
                     }
 
                     return packed.ToArray();
                 }
 
             default:
-                return raw;
+                return raw.ToArray();
         }
     }
 
     /// <summary>TIFF predictor 2: each sample stores the difference from the same sample of the previous pixel.</summary>
-    private static void ApplyHorizontalDifferencing(byte[] data, int stride, int samples)
+    private static void ApplyHorizontalDifferencing(Span<byte> data, int stride, int samples)
     {
         for (int rowStart = 0; rowStart < data.Length; rowStart += stride)
         {
