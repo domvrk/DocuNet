@@ -393,7 +393,9 @@ public sealed partial class RasterImage
             lut[v] = (byte)table[v];
         }
 
-        return ApplyLut(lut);
+        RasterImage result = CreateSameShape();
+        ApplyLutTo(result, lut);
+        return result;
     }
 
     /// <summary>
@@ -427,7 +429,9 @@ public sealed partial class RasterImage
             lut[v] = (ushort)table[v];
         }
 
-        return ApplyLut16(lut);
+        RasterImage result = CreateSameShape();
+        ApplyLut16To(result, lut);
+        return result;
     }
 
     /// <summary>
@@ -481,7 +485,6 @@ public sealed partial class RasterImage
     {
         PixelFormat.Rgba32 or PixelFormat.Bgra32 => row[(x * 4) + 3] != 0,
         PixelFormat.GrayAlpha16 => row[(x * 2) + 1] != 0,
-        PixelFormat.Rgba64 => PixelAccess.ReadU16(row, (x * 8) + 6) != 0,
         _ => true,
     };
 
@@ -512,14 +515,6 @@ public sealed partial class RasterImage
                 }
             }
         });
-    }
-
-    /// <summary>Returns a copy of this 16-bit image with <paramref name="lut"/> applied to every color channel (not alpha).</summary>
-    private RasterImage ApplyLut16(ushort[] lut)
-    {
-        RasterImage result = CreateSameShape();
-        ApplyLut16To(result, lut);
-        return result;
     }
 
     /// <summary>Writes this 16-bit image's pixels into <paramref name="result"/> (same shape; may alias <c>this</c>) with <paramref name="lut"/> applied to every color channel (not alpha).</summary>
@@ -586,14 +581,6 @@ public sealed partial class RasterImage
     /// <summary>A new image with this image's size, format, resolution and profiles, and a zeroed pixel buffer.</summary>
     private RasterImage CreateSameShape() =>
         new(Width, Height, Format, DpiX, DpiY) { IccProfileData = IccProfileData, ExifProfileData = ExifProfileData, XmpProfileData = XmpProfileData };
-
-    /// <summary>Returns a copy of this image with <paramref name="lut"/> applied to every color channel (not alpha).</summary>
-    private RasterImage ApplyLut(byte[] lut)
-    {
-        RasterImage result = CreateSameShape();
-        ApplyLutTo(result, lut);
-        return result;
-    }
 
     /// <summary>
     /// Writes this image's pixels into <paramref name="result"/> (same shape, zeroed) with <paramref name="lut"/> applied to

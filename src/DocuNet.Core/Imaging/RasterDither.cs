@@ -11,10 +11,6 @@ internal static class RasterDither
         _ => ErrorDiffusion(source, threshold, DiffusionKernel.For(mode)),
     };
 
-    /// <summary>Converts with Floyd–Steinberg error diffusion; see <see cref="ErrorDiffusion"/>.</summary>
-    public static byte[] FloydSteinberg(RasterImage source, byte threshold) =>
-        ErrorDiffusion(source, threshold, DiffusionKernel.For(DitherMode.FloydSteinberg));
-
     /// <summary>
     /// Converts <paramref name="source"/> to packed <see cref="PixelFormat.Mono1"/> pixels with error diffusion and returns
     /// the new buffer (zero padding bits). Each row is first reduced to BT.601 gray luminance (as

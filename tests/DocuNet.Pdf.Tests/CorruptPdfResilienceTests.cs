@@ -938,11 +938,9 @@ public sealed class CorruptPdfResilienceTests
         {
             byte[] data = [.. "sample "u8, .. BitConverter.GetBytes(i)];
             uint s1 = 1;
-            uint s2 = 0;
             foreach (byte b in data)
             {
                 s1 = (s1 + b) % 65521;
-                s2 = (s2 + s1) % 65521;
             }
 
             if ((byte)s1 == last)

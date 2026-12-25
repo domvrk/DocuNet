@@ -22,7 +22,7 @@ internal sealed class LayoutContext(double pageHeight, int maxPages, Cancellatio
 
     private long _lines;
 
-    public List<DisplayItem> Items { get; private set; } = [];
+    public List<IDisplayItem> Items { get; private set; } = [];
 
     /// <summary>The height of a page's content area, in points.</summary>
     public double PageHeight { get; } = pageHeight;
@@ -96,7 +96,7 @@ internal sealed class LayoutContext(double pageHeight, int maxPages, Cancellatio
         double pageTop = PageTop(y);
         for (int i = Items.Count - 1; i >= 0; i--)
         {
-            DisplayItem item = Items[i];
+            IDisplayItem item = Items[i];
             if (item is BoxDecorationDisplay { Style: null })
             {
                 continue; // an ancestor's decoration, sized once its content is done
@@ -166,9 +166,9 @@ internal sealed class LayoutContext(double pageHeight, int maxPages, Cancellatio
     }
 
     /// <summary>Ends <paramref name="scope"/> and returns the fragment's items.</summary>
-    public List<DisplayItem> Restore(IsolationScope scope)
+    public List<IDisplayItem> Restore(IsolationScope scope)
     {
-        List<DisplayItem> fragment = Items;
+        List<IDisplayItem> fragment = Items;
         Items = scope.Items;
         Paginate = scope.Paginate;
         PendingMarkers = scope.Markers;
@@ -183,7 +183,7 @@ internal sealed class LayoutContext(double pageHeight, int maxPages, Cancellatio
         PendingMarkers.AddRange(snapshot);
     }
 
-    internal sealed record IsolationScope(List<DisplayItem> Items, bool Paginate, List<PendingMarker> Markers);
+    internal sealed record IsolationScope(List<IDisplayItem> Items, bool Paginate, List<PendingMarker> Markers);
 }
 
 /// <summary>Adjoining vertical margins being collapsed: the largest positive and the most negative margin.</summary>

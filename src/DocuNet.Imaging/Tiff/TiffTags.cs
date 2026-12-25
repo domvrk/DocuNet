@@ -35,7 +35,6 @@ internal static class TiffTags
 
     // Field types.
     public const ushort TypeByte = 1;
-    public const ushort TypeAscii = 2;
     public const ushort TypeShort = 3;
     public const ushort TypeLong = 4;
     public const ushort TypeRational = 5;

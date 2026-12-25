@@ -497,8 +497,8 @@ public sealed class PdfDocumentBuilder
         ImageEntry entry = image.Format switch
         {
             PixelFormat.GrayAlpha16 => EncodeGrayAlpha(image, options),
-            PixelFormat.Rgb24 => EncodeColor(image, image, options),
-            PixelFormat.Gray8 => EncodeColor(image, image, options),
+            PixelFormat.Rgb24 => EncodeColor(image, options),
+            PixelFormat.Gray8 => EncodeColor(image, options),
             PixelFormat.Mono1 => EncodeFlate(image, Pixels(image), "DeviceGray", bitsPerComponent: 1, colors: 1, options),
             PixelFormat.Rgba32 => EncodeRgba(image, options),
             _ => throw new ArgumentException($"Unsupported pixel format {image.Format}.", nameof(image)),
@@ -796,7 +796,7 @@ public sealed class PdfDocumentBuilder
         }
     }
 
-    private static ImageEntry EncodeColor(RasterImage source, RasterImage colorImage, PdfImageEncodingOptions options)
+    private static ImageEntry EncodeColor(RasterImage colorImage, PdfImageEncodingOptions options)
     {
         bool gray = colorImage.Format == PixelFormat.Gray8;
         string colorSpace = gray ? "DeviceGray" : "DeviceRGB";
@@ -809,12 +809,12 @@ public sealed class PdfDocumentBuilder
                 jpeg,
                 new EncodeOptions { Quality = options.JpegQuality });
 
-            var entries = ImageHeader(source.Width, source.Height, colorSpace, bitsPerComponent: 8);
+            var entries = ImageHeader(colorImage.Width, colorImage.Height, colorSpace, bitsPerComponent: 8);
             entries.Add(new("Filter", new PdfName("DCTDecode")));
             return new ImageEntry(entries, jpeg.ToArray(), SoftMask: null);
         }
 
-        return EncodeFlate(source, Pixels(colorImage), colorSpace, bitsPerComponent: 8, colors: gray ? 1 : 3, options);
+        return EncodeFlate(colorImage, Pixels(colorImage), colorSpace, bitsPerComponent: 8, colors: gray ? 1 : 3, options);
     }
 
     private static ImageEntry EncodeRgba(RasterImage image, PdfImageEncodingOptions options)
@@ -834,7 +834,7 @@ public sealed class PdfDocumentBuilder
         }
 
         var colorImage = new RasterImage(image.Width, image.Height, PixelFormat.Rgb24, rgb, image.DpiX, image.DpiY);
-        ImageEntry color = EncodeColor(image, colorImage, options);
+        ImageEntry color = EncodeColor(colorImage, options);
 
         // The alpha channel is always lossless: JPEG artefacts in a mask would show as halos.
         ImageEntry softMask = EncodeFlate(image, alpha, "DeviceGray", bitsPerComponent: 8, colors: 1, options);
@@ -854,7 +854,7 @@ public sealed class PdfDocumentBuilder
         }
 
         var colorImage = new RasterImage(image.Width, image.Height, PixelFormat.Gray8, gray, image.DpiX, image.DpiY);
-        ImageEntry color = EncodeColor(image, colorImage, options);
+        ImageEntry color = EncodeColor(colorImage, options);
 
         // The alpha channel is always lossless: JPEG artefacts in a mask would show as halos.
         ImageEntry softMask = EncodeFlate(image, alpha, "DeviceGray", bitsPerComponent: 8, colors: 1, options);

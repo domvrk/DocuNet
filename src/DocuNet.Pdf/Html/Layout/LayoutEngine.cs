@@ -19,8 +19,6 @@ internal readonly record struct BoxMetrics(
 {
     public double BorderBoxWidth => BorderLeft + PaddingLeft + ContentWidth + PaddingRight + BorderRight;
 
-    public double MarginBoxWidth => MarginLeft + BorderBoxWidth + MarginRight;
-
     public double Top => BorderTop + PaddingTop;
 
     public double Bottom => PaddingBottom + BorderBottom;
@@ -50,8 +48,6 @@ internal sealed class LayoutEngine
         _inline = new InlineLayout(context, this);
         _tables = new TableLayout(context, this);
     }
-
-    public LayoutContext Context => _context;
 
     /// <summary>Drops a pending <c>break-after: page</c>, so it cannot take effect outside the content that set it (a table cell).</summary>
     public void ClearPendingBreakAfter() => _pendingBreakAfter = false;
@@ -443,7 +439,7 @@ internal sealed class LayoutEngine
     /// Lays out an inline-block (shrink-to-fit width) into a separate fragment positioned with its margin box at the
     /// origin; returns the margin-box size and the fragment's items.
     /// </summary>
-    public (double Width, double Height, List<DisplayItem> Items) LayoutInlineBlock(BlockBox box, double availableWidth)
+    public (double Width, double Height, List<IDisplayItem> Items) LayoutInlineBlock(BlockBox box, double availableWidth)
     {
         ComputedStyle style = box.Style;
         double? fixedWidth = null;
@@ -458,7 +454,7 @@ internal sealed class LayoutEngine
         BoxMetrics m = ResolveHorizontal(style, availableWidth, fixedWidth);
         LayoutContext.IsolationScope scope = _context.Isolate();
         double height;
-        List<DisplayItem> items;
+        List<IDisplayItem> items;
         try
         {
             double top = Math.Max(0, style.Margin.Top.Resolve(availableWidth));

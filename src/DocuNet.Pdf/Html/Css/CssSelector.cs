@@ -178,18 +178,12 @@ internal sealed class CssSelector
 
     public CssCompound Subject => Compounds[0];
 
-    public bool Matches(HtmlElement element)
-    {
-        int budget = MatchBudget;
-        return MatchFrom(0, element, ref budget);
-    }
-
     /// <summary>
     /// Whether the selector matches <paramref name="element"/>; each matching step (and the class and attribute tests
     /// within it) is charged to <paramref name="cssBudget"/> as it is taken.
     /// </summary>
     /// <exception cref="HtmlToPdfException">The CSS work exceeds <see cref="HtmlToPdfOptions.MaxCssWork"/>.</exception>
-    public bool Matches(HtmlElement element, HtmlConversionBudget cssBudget)
+    public bool Matches(HtmlElement element, HtmlConversionBudget? cssBudget = null)
     {
         int budget = MatchBudget;
         return MatchFrom(0, element, ref budget, cssBudget);

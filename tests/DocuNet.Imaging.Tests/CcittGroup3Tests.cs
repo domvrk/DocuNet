@@ -558,7 +558,6 @@ public sealed class CcittGroup3Tests
         Assert.True(out1792.AsSpan().IndexOfAnyExcept((byte)0xFF) < 0);
 
         // Case 2: a 10-bit row (ending at bit 2 of byte 1) followed immediately by a mid-byte EOL + second row.
-        // Row 0 (width 4): white 2 (0111) + black 2 (11) -> 6 bits, or white 0 (00110101, 8 bits) + black 2 (11, 2 bits) = 10 bits.
         string row10Bits = WhiteCode(0) + "11"; // 8 + 2 = 10 bits (width 2: all black)
         string row2 = WhiteCode(2); // 4 bits (width 2: all white)
         byte[] midByteEol = Bits(Eol + row10Bits + Eol + row2);

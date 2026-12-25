@@ -40,16 +40,6 @@ internal readonly record struct PdfMatrix(double A, double B, double C, double D
         }
     }
 
-    /// <summary>The smallest factor by which the matrix stretches a vector (its smallest singular value).</summary>
-    public double MinScale
-    {
-        get
-        {
-            double max = MaxScale;
-            return max > 0 ? Math.Abs(Determinant) / max : 0;
-        }
-    }
-
     /// <summary>Returns <c>this × other</c>: apply this matrix first, then <paramref name="other"/>.</summary>
     public PdfMatrix Multiply(PdfMatrix other) => new(
         (A * other.A) + (B * other.C),
@@ -61,9 +51,6 @@ internal readonly record struct PdfMatrix(double A, double B, double C, double D
 
     /// <summary>Transforms a point.</summary>
     public (double X, double Y) Apply(double x, double y) => ((A * x) + (C * y) + E, (B * x) + (D * y) + F);
-
-    /// <summary>Transforms a vector (ignores the translation).</summary>
-    public (double X, double Y) ApplyVector(double x, double y) => ((A * x) + (C * y), (B * x) + (D * y));
 
     /// <summary>Inverts the matrix; false (and the identity) for a singular or non-finite matrix.</summary>
     public bool TryInvert(out PdfMatrix inverse)

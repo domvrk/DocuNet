@@ -361,7 +361,6 @@ internal sealed class TableLayout(LayoutContext context, LayoutEngine engine)
             }
         }
 
-        table.ColumnCount = columns;
         return columns;
     }
 

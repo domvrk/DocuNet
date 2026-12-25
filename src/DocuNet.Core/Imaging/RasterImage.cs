@@ -173,9 +173,7 @@ public sealed partial class RasterImage
     /// <c>Bgra32</c>, <c>Rgb48</c>, <c>Rgba64</c>) or gray (<c>Gray8</c>, <c>Mono1</c>, <c>GrayAlpha16</c>, <c>Gray16</c>),
     /// so that a color profile valid for one is valid for the other.
     /// </summary>
-    internal static bool IsSameColorFamily(PixelFormat a, PixelFormat b) => IsGrayFamily(a) == IsGrayFamily(b);
-
-    private static bool IsGrayFamily(PixelFormat format) => format.IsGrayFamily();
+    internal static bool IsSameColorFamily(PixelFormat a, PixelFormat b) => a.IsGrayFamily() == b.IsGrayFamily();
 
     private byte[] CopyPixels()
     {

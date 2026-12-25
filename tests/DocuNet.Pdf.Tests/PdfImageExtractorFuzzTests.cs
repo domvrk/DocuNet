@@ -169,7 +169,7 @@ public sealed class PdfImageExtractorFuzzTests
         var codec = new PdfCodec(Limits);
         try
         {
-            using Core.Documents.Document document = Decode(codec, pdf);
+            using Core.Documents.Document document = codec.Decode(new MemoryStream(pdf, writable: false));
             foreach (Core.Documents.DocumentPage page in document.Pages)
             {
                 ok &= Attempt(() => page.RenderToRaster(36), context);
@@ -284,11 +284,4 @@ public sealed class PdfImageExtractorFuzzTests
                 return (rng.Next(2) == 0 ? PdfNull.Instance : A(I(rng.Next())), 1);
         }
     }
-
-    /// <summary>
-    /// Decodes <paramref name="pdf"/>. The codec reads a seekable input in place while pages render, so the input is
-    /// left open (a MemoryStream over an array holds no resources); the returned document owns the reader.
-    /// </summary>
-    private static Core.Documents.Document Decode(PdfCodec codec, byte[] pdf) =>
-        codec.Decode(new MemoryStream(pdf, writable: false));
 }

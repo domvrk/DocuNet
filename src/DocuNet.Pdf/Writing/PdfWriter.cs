@@ -454,7 +454,7 @@ public sealed class PdfWriter
     }
 
     /// <summary>
-    /// Serializes a direct object (anything but a stream, which must be an indirect object) to PDF syntax bytes.
+    /// Serializes a PDF object (including streams) to PDF syntax bytes.
     /// </summary>
     public static byte[] Serialize(PdfObject value)
     {

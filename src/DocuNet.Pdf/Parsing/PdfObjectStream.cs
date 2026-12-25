@@ -88,9 +88,6 @@ internal sealed class PdfObjectStream
         _ends = ComputeEnds(_index, bodyLength);
     }
 
-    /// <summary>The size of the decoded data held by this instance.</summary>
-    internal int DecodedLength => _data.Length;
-
     /// <summary>
     /// The approximate memory held by this instance: the decoded data, the member index and ends, and the lookup by
     /// object number. That lookup is only built when needed, but always counted, so the size never changes while cached.

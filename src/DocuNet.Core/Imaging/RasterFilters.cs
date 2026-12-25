@@ -18,16 +18,13 @@ internal delegate void FilteredRowHandler(int y, ReadOnlySpan<double> row);
 /// </summary>
 internal static class RasterFilters
 {
-    /// <summary>The number of float channels per pixel of <paramref name="format"/>.</summary>
-    public static int Channels(PixelFormat format) => RasterResizer.ChannelCount(format);
-
     /// <summary>
     /// The number of integer lanes per pixel used by <see cref="DecodeIntegers"/> and <see cref="WritePixelAverage"/>:
     /// the channel count, except for <see cref="PixelFormat.Rgba64"/>, whose exact premultiplied colors <c>C·A</c>
     /// (up to 32 bits) are split into high and low 16-bit halves (7 lanes: <c>Ch₀..₂, A, Cl₀..₂</c>) so the 64-bit sums
     /// of a <see cref="RasterImage.MaxBoxBlurRadius"/> window cannot overflow.
     /// </summary>
-    public static int IntegerLanes(PixelFormat format) => format == PixelFormat.Rgba64 ? 7 : Channels(format);
+    public static int IntegerLanes(PixelFormat format) => format == PixelFormat.Rgba64 ? 7 : format.GetChannelCount();
 
     /// <summary>Decodes row <paramref name="y"/> of <paramref name="source"/> to float channels (premultiplied for <see cref="PixelFormat.Rgba32"/>).</summary>
     public static void DecodeRow(RasterImage source, int y, Span<float> dst)
@@ -308,7 +305,7 @@ internal static class RasterFilters
     {
         int width = source.Width;
         int height = source.Height;
-        int channels = Channels(source.Format);
+        int channels = source.Format.GetChannelCount();
         int radius = kernel.Length / 2;
         int rowLength = width * channels;
         int ringSize = (int)Math.Min((2L * radius) + 1, height);
@@ -439,7 +436,7 @@ internal static class RasterFilters
     {
         int width = source.Width;
         int height = source.Height;
-        int channels = Channels(source.Format);
+        int channels = source.Format.GetChannelCount();
         int rowLength = width * channels;
         int rx = kernelWidth / 2;
         int ry = kernelHeight / 2;

@@ -43,7 +43,7 @@ internal static class RasterWarper
         PixelFormat format = source.Format;
         int dstStride = format.CalculateStride(dstWidth);
         byte[] result = new byte[format.CalculateBufferSize(dstWidth, dstHeight)];
-        int channels = RasterResizer.ChannelCount(format);
+        int channels = format.GetChannelCount();
 
         double[] bgArray = new double[4];
         DecodeColor(background, format, bgArray);
@@ -53,10 +53,6 @@ internal static class RasterWarper
         byte[] bgPixelArray = new byte[8];
         RasterResizer.EncodePixel(bgArray.AsSpan(0, channels), format, 0, bgPixelArray, 1.0);
         bool bgMonoWhite = format == PixelFormat.Mono1 && (bgPixelArray[0] & 0x80) != 0;
-        if (format == PixelFormat.Mono1)
-        {
-            Array.Clear(bgPixelArray);
-        }
 
         ParallelRows.ForRange(dstWidth, dstHeight, (startY, endY) =>
         {

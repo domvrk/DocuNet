@@ -553,7 +553,6 @@ public class PdfRenderFidelityTests
 
     private static byte[] AnnotatedPdf(Func<PdfWriter, PdfDictionary> annotation, string content = "", int rotate = 0)
     {
-        // The page dictionary is written after the resources, so it can hold the array created with them.
         var annotations = new List<PdfObject>();
         using var output = new MemoryStream();
         var writer = new PdfWriter(output);

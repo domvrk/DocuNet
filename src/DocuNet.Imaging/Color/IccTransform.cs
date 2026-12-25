@@ -350,7 +350,7 @@ internal sealed class IccTransform
     {
         if (double.IsNaN(linear) || linear <= 0)
         {
-            return 0; // also NaN
+            return 0;
         }
 
         return linear >= 1 ? (byte)255 : EncodeLut[(int)((linear * (EncodeLutSize - 1)) + 0.5)];

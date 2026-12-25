@@ -229,9 +229,6 @@ public static class ExifMetadata
     internal static ReadOnlySpan<byte> SkipJpegIdentifier(ReadOnlySpan<byte> exif) =>
         exif.StartsWith(JpegIdentifier) ? exif[JpegIdentifier.Length..] : exif;
 
-    /// <summary>True when <paramref name="exif"/> starts with a TIFF header (<c>II*\0</c> or <c>MM\0*</c>).</summary>
-    internal static bool HasTiffHeader(ReadOnlySpan<byte> exif) => TryReadHeader(exif, out _, out _);
-
     private static bool TryReadHeader(ReadOnlySpan<byte> exif, out bool bigEndian, out uint ifdOffset)
     {
         bigEndian = false;

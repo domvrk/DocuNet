@@ -354,7 +354,7 @@ public sealed class RasterImageDrawingTests
     [Fact]
     public void Blend_Modes_Apply_To_Shapes()
     {
-        RasterImage result = Solid(4, 4, PixelFormat.Rgb24, new RgbaColor(200, 100, 50))
+        RasterImage result = RasterImageLayoutTests.Solid(4, 4, PixelFormat.Rgb24, new RgbaColor(200, 100, 50))
             .Draw(c => c.FillRectangle(0, 0, 4, 4, new RgbaColor(128, 255, 0), BlendMode.Multiply));
         Assert.Equal(new RgbaColor(100, 100, 0), result.GetPixel(2, 2));
     }
@@ -653,7 +653,7 @@ public sealed class RasterImageDrawingTests
     [Fact]
     public void Off_Canvas_Text_Allocates_Almost_Nothing_And_Paints_Nothing()
     {
-        RasterImage source = Solid(8, 8, PixelFormat.Rgba32, Blue);
+        RasterImage source = RasterImageLayoutTests.Solid(8, 8, PixelFormat.Rgba32, Blue);
         string eights = new('8', 100);
         long used = 0;
         RasterImage result = source.Draw(c =>
@@ -678,7 +678,7 @@ public sealed class RasterImageDrawingTests
     {
         // The stem of 'I' (x = 0.139 em, pen radius 0.042 em) at 1e15 px crosses the canvas: its 4.2e13 px pen covers it.
         long used = 0;
-        RasterImage result = Solid(8, 8, PixelFormat.Rgba32, Blue).Draw(c =>
+        RasterImage result = RasterImageLayoutTests.Solid(8, 8, PixelFormat.Rgba32, Blue).Draw(c =>
         {
             c.DrawText("I", 100, 100, 10, Red);
             long start = GC.GetAllocatedBytesForCurrentThread();
@@ -716,7 +716,7 @@ public sealed class RasterImageDrawingTests
     public void Huge_Circles_Stay_Inside_Their_Mathematical_Bounds()
     {
         // The circle's leftmost point is x = 9: nothing on an 8 x 8 canvas.
-        RasterImage source = Solid(8, 8, PixelFormat.Rgba32, Blue);
+        RasterImage source = RasterImageLayoutTests.Solid(8, 8, PixelFormat.Rgba32, Blue);
         Assert.Equal(source.ReadOnlyData.ToArray(), source.Draw(c => c.FillCircle(1e8 + 9, 0, 1e8, RgbaColor.White)).ReadOnlyData.ToArray());
 
         // Its edge at x = 4 (to within 1e-7 px over these rows): columns 4..7 filled, 0..3 untouched.
@@ -752,11 +752,11 @@ public sealed class RasterImageDrawingTests
         Assert.All(FilterTestSupport.Pixels(single), p => Assert.Equal(RgbaColor.White, p));
 
         // Direction (1, -1): pixels with x > y project far past the end, x < y far before the start, x = y onto it.
-        RasterImage two = Solid(4, 4, PixelFormat.Rgb24, Blue)
+        RasterImage two = RasterImageLayoutTests.Solid(4, 4, PixelFormat.Rgb24, Blue)
             .Draw(c => c.FillLinearGradient(0, 0, 1e-155, -1e-155, [new(0, RgbaColor.Black), new(1, RgbaColor.White)]));
         AssertRegion(two, (x, y) => x > y ? RgbaColor.White : RgbaColor.Black);
 
-        RasterImage subnormal = Solid(2, 2, PixelFormat.Rgb24, Blue)
+        RasterImage subnormal = RasterImageLayoutTests.Solid(2, 2, PixelFormat.Rgb24, Blue)
             .Draw(c => c.FillLinearGradient(0, 0, double.Epsilon, 0, [new(0, RgbaColor.Black), new(1, RgbaColor.White)]));
         Assert.All(FilterTestSupport.Pixels(subnormal), p => Assert.Equal(RgbaColor.White, p));
     }
@@ -782,13 +782,13 @@ public sealed class RasterImageDrawingTests
     public void Degenerate_Gradients_Use_The_Last_Of_Duplicate_Terminal_Stops()
     {
         GradientStop[] stops = [new(1, RgbaColor.White), new(1, RgbaColor.Black)];
-        RasterImage radial = Solid(3, 3, PixelFormat.Rgb24, Blue).Draw(c => c.FillRadialGradient(1, 1, 0, stops));
+        RasterImage radial = RasterImageLayoutTests.Solid(3, 3, PixelFormat.Rgb24, Blue).Draw(c => c.FillRadialGradient(1, 1, 0, stops));
         Assert.All(FilterTestSupport.Pixels(radial), p => Assert.Equal(RgbaColor.Black, p));
-        RasterImage linear = Solid(3, 3, PixelFormat.Rgb24, Blue).Draw(c => c.FillLinearGradient(1, 1, 1, 1, stops));
+        RasterImage linear = RasterImageLayoutTests.Solid(3, 3, PixelFormat.Rgb24, Blue).Draw(c => c.FillLinearGradient(1, 1, 1, 1, stops));
         Assert.All(FilterTestSupport.Pixels(linear), p => Assert.Equal(RgbaColor.Black, p));
 
         // At exactly a shared offset the later stop wins; before the first offset, the first stop.
-        RasterImage start = Solid(3, 1, PixelFormat.Rgb24, Blue)
+        RasterImage start = RasterImageLayoutTests.Solid(3, 1, PixelFormat.Rgb24, Blue)
             .Draw(c => c.FillLinearGradient(0.5, 0, 2.5, 0, [new(0, Red), new(0, RgbaColor.White), new(1, RgbaColor.Black)]));
         Assert.Equal(RgbaColor.White, start.GetPixel(0, 0));
     }
@@ -804,8 +804,8 @@ public sealed class RasterImageDrawingTests
         }
 
         GradientStop[] reversed = [.. stops.Reverse()];
-        RasterImage a = Solid(33, 1, PixelFormat.Rgb24, Blue).Draw(c => c.FillLinearGradient(0.5, 0, 32.5, 0, stops));
-        RasterImage b = Solid(33, 1, PixelFormat.Rgb24, Blue).Draw(c => c.FillLinearGradient(0.5, 0, 32.5, 0, reversed));
+        RasterImage a = RasterImageLayoutTests.Solid(33, 1, PixelFormat.Rgb24, Blue).Draw(c => c.FillLinearGradient(0.5, 0, 32.5, 0, stops));
+        RasterImage b = RasterImageLayoutTests.Solid(33, 1, PixelFormat.Rgb24, Blue).Draw(c => c.FillLinearGradient(0.5, 0, 32.5, 0, reversed));
         Assert.Equal(a.ReadOnlyData.ToArray(), b.ReadOnlyData.ToArray());
         for (int x = 0; x < 33; x++)
         {
@@ -925,7 +925,7 @@ public sealed class RasterImageDrawingTests
             .DrawLine(0, 4.5, 100, 4.5, RgbaColor.Black, 1)
             .DrawPolygon([(10, 0), (20, 0), (20, 6)], RgbaColor.Black, 2)
             .FillPolygon([(11, 0), (30, 0), (30, 30), (11, 30)], RgbaColor.Black)
-            .DrawImage(Solid(8, 2, PixelFormat.Gray8, RgbaColor.Black), 9, 4));
+            .DrawImage(RasterImageLayoutTests.Solid(8, 2, PixelFormat.Gray8, RgbaColor.Black), 9, 4));
 
         RasterImageLayoutTests.AssertMono1PaddingIsZero(result);
         Assert.Equal(RgbaColor.Black, result.GetPixel(12, 0));
@@ -978,9 +978,6 @@ public sealed class RasterImageDrawingTests
         RasterImageLayoutTests.Solid(width, height, format, RgbaColor.White);
 
     private static RasterImage Transparent(int width, int height) => new(width, height, PixelFormat.Rgba32);
-
-    private static RasterImage Solid(int width, int height, PixelFormat format, RgbaColor color) =>
-        RasterImageLayoutTests.Solid(width, height, format, color);
 
     /// <summary>The total alpha of an <see cref="PixelFormat.Rgba32"/> image, in pixels (the painted area for an opaque color).</summary>
     private static double CoverageSum(RasterImage image)

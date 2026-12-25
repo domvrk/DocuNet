@@ -449,7 +449,14 @@ internal sealed class Vp8Decoder
         int uvMode = ModeDc;
         if (br.ReadBool(142))
         {
-            uvMode = !br.ReadBool(114) ? ModeVe : ReadTmOrHe(br);
+            if (!br.ReadBool(114))
+            {
+                uvMode = ModeVe;
+            }
+            else
+            {
+                uvMode = br.ReadBool(183) ? ModeTm : ModeHe;
+            }
         }
 
         return new Macroblock(segment, skip, isI4x4, yMode, uvMode);
@@ -494,12 +501,11 @@ internal sealed class Vp8Decoder
 
         uint tnz = _nzTop[mbX] & 0x0F;
         uint lnz = _nzLeft & 0x0F;
-        uint nonZeroY = 0;
+        bool hasNonZero = false;
         int blockIndex = 0;
         for (int y = 0; y < 4; y++)
         {
             uint l = lnz & 1;
-            uint nzCoefficients = 0;
             for (int x = 0; x < 4; x++, blockIndex++)
             {
                 int ctx = (int)(l + (tnz & 1));
@@ -507,20 +513,17 @@ internal sealed class Vp8Decoder
                 int nz = ReadCoefficients(tokens, acType, ctx, q.Y1Dc, q.Y1Ac, first, target);
                 l = nz > first ? 1u : 0u;
                 tnz = (tnz >> 1) | (l << 7);
-                nzCoefficients = NzCodeBits(nzCoefficients, nz, target[0] != 0);
+                hasNonZero |= nz > 1 || target[0] != 0;
             }
 
             tnz >>= 4;
             lnz = (lnz >> 1) | (l << 7);
-            nonZeroY = (nonZeroY << 8) | nzCoefficients;
         }
 
         uint outTnz = tnz;
         uint outLnz = lnz >> 4;
-        uint nonZeroUv = 0;
         for (int ch = 0; ch < 4; ch += 2)
         {
-            uint nzCoefficients = 0;
             tnz = _nzTop[mbX] >> (4 + ch);
             lnz = _nzLeft >> (4 + ch);
             for (int y = 0; y < 2; y++)
@@ -533,34 +536,20 @@ internal sealed class Vp8Decoder
                     int nz = ReadCoefficients(tokens, 2, ctx, q.UvDc, q.UvAc, 0, target);
                     l = nz > 0 ? 1u : 0u;
                     tnz = (tnz >> 1) | (l << 3);
-                    nzCoefficients = NzCodeBits(nzCoefficients, nz, target[0] != 0);
+                    hasNonZero |= nz > 1 || target[0] != 0;
                 }
 
                 tnz >>= 2;
                 lnz = (lnz >> 1) | (l << 5);
             }
 
-            nonZeroUv |= nzCoefficients << (4 * ch);
             outTnz |= (tnz << 4) << ch;
             outLnz |= (lnz & 0xF0) << ch;
         }
 
         _nzTop[mbX] = outTnz;
         _nzLeft = outLnz;
-        return (nonZeroY | nonZeroUv) == 0;
-    }
-
-    private static int ReadTmOrHe(Vp8BoolDecoder br) => br.ReadBool(183) ? ModeTm : ModeHe;
-
-    private static uint NzCodeBits(uint nzCoefficients, int nz, bool dcNonZero)
-    {
-        uint code = dcNonZero ? 1u : 0u;
-        if (nz > 1)
-        {
-            code = nz > 3 ? 3u : 2u;
-        }
-
-        return (nzCoefficients << 2) | code;
+        return !hasNonZero;
     }
 
     /// <summary>

@@ -46,9 +46,6 @@ internal sealed class TableBox(ComputedStyle style, HtmlElement? element) : Layo
     public List<TableRowBox> Rows { get; } = [];
 
     public int HeaderRowCount { get; set; }
-
-    /// <summary>The column count, computed when cells are placed in the grid.</summary>
-    public int ColumnCount { get; set; }
 }
 
 internal sealed class TableRowBox(ComputedStyle style, HtmlElement? element) : LayoutBox(style, element)

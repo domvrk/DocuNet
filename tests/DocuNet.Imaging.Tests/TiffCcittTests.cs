@@ -329,8 +329,6 @@ public sealed class TiffCcittTests
         }
     }
 
-    // ---------------------------------------------------------------------------------------------------------
-
     private static string Repeat(string value, int count) => string.Concat(Enumerable.Repeat(value, count));
 
     private static byte ReverseBits(byte value)

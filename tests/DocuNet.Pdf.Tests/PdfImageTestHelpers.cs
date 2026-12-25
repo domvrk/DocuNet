@@ -145,7 +145,7 @@ internal static class PdfImageTestHelpers
     }
 }
 
-/// <summary>A write-only, non-seekable stream wrapper (like a network or HTTP response stream).</summary>
+/// <summary>A non-seekable, single-direction stream wrapper (read-only or write-only).</summary>
 internal sealed class ForwardOnlyStream(Stream inner, bool readable) : Stream
 {
     public override bool CanRead => readable;

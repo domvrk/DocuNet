@@ -31,7 +31,7 @@ public sealed class RasterImageBinarizeAndDitherTests
     [Fact]
     public void Otsu_Threshold_Of_Uniform_And_Two_Level_Images()
     {
-        Assert.Equal(128, FilterTestSupport.Solid(5, 5, PixelFormat.Gray8, new RgbaColor(37, 37, 37)).ComputeOtsuThreshold());
+        Assert.Equal(128, RasterImageLayoutTests.Solid(5, 5, PixelFormat.Gray8, new RgbaColor(37, 37, 37)).ComputeOtsuThreshold());
         Assert.Equal(128, new RasterImage(3, 3, PixelFormat.Mono1).ComputeOtsuThreshold());
 
         // Two levels: every boundary between them ties; the middle of the run is taken, plus one.
@@ -187,8 +187,8 @@ public sealed class RasterImageBinarizeAndDitherTests
     [InlineData(ThresholdMode.Sauvola, 3.0)]
     public void Adaptive_Modes_Keep_Uniform_White_And_Black_Exact(ThresholdMode mode, double sensitivity)
     {
-        RasterImage white = FilterTestSupport.Solid(17, 9, PixelFormat.Gray8, RgbaColor.White).Binarize(mode, windowSize: 5, sensitivity: sensitivity);
-        RasterImage black = FilterTestSupport.Solid(17, 9, PixelFormat.Rgb24, RgbaColor.Black).Binarize(mode, windowSize: 5, sensitivity: sensitivity);
+        RasterImage white = RasterImageLayoutTests.Solid(17, 9, PixelFormat.Gray8, RgbaColor.White).Binarize(mode, windowSize: 5, sensitivity: sensitivity);
+        RasterImage black = RasterImageLayoutTests.Solid(17, 9, PixelFormat.Rgb24, RgbaColor.Black).Binarize(mode, windowSize: 5, sensitivity: sensitivity);
         Assert.All(FilterTestSupport.Pixels(white), p => Assert.Equal(RgbaColor.White, p));
         Assert.All(FilterTestSupport.Pixels(black), p => Assert.Equal(RgbaColor.Black, p));
     }
@@ -374,8 +374,8 @@ public sealed class RasterImageBinarizeAndDitherTests
     [MemberData(nameof(DitheringModes))]
     public void Solid_White_And_Black_Stay_Exact(DitherMode mode)
     {
-        RasterImage white = FilterTestSupport.Solid(13, 5, PixelFormat.Rgb24, RgbaColor.White);
-        RasterImage black = FilterTestSupport.Solid(13, 5, PixelFormat.Gray8, RgbaColor.Black);
+        RasterImage white = RasterImageLayoutTests.Solid(13, 5, PixelFormat.Rgb24, RgbaColor.White);
+        RasterImage black = RasterImageLayoutTests.Solid(13, 5, PixelFormat.Gray8, RgbaColor.Black);
         foreach (byte threshold in new byte[] { 0, 1, 128, 255 })
         {
             RasterImage w = white.ConvertTo(PixelFormat.Mono1, mode, threshold);
@@ -394,7 +394,7 @@ public sealed class RasterImageBinarizeAndDitherTests
     {
         foreach (byte level in new byte[] { 64, 128, 192 })
         {
-            RasterImage gray = FilterTestSupport.Solid(64, 64, PixelFormat.Gray8, new RgbaColor(level, level, level));
+            RasterImage gray = RasterImageLayoutTests.Solid(64, 64, PixelFormat.Gray8, new RgbaColor(level, level, level));
             RasterImage dithered = gray.ConvertTo(PixelFormat.Mono1, mode);
             double fraction = FilterTestSupport.Pixels(dithered).Count(p => p == RgbaColor.White) / (64.0 * 64);
             // Atkinson passes on only 3/4 of the error by design, which pushes light and dark grays apart.
@@ -468,7 +468,7 @@ public sealed class RasterImageBinarizeAndDitherTests
         // Exactly a quarter of the cells of an 8 x 8 tile turn white for gray 64 at the default threshold.
         if (n == 8)
         {
-            RasterImage quarter = FilterTestSupport.Solid(16, 16, PixelFormat.Gray8, new RgbaColor(64, 64, 64)).ConvertTo(PixelFormat.Mono1, mode);
+            RasterImage quarter = RasterImageLayoutTests.Solid(16, 16, PixelFormat.Gray8, new RgbaColor(64, 64, 64)).ConvertTo(PixelFormat.Mono1, mode);
             Assert.Equal(64, FilterTestSupport.Pixels(quarter).Count(p => p == RgbaColor.White));
         }
     }

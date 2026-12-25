@@ -45,18 +45,15 @@ internal static class PdfPageRenderer
         return IsUsable(page.MediaBox) ? page.MediaBox : PdfRectangle.Letter;
     }
 
-    /// <summary>Renders <paramref name="page"/> (see the class remarks).</summary>
+    /// <summary>
+    /// Renders <paramref name="page"/>; in lenient mode (<paramref name="warnings"/>) corrupt elements are skipped and
+    /// recorded instead of failing the page. Limit violations throw in every mode.
+    /// </summary>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="dpi"/> is not a positive finite number.</exception>
     /// <exception cref="ImageCodecException">
     /// The output, an image, the content or the amount of drawing work exceeds <paramref name="limits"/> or the render
     /// budget, or embedded JPEG data is corrupt.
     /// </exception>
-    public static RasterImage Render(PdfPage page, double dpi, ImageDecodeLimits limits) => Render(page, dpi, limits, PdfWarnings.Strict);
-
-    /// <summary>
-    /// Renders <paramref name="page"/>; in lenient mode (<paramref name="warnings"/>) corrupt elements are skipped and
-    /// recorded instead of failing the page. Limit violations throw in every mode.
-    /// </summary>
     public static RasterImage Render(PdfPage page, double dpi, ImageDecodeLimits limits, PdfWarnings warnings)
     {
         ArgumentNullException.ThrowIfNull(page);

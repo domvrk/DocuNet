@@ -63,8 +63,6 @@ internal static class PngDecoder
 
     private static readonly (int X, int Y, int Dx, int Dy)[] SinglePass = [(0, 0, 1, 1)];
 
-    public static RasterImage Decode(byte[] data, ImageDecodeLimits limits) => Decode(data, limits, preserveHighBitDepth: false);
-
     /// <summary>
     /// Decodes a PNG; with <paramref name="preserveHighBitDepth"/>, 16-bit images decode to <c>Gray16</c>, <c>Rgb48</c> or
     /// (with alpha or <c>tRNS</c>) <c>Rgba64</c> at full precision instead of keeping the high byte of every sample.
@@ -88,17 +86,11 @@ internal static class PngDecoder
     /// <summary>
     /// Reads the chunks before the image data: the size from <c>IHDR</c>, the resolution from <c>pHYs</c>, and
     /// <c>PLTE</c>/<c>tRNS</c>, which decide the decoded pixel format. Stops at the first <c>IDAT</c> chunk header, or where
-    /// a file cut off between chunks ends.
-    /// </summary>
-    /// <exception cref="ImageCodecException">A header chunk is malformed or truncated, or the image is over the limits.</exception>
-    public static ValueTask<DocumentInfo> IdentifyAsync(HeaderReader reader, ImageDecodeLimits limits) =>
-        IdentifyAsync(reader, limits, preserveHighBitDepth: false);
-
-    /// <summary>
-    /// As <see cref="IdentifyAsync(HeaderReader, ImageDecodeLimits)"/>; with <paramref name="preserveHighBitDepth"/> the
-    /// reported pixel format of a 16-bit image is the one <see cref="Decode(byte[], ImageDecodeLimits, bool, CancellationToken)"/> returns
+    /// a file cut off between chunks ends. With <paramref name="preserveHighBitDepth"/> the reported pixel format of a
+    /// 16-bit image is the one <see cref="Decode(byte[], ImageDecodeLimits, bool, CancellationToken)"/> returns
     /// (<c>Gray16</c>, <c>Rgb48</c> or <c>Rgba64</c>).
     /// </summary>
+    /// <exception cref="ImageCodecException">A header chunk is malformed or truncated, or the image is over the limits.</exception>
     public static async ValueTask<DocumentInfo> IdentifyAsync(HeaderReader reader, ImageDecodeLimits limits, bool preserveHighBitDepth)
     {
         byte[] prefix = new byte[8];

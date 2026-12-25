@@ -159,7 +159,7 @@ public sealed class RasterImageCompositingTests
         RasterImage overlay = new(1, 2, PixelFormat.Rgba32); // fully transparent
 
         Assert.Equal(before, baseImage.DrawImage(overlay, 1, 0, alphaMode: AlphaCompositionMode.Dest).ReadOnlyData.ToArray());
-        Assert.Equal(before, baseImage.DrawImage(Solid(3, 2, PixelFormat.Rgba32, RgbaColor.White), alphaMode: AlphaCompositionMode.Dest).ReadOnlyData.ToArray());
+        Assert.Equal(before, baseImage.DrawImage(RasterImageLayoutTests.Solid(3, 2, PixelFormat.Rgba32, RgbaColor.White), alphaMode: AlphaCompositionMode.Dest).ReadOnlyData.ToArray());
         Assert.Equal(before, baseImage.Draw(c => c.DrawImage(overlay, 1, 0, alphaMode: AlphaCompositionMode.Dest)).ReadOnlyData.ToArray());
 
         RasterImage over = baseImage.DrawImage(overlay, 1, 0);
@@ -186,8 +186,8 @@ public sealed class RasterImageCompositingTests
     [Fact]
     public void Opacity_Zero_Leaves_The_Image_Unchanged_And_One_Is_Full_Strength()
     {
-        RasterImage baseImage = Solid(4, 3, PixelFormat.Rgba32, new RgbaColor(10, 20, 30, 200));
-        RasterImage overlay = Solid(4, 3, PixelFormat.Rgba32, new RgbaColor(250, 0, 0, 255));
+        RasterImage baseImage = RasterImageLayoutTests.Solid(4, 3, PixelFormat.Rgba32, new RgbaColor(10, 20, 30, 200));
+        RasterImage overlay = RasterImageLayoutTests.Solid(4, 3, PixelFormat.Rgba32, new RgbaColor(250, 0, 0, 255));
         Assert.Equal(baseImage.ReadOnlyData.ToArray(), baseImage.DrawImage(overlay, opacity: 0).ReadOnlyData.ToArray());
         Assert.Equal(overlay.ReadOnlyData.ToArray(), baseImage.DrawImage(overlay, opacity: 1).ReadOnlyData.ToArray());
 
@@ -200,8 +200,8 @@ public sealed class RasterImageCompositingTests
     [Fact]
     public void Rgba32_Results_With_Zero_Alpha_Are_Transparent_Black()
     {
-        RasterImage baseImage = Solid(3, 3, PixelFormat.Rgba32, new RgbaColor(200, 100, 50, 255));
-        RasterImage overlay = Solid(3, 3, PixelFormat.Rgba32, new RgbaColor(1, 2, 3, 255));
+        RasterImage baseImage = RasterImageLayoutTests.Solid(3, 3, PixelFormat.Rgba32, new RgbaColor(200, 100, 50, 255));
+        RasterImage overlay = RasterImageLayoutTests.Solid(3, 3, PixelFormat.Rgba32, new RgbaColor(1, 2, 3, 255));
         foreach (AlphaCompositionMode mode in new[] { AlphaCompositionMode.Clear, AlphaCompositionMode.DestOut, AlphaCompositionMode.Xor, AlphaCompositionMode.SrcOut })
         {
             RasterImage result = baseImage.DrawImage(overlay, alphaMode: mode);
@@ -209,7 +209,7 @@ public sealed class RasterImageCompositingTests
         }
 
         // A translucent overlay drawn with Src at opacity ~0 rounds to alpha 0: stored as (0, 0, 0, 0).
-        RasterImage faint = baseImage.DrawImage(Solid(3, 3, PixelFormat.Rgba32, new RgbaColor(90, 90, 90, 1)), opacity: 0.2, alphaMode: AlphaCompositionMode.Src);
+        RasterImage faint = baseImage.DrawImage(RasterImageLayoutTests.Solid(3, 3, PixelFormat.Rgba32, new RgbaColor(90, 90, 90, 1)), opacity: 0.2, alphaMode: AlphaCompositionMode.Src);
         Assert.All(faint.ReadOnlyData.ToArray(), b => Assert.Equal(0, b));
     }
 
@@ -219,24 +219,24 @@ public sealed class RasterImageCompositingTests
     [InlineData(PixelFormat.Mono1)]
     public void Opaque_Formats_Flatten_Non_Opaque_Results_Onto_White(PixelFormat format)
     {
-        RasterImage baseImage = Solid(9, 2, format, RgbaColor.Black);
-        RasterImage overlay = Solid(9, 2, PixelFormat.Rgba32, new RgbaColor(0, 0, 0, 255));
+        RasterImage baseImage = RasterImageLayoutTests.Solid(9, 2, format, RgbaColor.Black);
+        RasterImage overlay = RasterImageLayoutTests.Solid(9, 2, PixelFormat.Rgba32, new RgbaColor(0, 0, 0, 255));
 
         RasterImage cleared = baseImage.DrawImage(overlay, alphaMode: AlphaCompositionMode.Clear);
-        Assert.All(Pixels(cleared), p => Assert.Equal(RgbaColor.White, p));
+        Assert.All(FilterTestSupport.Pixels(cleared), p => Assert.Equal(RgbaColor.White, p));
         RasterImageLayoutTests.AssertMono1PaddingIsZero(cleared);
 
         // Src with a 40 % black source: 0.4·0 + 0.6·white.
-        RasterImage src = baseImage.DrawImage(Solid(9, 2, PixelFormat.Rgba32, new RgbaColor(0, 0, 0, 102)), alphaMode: AlphaCompositionMode.Src);
+        RasterImage src = baseImage.DrawImage(RasterImageLayoutTests.Solid(9, 2, PixelFormat.Rgba32, new RgbaColor(0, 0, 0, 102)), alphaMode: AlphaCompositionMode.Src);
         byte expected = format == PixelFormat.Mono1 ? (byte)255 : (byte)153;
-        Assert.All(Pixels(src), p => Assert.Equal(new RgbaColor(expected, expected, expected), p));
+        Assert.All(FilterTestSupport.Pixels(src), p => Assert.Equal(new RgbaColor(expected, expected, expected), p));
     }
 
     [Fact]
     public void Gray8_Results_Are_Reduced_With_BT601_Weights()
     {
-        RasterImage gray = Solid(2, 2, PixelFormat.Gray8, new RgbaColor(255, 255, 255));
-        RasterImage result = gray.DrawImage(Solid(2, 2, PixelFormat.Rgb24, new RgbaColor(255, 0, 0)), blendMode: BlendMode.Multiply);
+        RasterImage gray = RasterImageLayoutTests.Solid(2, 2, PixelFormat.Gray8, new RgbaColor(255, 255, 255));
+        RasterImage result = gray.DrawImage(RasterImageLayoutTests.Solid(2, 2, PixelFormat.Rgb24, new RgbaColor(255, 0, 0)), blendMode: BlendMode.Multiply);
         Assert.Equal(new RgbaColor(255, 0, 0).ToGray8(), result.GetPixel(0, 0).R);
     }
 
@@ -250,8 +250,8 @@ public sealed class RasterImageCompositingTests
     [InlineData(0, 0)]
     public void Placement_Is_Clipped_To_The_Canvas(int x, int y)
     {
-        RasterImage baseImage = Solid(8, 6, PixelFormat.Rgba32, RgbaColor.White);
-        RasterImage overlay = Solid(4, 3, PixelFormat.Rgba32, new RgbaColor(255, 0, 0));
+        RasterImage baseImage = RasterImageLayoutTests.Solid(8, 6, PixelFormat.Rgba32, RgbaColor.White);
+        RasterImage overlay = RasterImageLayoutTests.Solid(4, 3, PixelFormat.Rgba32, new RgbaColor(255, 0, 0));
         RasterImage result = baseImage.DrawImage(overlay, x, y);
 
         for (int py = 0; py < 6; py++)
@@ -273,8 +273,8 @@ public sealed class RasterImageCompositingTests
     [InlineData(int.MaxValue, int.MaxValue)]
     public void Disjoint_Placement_Returns_An_Unchanged_Copy(int x, int y)
     {
-        RasterImage baseImage = Solid(8, 6, PixelFormat.Rgb24, new RgbaColor(1, 2, 3));
-        RasterImage result = baseImage.DrawImage(Solid(4, 3, PixelFormat.Rgb24, RgbaColor.Black), x, y, alphaMode: AlphaCompositionMode.Clear);
+        RasterImage baseImage = RasterImageLayoutTests.Solid(8, 6, PixelFormat.Rgb24, new RgbaColor(1, 2, 3));
+        RasterImage result = baseImage.DrawImage(RasterImageLayoutTests.Solid(4, 3, PixelFormat.Rgb24, RgbaColor.Black), x, y, alphaMode: AlphaCompositionMode.Clear);
         Assert.NotSame(baseImage, result);
         Assert.Equal(baseImage.ReadOnlyData.ToArray(), result.ReadOnlyData.ToArray());
     }
@@ -282,8 +282,8 @@ public sealed class RasterImageCompositingTests
     [Fact]
     public void Clearing_Operators_Are_Bounded_To_The_Overlay_Rectangle()
     {
-        RasterImage baseImage = Solid(6, 6, PixelFormat.Rgba32, new RgbaColor(9, 9, 9, 255));
-        RasterImage overlay = Solid(2, 2, PixelFormat.Rgba32, RgbaColor.Transparent);
+        RasterImage baseImage = RasterImageLayoutTests.Solid(6, 6, PixelFormat.Rgba32, new RgbaColor(9, 9, 9, 255));
+        RasterImage overlay = RasterImageLayoutTests.Solid(2, 2, PixelFormat.Rgba32, RgbaColor.Transparent);
         foreach (AlphaCompositionMode mode in new[] { AlphaCompositionMode.Src, AlphaCompositionMode.SrcIn, AlphaCompositionMode.DestIn, AlphaCompositionMode.DestAtop, AlphaCompositionMode.Clear, AlphaCompositionMode.SrcOut })
         {
             RasterImage result = baseImage.DrawImage(overlay, 2, 2, alphaMode: mode);
@@ -301,7 +301,7 @@ public sealed class RasterImageCompositingTests
     [Fact]
     public void Overlay_Larger_Than_The_Canvas_Is_Cropped()
     {
-        RasterImage baseImage = Solid(3, 2, PixelFormat.Rgba32, RgbaColor.White);
+        RasterImage baseImage = RasterImageLayoutTests.Solid(3, 2, PixelFormat.Rgba32, RgbaColor.White);
         RasterImage overlay = Gradient(10, 8, PixelFormat.Rgba32);
         RasterImage result = baseImage.DrawImage(overlay, -4, -5, alphaMode: AlphaCompositionMode.Src);
         for (int y = 0; y < 2; y++)
@@ -317,8 +317,8 @@ public sealed class RasterImageCompositingTests
     [MemberData(nameof(Anchors))]
     public void Anchor_Placement_Matches_Pad_Offsets(AnchorPosition anchor)
     {
-        RasterImage baseImage = Solid(7, 6, PixelFormat.Rgba32, RgbaColor.White);
-        RasterImage overlay = Solid(2, 3, PixelFormat.Rgba32, new RgbaColor(0, 0, 255));
+        RasterImage baseImage = RasterImageLayoutTests.Solid(7, 6, PixelFormat.Rgba32, RgbaColor.White);
+        RasterImage overlay = RasterImageLayoutTests.Solid(2, 3, PixelFormat.Rgba32, new RgbaColor(0, 0, 255));
         (int ex, int ey) = anchor switch
         {
             AnchorPosition.TopLeft => (0, 0),
@@ -343,7 +343,7 @@ public sealed class RasterImageCompositingTests
     [Fact]
     public void Anchoring_A_Larger_Overlay_Crops_Its_Centered_Window()
     {
-        RasterImage baseImage = Solid(3, 3, PixelFormat.Rgba32, RgbaColor.White);
+        RasterImage baseImage = RasterImageLayoutTests.Solid(3, 3, PixelFormat.Rgba32, RgbaColor.White);
         RasterImage overlay = Gradient(8, 6, PixelFormat.Rgba32);
         RasterImage result = baseImage.DrawImage(overlay, AnchorPosition.Center, alphaMode: AlphaCompositionMode.Src);
         // overflow 5 and 3: windows start at 2 and 1, as Resize crops.
@@ -353,8 +353,8 @@ public sealed class RasterImageCompositingTests
     [Fact]
     public void Bottom_Right_Watermark_With_Opacity()
     {
-        RasterImage photo = Solid(20, 10, PixelFormat.Rgb24, new RgbaColor(0, 0, 201));
-        RasterImage stamp = Solid(5, 4, PixelFormat.Rgba32, new RgbaColor(255, 255, 255, 255));
+        RasterImage photo = RasterImageLayoutTests.Solid(20, 10, PixelFormat.Rgb24, new RgbaColor(0, 0, 201));
+        RasterImage stamp = RasterImageLayoutTests.Solid(5, 4, PixelFormat.Rgba32, new RgbaColor(255, 255, 255, 255));
         RasterImage result = photo.DrawImage(stamp, AnchorPosition.BottomRight, opacity: 0.5);
         Assert.Equal(new RgbaColor(128, 128, 228), result.GetPixel(19, 9));
         Assert.Equal(new RgbaColor(128, 128, 228), result.GetPixel(15, 6));
@@ -368,8 +368,8 @@ public sealed class RasterImageCompositingTests
     [MemberData(nameof(FormatPairs))]
     public void Every_Format_Pair_Composites_An_Opaque_Overlay(PixelFormat target, PixelFormat overlayFormat)
     {
-        RasterImage baseImage = Solid(11, 3, target, RgbaColor.White);
-        RasterImage overlay = Solid(4, 2, overlayFormat, RgbaColor.Black);
+        RasterImage baseImage = RasterImageLayoutTests.Solid(11, 3, target, RgbaColor.White);
+        RasterImage overlay = RasterImageLayoutTests.Solid(4, 2, overlayFormat, RgbaColor.Black);
         RasterImage result = baseImage.DrawImage(overlay, 8, 1);
 
         Assert.Equal(target, result.Format);
@@ -388,16 +388,16 @@ public sealed class RasterImageCompositingTests
     [Fact]
     public void Mono1_Thresholds_The_Composited_Gray_And_Keeps_Padding_Zero()
     {
-        RasterImage mono = Solid(13, 2, PixelFormat.Mono1, RgbaColor.Black);
+        RasterImage mono = RasterImageLayoutTests.Solid(13, 2, PixelFormat.Mono1, RgbaColor.Black);
         for (int y = 0; y < 2; y++)
         {
             mono.GetRowSpan(y)[^1] |= 0b0000_0111; // dirty padding is cleared by the copy
         }
 
-        RasterImage light = mono.DrawImage(Solid(13, 2, PixelFormat.Gray8, RgbaColor.White), opacity: 0.6);
-        RasterImage dark = mono.DrawImage(Solid(13, 2, PixelFormat.Gray8, RgbaColor.White), opacity: 0.4);
-        Assert.All(Pixels(light), p => Assert.Equal(RgbaColor.White, p));
-        Assert.All(Pixels(dark), p => Assert.Equal(RgbaColor.Black, p));
+        RasterImage light = mono.DrawImage(RasterImageLayoutTests.Solid(13, 2, PixelFormat.Gray8, RgbaColor.White), opacity: 0.6);
+        RasterImage dark = mono.DrawImage(RasterImageLayoutTests.Solid(13, 2, PixelFormat.Gray8, RgbaColor.White), opacity: 0.4);
+        Assert.All(FilterTestSupport.Pixels(light), p => Assert.Equal(RgbaColor.White, p));
+        Assert.All(FilterTestSupport.Pixels(dark), p => Assert.Equal(RgbaColor.Black, p));
         RasterImageLayoutTests.AssertMono1PaddingIsZero(light);
         RasterImageLayoutTests.AssertMono1PaddingIsZero(dark);
     }
@@ -406,7 +406,7 @@ public sealed class RasterImageCompositingTests
     public void Keeps_Metadata_And_Does_Not_Modify_The_Inputs()
     {
         RasterImage baseImage = FilterTestSupport.Tagged(Gradient(6, 5, PixelFormat.Rgba32));
-        RasterImage overlay = FilterTestSupport.Tagged(Solid(3, 3, PixelFormat.Rgb24, new RgbaColor(9, 8, 7)));
+        RasterImage overlay = FilterTestSupport.Tagged(RasterImageLayoutTests.Solid(3, 3, PixelFormat.Rgb24, new RgbaColor(9, 8, 7)));
         byte[] before = baseImage.ReadOnlyData.ToArray();
         byte[] overlayBefore = overlay.ReadOnlyData.ToArray();
 
@@ -433,7 +433,7 @@ public sealed class RasterImageCompositingTests
     [Fact]
     public void Validates_Arguments()
     {
-        RasterImage image = Solid(2, 2, PixelFormat.Rgba32, RgbaColor.White);
+        RasterImage image = RasterImageLayoutTests.Solid(2, 2, PixelFormat.Rgba32, RgbaColor.White);
         Assert.Throws<ArgumentNullException>(() => image.DrawImage(null!));
         Assert.Throws<ArgumentNullException>(() => image.DrawImage(null!, AnchorPosition.Center));
         foreach (double opacity in new[] { -0.01, 1.01, double.NaN, double.PositiveInfinity, double.NegativeInfinity })
@@ -450,8 +450,8 @@ public sealed class RasterImageCompositingTests
     // ---------------------------------------------------------------- Helpers
 
     private static RgbaColor CompositeOne(RgbaColor backdrop, RgbaColor source, BlendMode blend, AlphaCompositionMode alpha, double opacity = 1) =>
-        Solid(1, 1, PixelFormat.Rgba32, backdrop)
-            .DrawImage(Solid(1, 1, PixelFormat.Rgba32, source), opacity: opacity, blendMode: blend, alphaMode: alpha)
+        RasterImageLayoutTests.Solid(1, 1, PixelFormat.Rgba32, backdrop)
+            .DrawImage(RasterImageLayoutTests.Solid(1, 1, PixelFormat.Rgba32, source), opacity: opacity, blendMode: blend, alphaMode: alpha)
             .GetPixel(0, 0);
 
     /// <summary>An independent implementation of the W3C Compositing and Blending Level 1 formulas.</summary>
@@ -559,11 +559,6 @@ public sealed class RasterImageCompositingTests
         int difference = Math.Max(Math.Max(Math.Abs(expected.R - actual.R), Math.Abs(expected.G - actual.G)), Math.Max(Math.Abs(expected.B - actual.B), Math.Abs(expected.A - actual.A)));
         Assert.True(difference <= 1, $"{context}: expected {expected}, got {actual}.");
     }
-
-    internal static RasterImage Solid(int width, int height, PixelFormat format, RgbaColor color) =>
-        RasterImageLayoutTests.Solid(width, height, format, color);
-
-    internal static IEnumerable<RgbaColor> Pixels(RasterImage image) => FilterTestSupport.Pixels(image);
 
     internal static RasterImage Gradient(int width, int height, PixelFormat format)
     {

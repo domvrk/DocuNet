@@ -486,7 +486,6 @@ public static class PdfStandardFontMetrics
     {
         short[] widths = new short[LastCode - FirstCode + 1];
         Array.Fill(widths, (short)600);
-        FillUnusedWithBullet(widths);
         return widths;
     }
 

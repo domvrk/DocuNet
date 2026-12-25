@@ -90,7 +90,6 @@ public sealed class PdfCcittGroup3Tests
             }
         }
 
-        // As an /ImageMask stencil, painting the black pixels red.
         entries.RemoveAll(e => e.Key is "ColorSpace" or "BitsPerComponent");
         entries.Add(("ImageMask", PdfBoolean.True));
         AssertPixelsEqual(Scan, Extract(entries, data));
@@ -262,7 +261,7 @@ public sealed class PdfCcittGroup3Tests
         return entries;
     }
 
-    /// <summary>Renders the image as a full page of a lenient document (50 x 50 points at 72 DPI).</summary>
+    /// <summary>Renders the image in the bottom-left 50 x 50 quadrant of a 100 x 100 lenient page at 72 DPI.</summary>
     private static PdfRenderResult Lenient(List<(string Key, PdfObject Value)> entries, byte[] data)
     {
         byte[] pdf = ImagePdfBytes(writer => writer.WriteObject(new PdfStream(D([.. entries]), data)), "q 50 0 0 50 0 0 cm /Im0 Do Q");

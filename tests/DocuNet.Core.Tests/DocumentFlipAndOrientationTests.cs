@@ -91,7 +91,7 @@ public sealed class DocumentFlipAndOrientationTests
     {
         int calls = 0;
         RasterImage source = RasterImageRotationTests.CreateRandom(20, 10, PixelFormat.Gray8, seed: 6).WithOrientation(ExifOrientation.LeftBottom);
-        DocumentPage page = DocumentPage.FromOrientedVector(200, 100, _ =>
+        DocumentPage page = DocumentPage.FromOrientedVector(200, 100, (_, _) =>
         {
             calls++;
             return source;
@@ -118,7 +118,7 @@ public sealed class DocumentFlipAndOrientationTests
     public void Lazy_Page_Rotations_That_Cancel_Out_Still_Reset_The_Orientation()
     {
         RasterImage source = RasterImageRotationTests.CreateRandom(20, 10, PixelFormat.Gray8, seed: 10).WithOrientation(ExifOrientation.RightTop);
-        DocumentPage page = DocumentPage.FromOrientedVector(200, 100, _ => source, ExifOrientation.RightTop);
+        DocumentPage page = DocumentPage.FromOrientedVector(200, 100, (_, _) => source, ExifOrientation.RightTop);
 
         DocumentPage turned = page.Rotate(RotationAngle.Clockwise90).Rotate(RotationAngle.Clockwise270);
         RasterImage rendered = turned.RenderToRaster();
@@ -163,7 +163,7 @@ public sealed class DocumentFlipAndOrientationTests
     {
         // A TIFF page without an Orientation tag: AutoOrient must not copy the rendered pixels.
         RasterImage source = RasterImageRotationTests.CreateRandom(1500, 1000, PixelFormat.Rgb24, seed: 11);
-        DocumentPage page = DocumentPage.FromOrientedVector(1500, 1000, _ => source, orientation: null);
+        DocumentPage page = DocumentPage.FromOrientedVector(1500, 1000, (_, _) => source, orientation: null);
 
         DocumentPage upright = page.AutoOrient();
         upright.RenderToRaster(); // warm up
@@ -195,7 +195,7 @@ public sealed class DocumentFlipAndOrientationTests
         RasterImage source = RasterImageRotationTests.CreateRandom(20, 10, PixelFormat.Rgb24, seed: 12);
         RasterImage oriented = source.WithOrientation(ExifOrientation.LeftTop);
         DocumentPage vector = DocumentPage.FromVector(200, 100, _ => oriented);
-        DocumentPage transformed = DocumentPage.FromOrientedVector(200, 100, _ => source, orientation: null)
+        DocumentPage transformed = DocumentPage.FromOrientedVector(200, 100, (_, _) => source, orientation: null)
             .Transform(image => image.WithOrientation(ExifOrientation.RightBottom));
 
         RasterImageRotationTests.AssertSameImage(oriented.AutoOrient(), vector.AutoOrient().RenderToRaster());

@@ -301,9 +301,9 @@ public sealed class PdfCcittFaxDecodeTests
 
     // ---------------------------------------------------------------------------------------------------------
 
-    private static List<(string Key, PdfObject Value)> CcittEntries(bool blackIs1 = false, int k = -1, (string Key, PdfObject Value)? extra = null)
+    private static List<(string Key, PdfObject Value)> CcittEntries(bool blackIs1 = false, (string Key, PdfObject Value)? extra = null)
     {
-        var parms = new List<(string Key, PdfObject Value)> { ("K", I(k)), ("Columns", I(Size)), ("Rows", I(Size)), ("BlackIs1", blackIs1 ? PdfBoolean.True : PdfBoolean.False) };
+        var parms = new List<(string Key, PdfObject Value)> { ("K", I(-1)), ("Columns", I(Size)), ("Rows", I(Size)), ("BlackIs1", blackIs1 ? PdfBoolean.True : PdfBoolean.False) };
         if (extra is { } e)
         {
             parms.RemoveAll(p => p.Key == e.Key);

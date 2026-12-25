@@ -38,12 +38,6 @@ internal sealed class PdfPath
     /// <summary>The number of commands (the size the interpreter bounds).</summary>
     public int CommandCount => _verbs.Count;
 
-    /// <summary>True when the path has a current point (after <c>m</c>, <c>re</c>, ...).</summary>
-    public bool HasCurrentPoint => _hasCurrentPoint;
-
-    /// <summary>The current point (meaningful only when <see cref="HasCurrentPoint"/> is true).</summary>
-    public (double X, double Y) CurrentPoint => (_currentX, _currentY);
-
     /// <summary>Removes every subpath.</summary>
     public void Clear()
     {

@@ -128,7 +128,7 @@ public sealed partial class RasterImage
         }
 
         RasterImage result = CreateSameShape();
-        int channels = RasterFilters.Channels(Format);
+        int channels = Format.GetChannelCount();
         if (Format.HasAlpha())
         {
             int alphaIndex = channels - 1;
@@ -201,7 +201,7 @@ public sealed partial class RasterImage
         };
 
         RasterImage result = CreateSameShape();
-        int channels = RasterFilters.Channels(Format);
+        int channels = Format.GetChannelCount();
         int colors = Format.HasAlpha() ? channels - 1 : channels;
         double[] straight = Format.HasAlpha() ? new double[Width * channels] : [];
         int rowLength = Width * channels;

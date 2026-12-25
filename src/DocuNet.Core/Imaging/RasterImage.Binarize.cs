@@ -139,7 +139,7 @@ public sealed partial class RasterImage
 
         var result = new RasterImage(Width, Height, PixelFormat.Mono1, DpiX, DpiY)
         {
-            IccProfileData = IsGrayFamily(Format) ? IccProfileData : null,
+            IccProfileData = Format.IsGrayFamily() ? IccProfileData : null,
             ExifProfileData = ExifProfileData,
             XmpProfileData = XmpProfileData,
         };

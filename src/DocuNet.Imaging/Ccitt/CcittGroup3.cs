@@ -236,9 +236,6 @@ public static class CcittGroup3
         previousRowDamaged = true;
     }
 
-    /// <summary>The bytes of the two change-position buffers that decoding or encoding a row of <paramref name="width"/> pixels needs.</summary>
-    internal static long ScratchBytes(int width) => CcittCoding.ScratchBytes(width);
-
     /// <summary>
     /// Decodes a Group 3 stream into a <c>Mono1</c> image (1 = white), checking <paramref name="limits"/> before
     /// allocating. Rows missing at the end of the data are left white.
@@ -261,7 +258,7 @@ public static class CcittGroup3
 
         ImageIO.CheckDimensions(width, height, limits, Fmt);
         int pixelBytes = ImageIO.CheckPixelBuffer(width, height, PixelFormat.Mono1, limits, Fmt);
-        ImageIO.CheckBuffer(ScratchBytes(width), limits, Fmt, "change-position buffers");
+        ImageIO.CheckBuffer(CcittCoding.ScratchBytes(width), limits, Fmt, "change-position buffers");
         byte[] pixels = new byte[pixelBytes];
         Decode(input, pixels, width, height, (options ?? CcittGroup3Options.Default) with { BlackIs1 = false });
         return new RasterImage(width, height, PixelFormat.Mono1, pixels);

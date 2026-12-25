@@ -121,7 +121,7 @@ internal sealed class Vp8LDecoder
         }
 
         CodeGroups groups = ReadCodes(transformXSize, ySize, cacheBits, isLevel0, cancellationToken);
-        uint[] pixels = Allocate(transformXSize, ySize, "image");
+        uint[] pixels = Allocate(transformXSize, ySize);
         DecodePixels(pixels, transformXSize, groups, cacheBits, cancellationToken);
 
         if (transforms is null)
@@ -497,9 +497,9 @@ internal sealed class Vp8LDecoder
 
     private bool ReadBit() => _reader.ReadBits(1) != 0;
 
-    private uint[] Allocate(int width, int height, string what)
+    private uint[] Allocate(int width, int height)
     {
-        int bytes = ImageIO.CheckBuffer(width * 4L * height, _limits, WebpContainer.Fmt, $"VP8L {what} buffer");
+        int bytes = ImageIO.CheckBuffer(width * 4L * height, _limits, WebpContainer.Fmt, "VP8L image buffer");
         return new uint[bytes / 4];
     }
 
@@ -661,7 +661,7 @@ internal sealed class Vp8LDecoder
             return packed;
         }
 
-        uint[] pixels = Allocate(width, height, "image");
+        uint[] pixels = Allocate(width, height);
         int packedWidth = SubSampleSize(width, bits);
         int bitsPerIndex = 8 >> bits;
         int indexMask = (1 << bitsPerIndex) - 1;

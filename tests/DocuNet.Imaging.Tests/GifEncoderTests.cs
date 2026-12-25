@@ -58,7 +58,7 @@ public sealed class GifEncoderTests
                 }
             }
 
-            AssertPixelDataEqual(image.ConvertTo(PixelFormat.Rgba32), DecodeSingle(Codec, Encode(Codec, image)));
+            Assert.True(image.ConvertTo(PixelFormat.Rgba32).ReadOnlyData.SequenceEqual(DecodeSingle(Codec, Encode(Codec, image)).ReadOnlyData), "the pixels differ");
         }
     }
 
@@ -625,7 +625,4 @@ public sealed class GifEncoderTests
 
         return sum / (112 * 112);
     }
-
-    private static void AssertPixelDataEqual(RasterImage expected, RasterImage actual) =>
-        Assert.True(expected.ReadOnlyData.SequenceEqual(actual.ReadOnlyData), "the pixels differ");
 }

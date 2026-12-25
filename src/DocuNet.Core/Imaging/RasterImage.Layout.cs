@@ -197,7 +197,6 @@ public sealed partial class RasterImage
         return PadBorders(border, border, border, border, backgroundColor);
     }
 
-    /// <summary>The default fill color: transparent for <see cref="PixelFormat.Rgba32"/>, white otherwise.</summary>
     private RgbaColor DefaultBackground() => Format.HasAlpha() ? RgbaColor.Transparent : RgbaColor.White;
 
     /// <summary>The box of <paramref name="options"/>, with a 0 side derived from this image's aspect ratio.</summary>
@@ -400,7 +399,7 @@ public sealed partial class RasterImage
                 // The other byte formats have no row padding, so the whole buffer is one run of pixels.
                 Span<byte> pattern = stackalloc byte[8];
                 int bytesPerPixel = canvas.Format.GetBytesPerPixel();
-                PixelAccess.EncodeColor(background, canvas.Format, pattern);
+                PixelAccess.Write(pattern, canvas.Format, 0, background);
                 FillPattern(pixels, pattern[..bytesPerPixel]);
                 break;
             }

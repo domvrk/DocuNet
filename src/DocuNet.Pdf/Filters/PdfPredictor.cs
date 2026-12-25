@@ -53,14 +53,13 @@ internal static class PdfPredictor
         };
     }
 
-    /// <summary>Reverses PNG row filters. Input rows are <c>1 + rowLength</c> bytes (filter type + data).</summary>
+    /// <summary>
+    /// Reverses PNG row filters. Input rows are <c>1 + rowLength</c> bytes (filter type + data). When
+    /// <paramref name="lenient"/> is true, an incomplete last row is dropped.
+    /// </summary>
     /// <exception cref="PdfFilterException">
     /// The parameters are invalid, the input ends with an incomplete row, or a row has an unknown filter type.
     /// </exception>
-    public static byte[] DecodePng(ReadOnlySpan<byte> data, int colors, int bitsPerComponent, int columns) =>
-        DecodePng(data, colors, bitsPerComponent, columns, lenient: false);
-
-    /// <summary>Like <see cref="DecodePng(ReadOnlySpan{byte}, int, int, int)"/>; when lenient, an incomplete last row is dropped.</summary>
     internal static byte[] DecodePng(ReadOnlySpan<byte> data, int colors, int bitsPerComponent, int columns, bool lenient)
     {
         int rowLength = GetRowLength(colors, bitsPerComponent, columns);
