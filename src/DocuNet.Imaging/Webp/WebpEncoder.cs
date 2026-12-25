@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
 using DocuNet.Imaging.Internal;
@@ -15,6 +16,12 @@ internal static class WebpEncoder
 {
     /// <summary>The largest width and height a <c>VP8L</c> bitstream can describe.</summary>
     private const int MaxDimension = 16384;
+
+    /// <summary>The most pixels of an animation encoded at once on several cores, which bounds the memory that takes.</summary>
+    private const int MaxPixelsAtOnce = 1 << 24;
+
+    /// <summary>Frames that have fewer pixels in all are not worth more than one thread.</summary>
+    private const int MinParallelPixels = 1 << 16;
 
     /// <summary>How long a page without <see cref="DocumentPage.FrameMetadata"/> is shown in an animation (as in a GIF).</summary>
     private static readonly TimeSpan DefaultFrameDelay = TimeSpan.FromMilliseconds(100);
@@ -61,7 +68,8 @@ internal static class WebpEncoder
     }
 
     /// <summary>
-    /// Encodes the pages as animation frames, holding the raster of one page at a time: only compressed frames are kept.
+    /// Encodes the pages as animation frames. Lazy pages are rendered and encoded one after the other, holding one raster at
+    /// a time; pages that are in memory anyway are encoded on several cores. Only compressed frames are kept.
     /// </summary>
     /// <remarks>
     /// Every frame covers the canvas, which is as large as the largest page, and the size of a lazy page is only certain
@@ -84,12 +92,26 @@ internal static class WebpEncoder
 
         var frames = new Frame[document.PageCount];
         Metadata metadata = default;
+        var inMemory = new List<int>();
         for (int i = 0; i < frames.Length; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            frames[i] = EncodeFrame(document.Pages[i], renderDpi, canvas, readMetadata: i == 0, ref metadata, cancellationToken);
+            if (document.Pages[i].IsRaster)
+            {
+                inMemory.Add(i);
+            }
+            else
+            {
+                frames[i] = RenderFrame(document.Pages[i], renderDpi, canvas, readMetadata: i == 0, ref metadata, cancellationToken);
+            }
         }
 
+        if (document.Pages[0].IsRaster)
+        {
+            metadata = Metadata.Of(document.Pages[0].RenderToRaster(renderDpi, cancellationToken));
+        }
+
+        EncodeInMemory(document, inMemory, renderDpi, canvas.Width, canvas.Height, frames, cancellationToken);
         for (int i = 0; i < frames.Length; i++)
         {
             // The canvas is final now, unless a page renders differently each time.
@@ -97,7 +119,7 @@ internal static class WebpEncoder
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 (int width, int height) = (canvas.Width, canvas.Height);
-                frames[i] = EncodeFrame(document.Pages[i], renderDpi, canvas, readMetadata: i == 0, ref metadata, cancellationToken);
+                frames[i] = RenderFrame(document.Pages[i], renderDpi, canvas, readMetadata: i == 0, ref metadata, cancellationToken);
                 if (canvas.Width != width || canvas.Height != height)
                 {
                     throw new ImageCodecException($"WebP: page {i} did not render at the same size twice");
@@ -133,12 +155,27 @@ internal static class WebpEncoder
         WriteRiff(output, chunks);
     }
 
+    /// <summary>Encodes the pages that are in memory, for a canvas that holds them all, on the cores that are free.</summary>
+    private static void EncodeInMemory(
+        Document document, List<int> pages, double renderDpi, int canvasWidth, int canvasHeight, Frame[] frames, CancellationToken cancellationToken)
+    {
+        long pixels = (long)canvasWidth * canvasHeight;
+        int workers = pixels * pages.Count < MinParallelPixels ? 1 : (int)(MaxPixelsAtOnce / pixels);
+        SharedCores.ForEach(pages.Count, workers, i =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            DocumentPage page = document.Pages[pages[i]];
+            RasterImage raster = page.RenderToRaster(renderDpi, cancellationToken);
+            frames[pages[i]] = EncodeFrame(raster, page.FrameMetadata, canvasWidth, canvasHeight, cancellationToken);
+        });
+    }
+
     /// <summary>
-    /// Renders a page, grows <paramref name="canvas"/> to its size and encodes it as an <c>ANMF</c> payload covering the
-    /// canvas. Kept out of line so that nothing refers to the page's raster once it is encoded.
+    /// Renders a page, grows <paramref name="canvas"/> to its size and encodes it for the canvas. Kept out of line so that
+    /// nothing refers to the page's raster once it is encoded.
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static Frame EncodeFrame(
+    private static Frame RenderFrame(
         DocumentPage page, double renderDpi, Canvas canvas, bool readMetadata, ref Metadata metadata, CancellationToken cancellationToken)
     {
         RasterImage raster = page.RenderToRaster(renderDpi, cancellationToken);
@@ -148,11 +185,17 @@ internal static class WebpEncoder
             metadata = Metadata.Of(raster);
         }
 
+        return EncodeFrame(raster, page.FrameMetadata, canvas.Width, canvas.Height, cancellationToken);
+    }
+
+    /// <summary>Encodes a page as an <c>ANMF</c> payload covering the canvas.</summary>
+    private static Frame EncodeFrame(
+        RasterImage raster, AnimationFrameMetadata? timing, int canvasWidth, int canvasHeight, CancellationToken cancellationToken)
+    {
         // Frames replace the whole canvas: a smaller page is padded with transparency, so nothing of an earlier,
         // larger frame shows through around it.
-        RasterImage image = PadToCanvas(raster, canvas.Width, canvas.Height);
+        RasterImage image = PadToCanvas(raster, canvasWidth, canvasHeight);
         byte[] bitstream = EncodeBitstream(image, out bool hasAlpha, cancellationToken);
-        AnimationFrameMetadata? timing = page.FrameMetadata;
         byte[] payload = new byte[16 + 8 + bitstream.Length + (bitstream.Length & 1)];
         WriteUInt24(payload.AsSpan(6), image.Width - 1);
         WriteUInt24(payload.AsSpan(9), image.Height - 1);
@@ -244,19 +287,22 @@ internal static class WebpEncoder
         RasterImage rgba = image.Format == PixelFormat.Rgba32 ? image : image.ConvertTo(PixelFormat.Rgba32);
         ReadOnlySpan<byte> data = rgba.ReadOnlyData;
         uint[] argb = new uint[image.Width * image.Height];
-        hasAlpha = false;
+        uint opaque = alphaFormat ? 0 : 0xFF000000;
+        uint alphas = 0xFF000000;
         for (int y = 0; y < image.Height; y++)
         {
-            ReadOnlySpan<byte> row = data.Slice(y * rgba.Stride, image.Width * 4);
-            int target = y * image.Width;
-            for (int x = 0; x < image.Width; x++)
+            ReadOnlySpan<uint> row = MemoryMarshal.Cast<byte, uint>(data.Slice(y * rgba.Stride, image.Width * 4));
+            Span<uint> target = argb.AsSpan(y * image.Width, row.Length);
+            for (int x = 0; x < row.Length; x++)
             {
-                byte a = alphaFormat ? row[(x * 4) + 3] : (byte)255;
-                hasAlpha |= a != 255;
-                argb[target + x] = ((uint)a << 24) | ((uint)row[x * 4] << 16) | ((uint)row[(x * 4) + 1] << 8) | row[(x * 4) + 2];
+                uint abgr = BitConverter.IsLittleEndian ? row[x] : BinaryPrimitives.ReverseEndianness(row[x]);
+                uint pixel = (abgr & 0xFF00FF00) | ((abgr & 0xFF) << 16) | ((abgr >> 16) & 0xFF) | opaque;
+                alphas &= pixel;
+                target[x] = pixel;
             }
         }
 
+        hasAlpha = alphas != 0xFF000000;
         return Vp8LEncoder.Encode(argb, image.Width, image.Height, hasAlpha, cancellationToken);
     }
 
@@ -292,6 +338,12 @@ internal static class WebpEncoder
         if (size > uint.MaxValue - 1)
         {
             throw new ImageCodecException("WebP: the encoded image exceeds the 4 GiB a RIFF file can hold");
+        }
+
+        if (output is MemoryStream buffer && output.Position + size + 8 <= Array.MaxLength)
+        {
+            // Growing by doubling would take up to three times the memory of the file for a moment.
+            buffer.Capacity = Math.Max(buffer.Capacity, (int)(output.Position + size + 8));
         }
 
         Span<byte> header = stackalloc byte[12];
