@@ -1,8 +1,13 @@
+using System.Runtime.CompilerServices;
+
 namespace DocuNet.Core.Imaging;
 
 /// <summary>Error-diffusion and ordered dithering to <see cref="PixelFormat.Mono1"/>.</summary>
-internal static class RasterDither
+internal static partial class RasterDither
 {
+    /// <summary>The columns that a kernel reaches to each side.</summary>
+    private const int Margin = 2;
+
     /// <summary>Converts <paramref name="source"/> to packed <see cref="PixelFormat.Mono1"/> pixels with <paramref name="mode"/> (not <see cref="DitherMode.None"/>).</summary>
     public static byte[] Dither(RasterImage source, DitherMode mode, byte threshold) => mode switch
     {
@@ -25,52 +30,79 @@ internal static class RasterDither
     /// </summary>
     public static byte[] ErrorDiffusion(RasterImage source, byte threshold, DiffusionKernel kernel)
     {
+        if (UseVectors(source.Width, source.Height))
+        {
+            return DiffuseInBands(source, threshold, kernel);
+        }
+
         int width = source.Width;
         int stride = PixelFormat.Mono1.CalculateStride(width);
         byte[] destination = new byte[PixelFormat.Mono1.CalculateBufferSize(width, source.Height)];
         byte[] gray = new byte[width];
 
-        // Errors for the current and next two rows, offset by two so x - 2 .. x + 2 never need bounds checks.
-        const int Margin = 2;
-        float[][] rows = [new float[width + (2 * Margin)], new float[width + (2 * Margin)], new float[width + (2 * Margin)]];
-        ReadOnlySpan<DiffusionTap> taps = kernel.Taps;
-
+        // The errors of the current row and of the two above it, with zeros on both sides.
+        float[] current = new float[width + (2 * Margin)];
+        float[] above = new float[current.Length];
+        float[] twoAbove = new float[current.Length];
         for (int y = 0; y < source.Height; y++)
         {
-            ReadOnlySpan<byte> srcRow = source.GetReadOnlyRowSpan(y);
-            if (source.Format == PixelFormat.Gray8)
-            {
-                srcRow[..width].CopyTo(gray);
-            }
-            else
-            {
-                RasterImage.ConvertScanline(srcRow, source.Format, gray, PixelFormat.Gray8, width, threshold);
-            }
+            ReadGrayRow(source, y, gray, threshold);
 
-            float[] current = rows[0];
-            Span<byte> dstRow = destination.AsSpan(y * stride, stride);
-            for (int x = 0; x < width; x++)
-            {
-                float value = gray[x] + current[x + Margin];
-                float output = value >= threshold ? 255f : 0f;
-                if (output > 0f)
-                {
-                    dstRow[x >> 3] |= (byte)(0x80 >> (x & 7));
-                }
-
-                float error = value - output;
-                foreach (DiffusionTap tap in taps)
-                {
-                    rows[tap.Dy][x + Margin + tap.Dx] += error * tap.Weight;
-                }
-            }
-
-            // Rotate the rows: the next row becomes current, and the old current row is cleared for reuse two rows down.
-            (rows[0], rows[1], rows[2]) = (rows[1], rows[2], rows[0]);
-            Array.Clear(rows[2]);
+            DiffuseRow(gray, twoAbove, above, current, destination.AsSpan(y * stride, stride), threshold, kernel);
+            (twoAbove, above, current) = (above, current, twoAbove);
         }
 
         return destination;
+    }
+
+    /// <summary>
+    /// Dithers one row. Instead of passing on its error, a pixel collects the errors that reach it, always in the order in
+    /// which the pixels were dithered: from two rows above, the row above and the same row, each from left to right.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void DiffuseRow(
+        ReadOnlySpan<byte> gray, ReadOnlySpan<float> twoAbove, ReadOnlySpan<float> above, Span<float> current, Span<byte> destination, byte threshold, DiffusionKernel kernel)
+    {
+        float twoAboveWeight0 = kernel.WeightFrom(-2, -2);
+        float twoAboveWeight1 = kernel.WeightFrom(-1, -2);
+        float twoAboveWeight2 = kernel.WeightFrom(0, -2);
+        float twoAboveWeight3 = kernel.WeightFrom(1, -2);
+        float twoAboveWeight4 = kernel.WeightFrom(2, -2);
+        float aboveWeight0 = kernel.WeightFrom(-2, -1);
+        float aboveWeight1 = kernel.WeightFrom(-1, -1);
+        float aboveWeight2 = kernel.WeightFrom(0, -1);
+        float aboveWeight3 = kernel.WeightFrom(1, -1);
+        float aboveWeight4 = kernel.WeightFrom(2, -1);
+        float weight0 = kernel.WeightFrom(-2, 0);
+        float weight1 = kernel.WeightFrom(-1, 0);
+        bool isSmall = kernel.IsSmall;
+        float limit = threshold;
+        float error1 = 0f;
+        float error2 = 0f;
+        for (int x = 0; x < gray.Length; x++)
+        {
+            ReadOnlySpan<float> row1 = above.Slice(x, 5);
+            float incoming;
+            if (isSmall)
+            {
+                incoming = (row1[1] * aboveWeight1) + (row1[2] * aboveWeight2) + (row1[3] * aboveWeight3);
+            }
+            else
+            {
+                ReadOnlySpan<float> row2 = twoAbove.Slice(x, 5);
+                incoming = (row2[0] * twoAboveWeight0) + (row2[1] * twoAboveWeight1) + (row2[2] * twoAboveWeight2)
+                    + (row2[3] * twoAboveWeight3) + (row2[4] * twoAboveWeight4)
+                    + (row1[0] * aboveWeight0) + (row1[1] * aboveWeight1) + (row1[2] * aboveWeight2)
+                    + (row1[3] * aboveWeight3) + (row1[4] * aboveWeight4)
+                    + (error2 * weight0);
+            }
+
+            float value = gray[x] + (incoming + (error1 * weight1));
+            int white = value >= limit ? 1 : 0;
+            destination[x >> 3] |= (byte)(white << (7 - (x & 7)));
+            (error2, error1) = (error1, value - (white * 255f));
+            current[x + Margin] = error1;
+        }
     }
 
     /// <summary>
@@ -86,32 +118,27 @@ internal static class RasterDither
     {
         int n = (int)Math.Sqrt(matrix.Length);
         int cells = matrix.Length;
-        float[] thresholds = new float[cells];
+        byte[] thresholds = new byte[cells];
         for (int i = 0; i < cells; i++)
         {
             double u = (matrix[i] + 0.5) / cells;
-            thresholds[i] = (float)(u < 0.5 ? 2 * u * threshold : threshold + (((2 * u) - 1) * (255 - threshold)));
+            float cell = (float)(u < 0.5 ? 2 * u * threshold : threshold + (((2 * u) - 1) * (255 - threshold)));
+            thresholds[i] = (byte)MathF.Ceiling(cell); // the lowest gray level that is at least the threshold
         }
 
         int width = source.Width;
         int stride = PixelFormat.Mono1.CalculateStride(width);
         byte[] destination = new byte[PixelFormat.Mono1.CalculateBufferSize(width, source.Height)];
         byte[] gray = new byte[width];
+        bool useVectors = UseVectors(width, source.Height);
         for (int y = 0; y < source.Height; y++)
         {
-            ReadOnlySpan<byte> srcRow = source.GetReadOnlyRowSpan(y);
-            if (source.Format == PixelFormat.Gray8)
-            {
-                srcRow[..width].CopyTo(gray);
-            }
-            else
-            {
-                RasterImage.ConvertScanline(srcRow, source.Format, gray, PixelFormat.Gray8, width, threshold);
-            }
+            ReadGrayRow(source, y, gray, threshold);
 
-            ReadOnlySpan<float> rowThresholds = thresholds.AsSpan((y % n) * n, n);
+            ReadOnlySpan<byte> rowThresholds = thresholds.AsSpan((y % n) * n, n);
             Span<byte> dstRow = destination.AsSpan(y * stride, stride);
-            for (int x = 0; x < width; x++)
+            int x = useVectors ? OrderRowVectors(gray, rowThresholds, dstRow) : 0;
+            for (; x < width; x++)
             {
                 if (gray[x] >= rowThresholds[x % n])
                 {
@@ -121,6 +148,19 @@ internal static class RasterDither
         }
 
         return destination;
+    }
+
+    private static void ReadGrayRow(RasterImage source, int y, Span<byte> gray, byte threshold)
+    {
+        ReadOnlySpan<byte> srcRow = source.GetReadOnlyRowSpan(y);
+        if (source.Format == PixelFormat.Gray8)
+        {
+            srcRow[..source.Width].CopyTo(gray);
+        }
+        else
+        {
+            RasterImage.ConvertScanline(srcRow, source.Format, gray, PixelFormat.Gray8, source.Width, threshold);
+        }
     }
 
     /// <summary>
@@ -178,7 +218,10 @@ internal static class RasterDither
             (-2, 1, 2), (-1, 1, 4), (0, 1, 8), (1, 1, 4), (2, 1, 2),
             (-2, 2, 1), (-1, 2, 2), (0, 2, 4), (1, 2, 2), (2, 2, 1));
 
+        private const int RowWeights = (2 * Margin) + 1;
+
         private readonly DiffusionTap[] _taps;
+        private readonly float[] _weights = new float[3 * RowWeights];
 
         private DiffusionKernel(int divisor, params (int Dx, int Dy, int Numerator)[] taps)
         {
@@ -186,6 +229,12 @@ internal static class RasterDither
             Numerators = Array.ConvertAll(taps, static tap => tap.Numerator);
             _taps = Array.ConvertAll(taps, tap => new DiffusionTap(tap.Dx, tap.Dy, (float)tap.Numerator / divisor));
             Offsets = Array.ConvertAll(taps, static tap => (tap.Dx, tap.Dy));
+            IsSmall = true;
+            foreach (DiffusionTap tap in _taps)
+            {
+                _weights[(tap.Dy * RowWeights) + Margin + tap.Dx] = tap.Weight;
+                IsSmall &= tap.Dy <= 1 && Math.Abs(tap.Dx) <= 1;
+            }
         }
 
         /// <summary>The taps, with float weights <c>numerator / divisor</c>.</summary>
@@ -199,6 +248,12 @@ internal static class RasterDither
 
         /// <summary>The (Dx, Dy) offsets, in tap order.</summary>
         public (int Dx, int Dy)[] Offsets { get; }
+
+        /// <summary>Whether errors only reach the next pixel and the three nearest ones of the next row.</summary>
+        public bool IsSmall { get; }
+
+        /// <summary>The fraction of the error that a pixel receives from the one at the offset (<paramref name="dx"/>, <paramref name="dy"/>) from it, 0 if none.</summary>
+        public float WeightFrom(int dx, int dy) => _weights[(-dy * RowWeights) + Margin - dx];
 
         /// <summary>The kernel of an error-diffusion <paramref name="mode"/>.</summary>
         /// <exception cref="ArgumentOutOfRangeException"><paramref name="mode"/> is not an error-diffusion mode.</exception>
