@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using DocuNet.Core.Imaging;
 using DocuNet.Imaging.Internal;
@@ -19,7 +20,14 @@ internal sealed partial class JpegEncoder
     /// <summary>The quality used when <see cref="DocuNet.Core.Codecs.EncodeOptions.Quality"/> is not set.</summary>
     internal const int DefaultQuality = 90;
 
+    /// <summary>How many bytes are gathered before they go to the output with one write; small enough to stay off the large object heap.</summary>
+    internal const int OutputBufferBytes = 64 * 1024;
+
     private readonly Stream _output;
+
+    /// <summary>The next bytes of the output, of which the first <see cref="_pendingBytes"/> are still to be written.</summary>
+    private readonly byte[] _pending;
+    private int _pendingBytes;
     private uint _bitBuffer;
     private int _bitCount;
 
@@ -29,12 +37,18 @@ internal sealed partial class JpegEncoder
     /// <summary>How many MCUs are coded between two checks of the cancellation token.</summary>
     private const int McusPerCancellationCheck = 64;
 
-    private JpegEncoder(Stream output, CancellationToken cancellationToken)
+    private JpegEncoder(Stream output, byte[] outputBuffer, CancellationToken cancellationToken)
     {
         _output = output;
+        _pending = outputBuffer;
         _cancellationToken = cancellationToken;
     }
 
+    /// <remarks>
+    /// The output gets writes of <see cref="OutputBufferBytes"/> (the last one is shorter), so that one without a buffer of
+    /// its own, such as a socket, does not see a call per byte. When encoding or a write fails, the bytes gathered since the
+    /// last write are dropped: the output already holds a truncated file, or nothing.
+    /// </remarks>
     /// <exception cref="ImageCodecException">The image is wider or taller than the 65535 pixels a JPEG frame can describe.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
     public static void Encode(
@@ -58,7 +72,22 @@ internal sealed partial class JpegEncoder
             _ => image,
         };
 
-        var encoder = new JpegEncoder(output, cancellationToken);
+        byte[] outputBuffer = ArrayPool<byte>.Shared.Rent(OutputBufferBytes);
+        try
+        {
+            var encoder = new JpegEncoder(output, outputBuffer, cancellationToken);
+            encoder.WriteImage(image, quality, options);
+            encoder.WritePending();
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(outputBuffer);
+        }
+    }
+
+    /// <summary>Writes the whole file, SOI to EOI, for an image in one of the four layouts the encoder reads.</summary>
+    private void WriteImage(RasterImage image, int quality, JpegEncoderOptions options)
+    {
         bool gray = image.Format is PixelFormat.Gray8 or PixelFormat.GrayAlpha16;
         (int h, int v) = gray
             ? (1, 1)
@@ -72,25 +101,58 @@ internal sealed partial class JpegEncoder
         byte[] lumaQuant = JpegTables.ScaleQuantTable(JpegTables.StandardLuminanceQuant, quality);
         byte[] chromaQuant = JpegTables.ScaleQuantTable(JpegTables.StandardChrominanceQuant, quality);
 
-        encoder.WriteHeaders(image, gray, h, v, lumaQuant, chromaQuant, options);
-        Plane[] planes = gray ? [Plane.FromGray(image, cancellationToken)] : Plane.FromColor(image, h, v, cancellationToken);
+        WriteHeaders(image, gray, h, v, lumaQuant, chromaQuant, options);
+        Plane[] planes = gray ? [Plane.FromGray(image, _cancellationToken)] : Plane.FromColor(image, h, v, _cancellationToken);
         int mcusX = (image.Width + (8 * h) - 1) / (8 * h);
         int mcusY = (image.Height + (8 * v) - 1) / (8 * v);
         if (options.Progressive)
         {
-            encoder.WriteProgressiveScans(planes, mcusX, mcusY, h, v, lumaQuant, chromaQuant, options.RestartInterval);
+            WriteProgressiveScans(planes, mcusX, mcusY, h, v, lumaQuant, chromaQuant, options.RestartInterval);
         }
         else
         {
-            encoder.WriteScan(planes, mcusX, mcusY, h, v, lumaQuant, chromaQuant, options.RestartInterval);
+            WriteScan(planes, mcusX, mcusY, h, v, lumaQuant, chromaQuant, options.RestartInterval);
         }
 
-        output.Write([0xFF, 0xD9]); // EOI
+        Write([0xFF, 0xD9]); // EOI
+    }
+
+    /// <summary>Appends <paramref name="data"/> to the pending bytes, writing them out each time the buffer is full.</summary>
+    private void Write(ReadOnlySpan<byte> data)
+    {
+        while (data.Length > _pending.Length - _pendingBytes)
+        {
+            int room = _pending.Length - _pendingBytes;
+            data[..room].CopyTo(_pending.AsSpan(_pendingBytes));
+            _pendingBytes = _pending.Length;
+            WritePending();
+            data = data[room..];
+        }
+
+        data.CopyTo(_pending.AsSpan(_pendingBytes));
+        _pendingBytes += data.Length;
+    }
+
+    private void WriteByte(byte value)
+    {
+        if (_pendingBytes == _pending.Length)
+        {
+            WritePending();
+        }
+
+        _pending[_pendingBytes++] = value;
+    }
+
+    /// <summary>Writes the pending bytes to the output, as a span: the output cannot keep a reference to the pooled buffer.</summary>
+    private void WritePending()
+    {
+        _output.Write(_pending.AsSpan(0, _pendingBytes));
+        _pendingBytes = 0;
     }
 
     private void WriteHeaders(RasterImage image, bool gray, int h, int v, byte[] lumaQuant, byte[] chromaQuant, JpegEncoderOptions options)
     {
-        _output.Write([0xFF, 0xD8]); // SOI
+        Write([0xFF, 0xD8]); // SOI
 
         // APP0 JFIF 1.01 with the density in dots per inch.
         Span<byte> jfif = stackalloc byte[14];
@@ -251,8 +313,8 @@ internal sealed partial class JpegEncoder
     {
         Span<byte> header = [0xFF, marker, 0, 0];
         BinaryPrimitives.WriteUInt16BigEndian(header[2..], (ushort)(payload.Length + 2));
-        _output.Write(header);
-        _output.Write(payload);
+        Write(header);
+        Write(payload);
     }
 
     private void WriteScan(Plane[] planes, int mcusX, int mcusY, int h, int v, byte[] lumaQuant, byte[] chromaQuant, int restartInterval)
@@ -278,7 +340,7 @@ internal sealed partial class JpegEncoder
             if (restartInterval > 0 && n > 0 && n % restartInterval == 0)
             {
                 FlushBits();
-                _output.Write([0xFF, (byte)(0xD0 + ((n / restartInterval) - 1) % 8)]);
+                Write([0xFF, (byte)(0xD0 + ((n / restartInterval) - 1) % 8)]);
                 Array.Clear(predictors);
             }
 
@@ -380,10 +442,10 @@ internal sealed partial class JpegEncoder
         while (_bitCount >= 8)
         {
             byte b = (byte)(_bitBuffer >> (_bitCount - 8));
-            _output.WriteByte(b);
+            WriteByte(b);
             if (b == 0xFF)
             {
-                _output.WriteByte(0x00); // byte stuffing: FF in data is followed by 00
+                WriteByte(0x00); // byte stuffing: FF in data is followed by 00
             }
 
             _bitCount -= 8;
