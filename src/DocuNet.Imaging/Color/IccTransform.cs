@@ -1,4 +1,6 @@
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
 using DocuNet.Core.Imaging;
 
 namespace DocuNet.Imaging.Color;
@@ -12,6 +14,7 @@ namespace DocuNet.Imaging.Color;
 /// <para>
 /// The three linear stages are folded into one 3×3 matrix; the curves become 256-entry tables for 8-bit pixels, and
 /// the sRGB encoding a 16K-entry table, so a pixel costs three lookups, nine multiplies and three more lookups.
+/// For larger images the products come from tables too, and are added with SIMD (<see cref="ConvertLargeRgb"/>).
 /// </para>
 /// <para>
 /// The profile's own curves (whose <c>curv</c> tables may hold up to millions of entries) are not retained: each
@@ -22,6 +25,12 @@ namespace DocuNet.Imaging.Color;
 internal sealed class IccTransform
 {
     private const int EncodeLutSize = 16384;
+
+    /// <summary>
+    /// The pixels from which <see cref="ConvertLargeRgb"/> is used: about where even the first conversion of a process
+    /// gains more from it than its compilation takes (some 3 ms).
+    /// </summary>
+    private const int LargeImagePixels = 100_000;
 
     /// <summary>Points of the resampled curve kept per channel for <see cref="ToSrgb"/>.</summary>
     internal const int SampleCount = 1024;
@@ -164,10 +173,13 @@ internal sealed class IccTransform
             return KeepMetadata(source, result);
         }
 
-        int bpp = source.Format == PixelFormat.Rgba32 ? 4 : 3;
-        for (int y = 0; y < source.Height; y++)
+        if ((long)source.Width * source.Height >= LargeImagePixels)
         {
-            ConvertRgbRow(source.GetReadOnlyRowSpan(y), result.GetRowSpan(y), source.Width, bpp);
+            ConvertLargeRgb(source, result, Vector256.IsHardwareAccelerated);
+        }
+        else
+        {
+            ConvertRgbRows(source, result, 0, source.Height);
         }
 
         return KeepMetadata(source, result);
@@ -313,6 +325,36 @@ internal sealed class IccTransform
         return (samples[i] * (1 - fraction)) + (samples[i + 1] * fraction);
     }
 
+    /// <summary>
+    /// Converts an <c>Rgb24</c> or <c>Rgba32</c> image into <paramref name="result"/> with bands of rows in parallel, by
+    /// <see cref="ConvertRgbRowsSimd"/> when <paramref name="simd"/> and by <see cref="ConvertRgbRows"/> otherwise. Both
+    /// give the same bytes.
+    /// </summary>
+    internal void ConvertLargeRgb(RasterImage source, RasterImage result, bool simd)
+    {
+        Vector256<double>[]? products = simd ? BuildProducts() : null;
+        ParallelRows.ForRange(source.Width, source.Height, (startY, endY) =>
+        {
+            if (products is not null)
+            {
+                ConvertRgbRowsSimd(source, result, startY, endY, products, EncodeLut);
+            }
+            else
+            {
+                ConvertRgbRows(source, result, startY, endY);
+            }
+        });
+    }
+
+    private void ConvertRgbRows(RasterImage source, RasterImage result, int startY, int endY)
+    {
+        int bpp = source.Format == PixelFormat.Rgba32 ? 4 : 3;
+        for (int y = startY; y < endY; y++)
+        {
+            ConvertRgbRow(source.GetReadOnlyRowSpan(y), result.GetRowSpan(y), source.Width, bpp);
+        }
+    }
+
     private void ConvertRgbRow(ReadOnlySpan<byte> src, Span<byte> dst, int width, int bpp)
     {
         float[] lr = _luts[0], lg = _luts[1], lb = _luts[2];
@@ -328,6 +370,65 @@ internal sealed class IccTransform
             if (bpp == 4)
             {
                 dst[i + 3] = src[i + 3];
+            }
+        }
+    }
+
+    /// <summary>
+    /// What each sample value of each channel adds to a pixel's linear sRGB (R, G, B, 0): its curve value times its
+    /// column of the matrix. The 256 vectors of red come first, then those of green and blue.
+    /// </summary>
+    private Vector256<double>[] BuildProducts()
+    {
+        var products = new Vector256<double>[3 * 256];
+        for (int channel = 0; channel < 3; channel++)
+        {
+            Vector256<double> column = Vector256.Create(_matrix[channel], _matrix[channel + 3], _matrix[channel + 6], 0);
+            float[] lut = _luts[channel];
+            for (int value = 0; value < lut.Length; value++)
+            {
+                products[(channel * 256) + value] = column * Vector256.Create((double)lut[value]);
+            }
+        }
+
+        return products;
+    }
+
+    /// <summary>
+    /// <see cref="ConvertRgbRows"/> with the three channels of a pixel computed together: the same products, added in the
+    /// same order, so the result is identical. Compiled fully optimized from the first call, because a process may
+    /// convert just one large photo.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void ConvertRgbRowsSimd(
+        RasterImage source, RasterImage result, int startY, int endY, Vector256<double>[] products, byte[] encodeLut)
+    {
+        int bpp = source.Format == PixelFormat.Rgba32 ? 4 : 3;
+        ReadOnlySpan<Vector256<double>> red = products.AsSpan(0, 256);
+        ReadOnlySpan<Vector256<double>> green = products.AsSpan(256, 256);
+        ReadOnlySpan<Vector256<double>> blue = products.AsSpan(512, 256);
+        Vector256<double> scale = Vector256.Create((double)(EncodeLutSize - 1));
+        Vector256<double> half = Vector256.Create(0.5);
+
+        // 2^52: added to a smaller non-negative integer, it leaves that integer in the low bits of the double.
+        Vector256<double> toInteger = Vector256.Create(4503599627370496.0);
+        for (int y = startY; y < endY; y++)
+        {
+            ReadOnlySpan<byte> src = source.GetReadOnlyRowSpan(y);
+            Span<byte> dst = result.GetRowSpan(y);
+            for (int i = 0; i + bpp <= src.Length; i += bpp)
+            {
+                Vector256<double> linear = red[src[i]] + green[src[i + 1]] + blue[src[i + 2]];
+                linear &= Vector256.GreaterThan(linear, Vector256<double>.Zero); // negative and NaN → 0
+                linear = Vector256.Min(linear, Vector256<double>.One);
+                Vector256<ulong> index = (Vector256.Floor((linear * scale) + half) + toInteger).AsUInt64();
+                dst[i] = encodeLut[(ushort)index.GetElement(0)];
+                dst[i + 1] = encodeLut[(ushort)index.GetElement(1)];
+                dst[i + 2] = encodeLut[(ushort)index.GetElement(2)];
+                if (bpp == 4)
+                {
+                    dst[i + 3] = src[i + 3];
+                }
             }
         }
     }
