@@ -41,7 +41,7 @@ internal static class TiffLzw
         int width = 9;
         int previous = -1;
         int o = 0;
-        int bitPos = 0;
+        long bitPos = 0;
         long totalBits = input.Length * 8L;
         uint codes = 0;
 
@@ -114,10 +114,12 @@ internal static class TiffLzw
         return o;
     }
 
-    private static int ReadCode(ReadOnlySpan<byte> input, int bitPos, int width)
+    internal static int ByteIndexForBit(long bitPos) => (int)(bitPos >> 3);
+
+    internal static int ReadCode(ReadOnlySpan<byte> input, long bitPos, int width)
     {
         // Gather the (at most three) bytes spanned by the code.
-        int byteIndex = bitPos >> 3;
+        int byteIndex = ByteIndexForBit(bitPos);
         int value = input[byteIndex] << 16;
         if (byteIndex + 1 < input.Length)
         {
@@ -129,7 +131,7 @@ internal static class TiffLzw
             value |= input[byteIndex + 2];
         }
 
-        return (value >> (24 - (bitPos & 7) - width)) & ((1 << width) - 1);
+        return (value >> (24 - (int)(bitPos & 7) - width)) & ((1 << width) - 1);
     }
 
     /// <summary>Writes the string for <paramref name="code"/>; returns the new position.</summary>

@@ -190,6 +190,11 @@ public static class CcittGroup3
                     ConcealDamagedRow(output, rowBytes, decoded, scratch, ref previousRowDamaged);
                     damaged++;
                     decoded++;
+                    if (decoded == rows)
+                    {
+                        return new CcittGroup3DecodeResult(decoded, CcittGroup3StopReason.RowCount, damaged);
+                    }
+
                     reader.Position = rowStart;
                     if (!reader.SkipPastNextEndOfLine())
                     {

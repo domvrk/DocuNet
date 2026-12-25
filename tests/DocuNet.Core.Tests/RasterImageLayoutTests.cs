@@ -336,12 +336,13 @@ public sealed class RasterImageLayoutTests
         Assert.Equal(10, padded.Width);
         Assert.Equal(0x7C, padded.GetReadOnlyRowSpan(0)[0]); // black, 5 white source bits, black (the dirty source padding is not copied)
         Assert.Equal(0x00, padded.GetReadOnlyRowSpan(0)[1]); // 2 black bits, 6 zero padding bits
+        AssertMono1PaddingIsZero(padded);
 
         RasterImage whitePadded = source.PadBorders(0, 0, 6, 0);
         Assert.Equal(11, whitePadded.Width);
         Assert.Equal(0xFF, whitePadded.GetReadOnlyRowSpan(0)[0]);
         Assert.Equal(0xE0, whitePadded.GetReadOnlyRowSpan(0)[1]); // 3 white pixels, then 5 zero padding bits
-        AssertMono1PaddingIsZero(padded);
+        AssertMono1PaddingIsZero(whitePadded);
     }
 
     [Fact]

@@ -442,10 +442,17 @@ public sealed class CcittGroup3Tests
         // Without required EOL codes the budget does not apply (ISO 32000-1 Table 11).
         Assert.Throws<ImageCodecException>(() => CcittGroup3.Decode(data, new byte[4], 8, 4, OneD with { EndOfLine = false, DamagedRowsBeforeError = 5 }));
 
-        // A damaged last row without a following EOL ends the data.
+        // A damaged last row without a following EOL ends the data when more rows were requested.
         Assert.Equal(
             new CcittGroup3DecodeResult(2, CcittGroup3StopReason.EndOfData, 1),
             CcittGroup3.DecodeRows(Bits(Eol + "10011" + Eol + "11011"), new byte[4], 8, 4, OneD with { DamagedRowsBeforeError = 5 }));
+
+        // When the damaged row without a trailing EOL is the final requested row, decoding stops with RowCount.
+        byte[] finalDamaged = new byte[2];
+        Assert.Equal(
+            new CcittGroup3DecodeResult(2, CcittGroup3StopReason.RowCount, 1),
+            CcittGroup3.DecodeRows(Bits(Eol + "00110101" + "000101" + Eol + "11011"), finalDamaged, 8, 2, OneD with { DamagedRowsBeforeError = 1 }));
+        Assert.Equal(new byte[] { 0x00, 0x00 }, finalDamaged);
     }
 
     [Fact]
