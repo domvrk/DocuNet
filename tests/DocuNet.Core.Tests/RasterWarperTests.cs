@@ -257,10 +257,22 @@ public sealed class RasterWarperTests
                         pixel.Clear();
                         for (int j = 0; j < wy.Length; j++)
                         {
+                            if ((uint)(y0 + j) >= (uint)source.Height)
+                            {
+                                // The library adds a row outside the source at once. Its weights sum to 1 only up to the last
+                                // bit, so adding it tap by tap could land on the other side of a rounding boundary.
+                                for (int c = 0; c < channels; c++)
+                                {
+                                    pixel[c] += wy[j] * background[c];
+                                }
+
+                                continue;
+                            }
+
                             rowSum.Clear();
                             for (int i = 0; i < wx.Length; i++)
                             {
-                                bool inside = (uint)(x0 + i) < (uint)source.Width && (uint)(y0 + j) < (uint)source.Height;
+                                bool inside = (uint)(x0 + i) < (uint)source.Width;
                                 if (inside)
                                 {
                                     RasterResizer.DecodePixel(source.ReadOnlyData.Slice((y0 + j) * source.Stride, source.Stride), format, x0 + i, decoded);
