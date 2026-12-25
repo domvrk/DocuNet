@@ -23,14 +23,20 @@ internal static class RasterVectorFont
     /// <summary>The default pen width, in ems (the design weight of the skeletons).</summary>
     public const double DefaultStrokeWidth = 2 * PenRadius / 1000;
 
-    private const char FirstChar = ' ';
-    private const char LastChar = '~';
+    internal const char FirstChar = ' ';
+    internal const char LastChar = '~';
+    internal const double CapHeight = 700;
     private const double PenRadius = 42;
-    private const double CapHeight = 700;
     private const double BoxAdvance = 556;
 
     /// <summary>Glyph strokes in ems (x right, y up from the baseline), built once; the last entry is the box glyph.</summary>
     private static readonly Lazy<Glyph[]> Glyphs = new(BuildGlyphs);
+
+    /// <summary>Helvetica advance widths for <c>0x20</c>–<c>0x7E</c>, in 1/1000 em.</summary>
+    internal static ReadOnlySpan<short> HelveticaWidths => Widths;
+
+    /// <summary>Glyph skeletons for <c>0x20</c>–<c>0x7E</c> in the path language documented on <see cref="Skeletons"/>.</summary>
+    internal static ReadOnlySpan<string> GlyphSkeletons => Skeletons;
 
     /// <summary>Helvetica advance widths for <c>0x20</c>–<c>0x7E</c>, in 1/1000 em.</summary>
     private static readonly short[] Widths =
@@ -321,7 +327,7 @@ internal static class RasterVectorFont
     }
 
     /// <summary>Parses the skeleton language described at <see cref="Skeletons"/>.</summary>
-    private static List<(List<(double X, double Y)> Points, bool Closed)> ParseSkeleton(string skeleton)
+    internal static List<(List<(double X, double Y)> Points, bool Closed)> ParseSkeleton(string skeleton, double arcStepDegrees = 6)
     {
         var strokes = new List<(List<(double X, double Y)> Points, bool Closed)>();
         int current = -1;
@@ -366,7 +372,7 @@ internal static class RasterVectorFont
                         current = strokes.Count - 1;
                     }
 
-                    AddArc(strokes[current].Points, args);
+                    AddArc(strokes[current].Points, args, arcStepDegrees);
                     break;
             }
         }
@@ -374,10 +380,10 @@ internal static class RasterVectorFont
         return strokes;
     }
 
-    private static void AddArc(List<(double X, double Y)> points, double[] a)
+    private static void AddArc(List<(double X, double Y)> points, double[] a, double arcStepDegrees)
     {
         (double cx, double cy, double rx, double ry, double start, double end) = (a[0], a[1], a[2], a[3], a[4], a[5]);
-        int steps = Math.Max(2, (int)Math.Ceiling(Math.Abs(end - start) / 6));
+        int steps = Math.Max(2, (int)Math.Ceiling(Math.Abs(end - start) / arcStepDegrees));
         for (int s = 0; s <= steps; s++)
         {
             double angle = (start + ((end - start) * s / steps)) * Math.PI / 180;

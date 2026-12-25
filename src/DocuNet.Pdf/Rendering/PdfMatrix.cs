@@ -1,26 +1,48 @@
+using DocuNet.Core.Imaging;
+
 namespace DocuNet.Pdf.Rendering;
 
 /// <summary>
 /// A PDF transformation matrix <c>[a b c d e f]</c> (§8.3.4): a point <c>(x, y)</c> maps to
-/// <c>(a·x + c·y + e, b·x + d·y + f)</c>.
+/// <c>(a·x + c·y + e, b·x + d·y + f)</c>. Wraps <see cref="AffineTransform"/> (same row-vector convention)
+/// with PDF-specific metrics and helpers.
 /// </summary>
-internal readonly record struct PdfMatrix(double A, double B, double C, double D, double E, double F)
+internal readonly record struct PdfMatrix
 {
+    private readonly AffineTransform _transform;
+
+    /// <summary>Creates a PDF transformation matrix from its six coefficients.</summary>
+    public PdfMatrix(double a, double b, double c, double d, double e, double f) =>
+        _transform = new AffineTransform(a, b, c, d, e, f);
+
+    private PdfMatrix(AffineTransform transform) => _transform = transform;
+
+    public double A => _transform.M11;
+
+    public double B => _transform.M12;
+
+    public double C => _transform.M21;
+
+    public double D => _transform.M22;
+
+    public double E => _transform.Tx;
+
+    public double F => _transform.Ty;
+
     /// <summary>The identity transformation.</summary>
-    public static PdfMatrix Identity { get; } = new(1, 0, 0, 1, 0, 0);
+    public static PdfMatrix Identity { get; } = new(AffineTransform.Identity);
 
     /// <summary>A translation by <c>(tx, ty)</c>.</summary>
-    public static PdfMatrix Translation(double tx, double ty) => new(1, 0, 0, 1, tx, ty);
+    public static PdfMatrix Translation(double tx, double ty) => new(AffineTransform.CreateTranslation(tx, ty));
 
     /// <summary>A scaling by <c>(sx, sy)</c>.</summary>
-    public static PdfMatrix Scaling(double sx, double sy) => new(sx, 0, 0, sy, 0, 0);
+    public static PdfMatrix Scaling(double sx, double sy) => new(AffineTransform.CreateScale(sx, sy));
 
     /// <summary>The determinant <c>a·d − b·c</c> (the signed area scale factor).</summary>
     public double Determinant => (A * D) - (B * C);
 
     /// <summary>True when every coefficient is a finite number.</summary>
-    public bool IsFinite =>
-        double.IsFinite(A) && double.IsFinite(B) && double.IsFinite(C) && double.IsFinite(D) && double.IsFinite(E) && double.IsFinite(F);
+    public bool IsFinite => _transform.IsFinite;
 
     /// <summary>
     /// The largest factor by which the matrix stretches a vector (its largest singular value). Used to turn a
@@ -51,16 +73,10 @@ internal readonly record struct PdfMatrix(double A, double B, double C, double D
     }
 
     /// <summary>Returns <c>this × other</c>: apply this matrix first, then <paramref name="other"/>.</summary>
-    public PdfMatrix Multiply(PdfMatrix other) => new(
-        (A * other.A) + (B * other.C),
-        (A * other.B) + (B * other.D),
-        (C * other.A) + (D * other.C),
-        (C * other.B) + (D * other.D),
-        (E * other.A) + (F * other.C) + other.E,
-        (E * other.B) + (F * other.D) + other.F);
+    public PdfMatrix Multiply(PdfMatrix other) => new(_transform.Then(other._transform));
 
     /// <summary>Transforms a point.</summary>
-    public (double X, double Y) Apply(double x, double y) => ((A * x) + (C * y) + E, (B * x) + (D * y) + F);
+    public (double X, double Y) Apply(double x, double y) => _transform.TransformPoint(x, y);
 
     /// <summary>Transforms a vector (ignores the translation).</summary>
     public (double X, double Y) ApplyVector(double x, double y) => ((A * x) + (C * y), (B * x) + (D * y));
