@@ -1,5 +1,7 @@
 using System.Buffers.Binary;
 using System.IO.Compression;
+using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
 using DocuNet.Core.Codecs;
 using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
@@ -184,55 +186,35 @@ internal static class ImageIO
     public static void InflateExact(
         ReadOnlyMemory<byte> compressed, Span<byte> output, string format, string what, CancellationToken cancellationToken = default)
     {
-        if (compressed.Length < 6)
+        using var reader = new ZlibReader(new ReadOnlyMemoryStream(compressed), ZlibReader.ReadTrailer(compressed.Span), output.Length, format, what);
+        while (!output.IsEmpty)
         {
-            throw new ImageCodecException($"{format}: {what} is truncated (zlib stream too short)");
+            cancellationToken.ThrowIfCancellationRequested();
+            int length = Math.Min(InflateChunk, output.Length);
+            reader.ReadExactly(output[..length]);
+            output = output[length..];
         }
 
-        try
-        {
-            using var source = new ReadOnlyMemoryStream(compressed);
-            using var inflater = new ZLibStream(source, CompressionMode.Decompress);
-
-            int total = 0;
-            while (total < output.Length)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                int read = inflater.Read(output.Slice(total, Math.Min(InflateChunk, output.Length - total)));
-                if (read == 0)
-                {
-                    throw new ImageCodecException($"{format}: {what} is truncated ({total} of {output.Length} bytes)");
-                }
-
-                total += read;
-            }
-
-            Span<byte> probe = stackalloc byte[1];
-            if (inflater.Read(probe) != 0)
-            {
-                throw new ImageCodecException($"{format}: {what} holds more data than the expected {output.Length} bytes");
-            }
-        }
-        catch (Exception ex) when (ex is InvalidDataException or IOException)
-        {
-            // IOException: System.IO.Compression.ZLibException (e.g. Z_NEED_DICT for a zlib header with FDICT set).
-            throw new ImageCodecException($"{format}: corrupt deflate data in {what} ({ex.Message})", ex);
-        }
-
-        uint stored = BinaryPrimitives.ReadUInt32BigEndian(compressed.Span[^4..]);
-        if (stored != Adler32(output))
-        {
-            throw new ImageCodecException($"{format}: Adler-32 mismatch in {what} (missing or corrupt zlib trailer)");
-        }
+        reader.ReadEnd();
     }
 
     /// <summary>The Adler-32 checksum (RFC 1950 §8.2) of <paramref name="data"/>.</summary>
-    public static uint Adler32(ReadOnlySpan<byte> data)
+    public static uint Adler32(ReadOnlySpan<byte> data) => Adler32(1, data);
+
+    /// <summary>Continues an Adler-32 checksum computed over earlier data (1 for none) with more data.</summary>
+    public static uint Adler32(uint adler, ReadOnlySpan<byte> data)
     {
-        const uint Mod = 65521;
-        const int MaxBlock = 5552; // largest n for which 255n(n+1)/2 + (n+1)(Mod-1) fits in 32 bits
-        uint a = 1;
-        uint b = 0;
+        const int MinVectorData = 1024; // compiling the vector method takes longer than summing the bytes of an icon
+        const int MaxBlock = 5552; // largest n for which 255n(n+1)/2 + (n+1)(AdlerModulus-1) fits in 32 bits
+        uint a = adler & 0xFFFF;
+        uint b = adler >> 16;
+        if (Vector128.IsHardwareAccelerated && data.Length >= MinVectorData)
+        {
+            int vectors = data.Length & ~(Vector128<byte>.Count - 1);
+            AddVectors(ref a, ref b, data[..vectors]);
+            data = data[vectors..];
+        }
+
         while (!data.IsEmpty)
         {
             int n = Math.Min(MaxBlock, data.Length);
@@ -242,12 +224,49 @@ internal static class ImageIO
                 b += a;
             }
 
-            a %= Mod;
-            b %= Mod;
+            a %= AdlerModulus;
+            b %= AdlerModulus;
             data = data[n..];
         }
 
         return (b << 16) | a;
+    }
+
+    private const uint AdlerModulus = 65521;
+
+    /// <summary>
+    /// Adds whole 16-byte vectors to the two sums of an Adler-32 checksum. Byte k of a vector counts 16 - k times in the
+    /// second sum, plus 16 times for every later vector.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void AddVectors(ref uint a, ref uint b, ReadOnlySpan<byte> data)
+    {
+        const int MaxBlock = 2048; // 128 vectors: two column sums of up to 128 * 255 each still add up to 16 bits
+        while (!data.IsEmpty)
+        {
+            int n = Math.Min(MaxBlock, data.Length);
+            Vector128<ushort> lower = default; // sums of each of the first eight columns
+            Vector128<ushort> upper = default;
+            Vector128<uint> earlier = default; // for each vector, the sum of the ones before it (split over four lanes)
+            for (int i = 0; i < n; i += Vector128<byte>.Count)
+            {
+                Vector128<ushort> columns = lower + upper;
+                earlier += Vector128.WidenLower(columns) + Vector128.WidenUpper(columns);
+                Vector128<byte> bytes = Vector128.Create(data[i..]);
+                lower += Vector128.WidenLower(bytes);
+                upper += Vector128.WidenUpper(bytes);
+            }
+
+            Vector128<uint> weighted =
+                (Vector128.WidenLower(lower) * Vector128.Create(16u, 15, 14, 13))
+                + (Vector128.WidenUpper(lower) * Vector128.Create(12u, 11, 10, 9))
+                + (Vector128.WidenLower(upper) * Vector128.Create(8u, 7, 6, 5))
+                + (Vector128.WidenUpper(upper) * Vector128.Create(4u, 3, 2, 1));
+            Vector128<ushort> all = lower + upper;
+            b = (b + ((uint)n * a) + (16 * Vector128.Sum(earlier)) + Vector128.Sum(weighted)) % AdlerModulus;
+            a = (a + Vector128.Sum(Vector128.WidenLower(all) + Vector128.WidenUpper(all))) % AdlerModulus;
+            data = data[n..];
+        }
     }
 
     /// <summary>
