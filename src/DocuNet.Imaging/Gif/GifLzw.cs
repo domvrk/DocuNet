@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace DocuNet.Imaging.Gif;
 
 /// <summary>
@@ -119,6 +121,7 @@ internal static class GifLzw
     /// <param name="output">The output.</param>
     /// <param name="cancellationToken">Checked at the start and regularly while encoding.</param>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void Encode(ReadOnlySpan<byte> indices, int minimumCodeSize, Stream output, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();

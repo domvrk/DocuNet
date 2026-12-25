@@ -1,4 +1,5 @@
 #pragma warning disable S6966 // these tests compare the synchronous methods with the asynchronous ones
+using System.Security.Cryptography;
 using DocuNet.Core.Codecs;
 using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
@@ -170,8 +171,167 @@ public sealed class GifEncoderTests
         AssertSameImage(image, DecodeSingle(Codec, Encode(Codec, image)));
     }
 
+    /// <summary>The hashes are those of the first version of the encoder, which later ones reproduce byte for byte.</summary>
+    [Theory]
+    [InlineData(DitherMode.None, "DA1993BBF1D51585")]
+    [InlineData(DitherMode.FloydSteinberg, "6883BC0955AEADED")]
+    [InlineData(DitherMode.Atkinson, "AE6B284FF61F140F")]
+    [InlineData(DitherMode.JarvisJudiceNinke, "6014FA9BC845ABB5")]
+    [InlineData(DitherMode.Stucki, "1626A78593C4013A")]
+    [InlineData(DitherMode.Bayer4x4, "D845761281D71E42")]
+    [InlineData(DitherMode.Bayer8x8, "D845761281D71E42")]
+    public void The_Encoded_Bytes_Do_Not_Change(DitherMode dither, string expected)
+    {
+        var codec = new GifCodec(encoderOptions: new GifEncoderOptions { Dither = dither });
+        Assert.Equal(expected, Convert.ToHexString(SHA256.HashData(Encode(codec, ManyColors(150, 110, seed: 1))))[..16]);
+    }
+
+    [Theory]
+    [InlineData(PixelFormat.Rgb24)]
+    [InlineData(PixelFormat.Bgr24)]
+    [InlineData(PixelFormat.Bgra32)]
+    [InlineData(PixelFormat.Gray8)]
+    [InlineData(PixelFormat.GrayAlpha16)]
+    [InlineData(PixelFormat.Mono1)]
+    [InlineData(PixelFormat.Rgb48)]
+    [InlineData(PixelFormat.Rgba64)]
+    [InlineData(PixelFormat.Gray16)]
+    public void Every_Format_Encodes_Like_The_Same_Image_In_Rgba(PixelFormat format)
+    {
+        RasterImage image = ManyColors(77, 41, seed: 2).ConvertTo(format);
+        Assert.Equal(Encode(Codec, image.ConvertTo(PixelFormat.Rgba32)), Encode(Codec, image));
+    }
+
+    [Theory]
+    [InlineData(1, 256)]
+    [InlineData(2, 256)]
+    [InlineData(7, 256)]
+    [InlineData(9, 256)]
+    [InlineData(255, 256)]
+    [InlineData(256, 256)]
+    [InlineData(200, 8)] // few levels: duplicate colors and many equal distances
+    [InlineData(256, 3)]
+    public void Both_Searches_Find_The_Nearest_Color_And_Break_Ties_Alike(int count, int levels)
+    {
+        var rng = new Random(count + levels);
+        int RandomColor() => (rng.Next(levels) << 16) | (rng.Next(levels) << 8) | rng.Next(levels);
+        var search = new GifPalettizer.NearestColorSearch([.. Enumerable.Range(0, count).Select(_ => RandomColor())]);
+
+        for (int n = 0; n < 5_000; n++)
+        {
+            int color = n switch { 0 => 0, 1 => 0xFFFFFF, _ => RandomColor() };
+            int green = (color >> 8) & 0xFF;
+            int[] distances = [.. Enumerable.Range(0, count).Select(i => Distance(search[i], color))];
+            int[] nearest = [.. Enumerable.Range(0, count).Where(i => distances[i] == distances.Min())];
+            int expected = nearest.Where(i => ((search[i] >> 8) & 0xFF) >= green).DefaultIfEmpty(nearest[^1]).First();
+
+            Assert.Equal((expected, expected, expected), (search.Search(color), search.SearchVector(color), search.Find(color)));
+        }
+
+        static int Distance(int a, int b)
+        {
+            int red = (a >> 16) - (b >> 16);
+            int green = ((a >> 8) & 0xFF) - ((b >> 8) & 0xFF);
+            int blue = (a & 0xFF) - (b & 0xFF);
+            return (red * red) + (green * green) + (blue * blue);
+        }
+    }
+
+    [Theory]
+    [InlineData(16)] // the divisors of the error diffusion kernels
+    [InlineData(8)]
+    [InlineData(48)]
+    [InlineData(42)]
+    public void Accumulated_Errors_Are_Divided_Exactly(int divisor)
+    {
+        var rounding = new GifPalettizer.RoundedDivision(divisor);
+        for (int error = -255 * divisor; error <= 255 * divisor; error++)
+        {
+            Assert.Equal((int)Math.Floor((error + (divisor / 2)) / (double)divisor), rounding.Divide(error));
+        }
+    }
+
     // ---------------------------------------------------------------------------------------------------------
     // Animations
+
+    [Fact]
+    public void Pages_In_Memory_Encode_Like_Pages_Rendered_One_By_One()
+    {
+        // Pages in memory are encoded in batches on several cores, rendered ones in sequence.
+        var rng = new Random(5);
+        RasterImage[] images = [.. Enumerable.Range(0, 50).Select(i => (i % 4) switch
+        {
+            0 => Colors(100 + rng.Next(60), 100 + rng.Next(60), 1 + rng.Next(256), transparency: i % 8 == 0, seed: i),
+            1 => Pattern(120, 130, PixelFormat.Mono1),
+            _ => ManyColors(100 + rng.Next(60), 100 + rng.Next(60), seed: i),
+        })];
+        var metadata = images.Select((_, i) => i % 3 == 0 ? null : new AnimationFrameMetadata
+        {
+            Delay = TimeSpan.FromMilliseconds(rng.Next(500)),
+            DisposalMethod = (FrameDisposalMethod)rng.Next(4),
+        }).ToArray();
+        var rendered = new List<int>();
+        DocumentPage InMemory(int i) => DocumentPage.FromRaster(images[i], metadata[i]);
+        DocumentPage Rendered(int i) => DocumentPage.FromVector(72, 72, _ =>
+        {
+            rendered.Add(i);
+            return images[i];
+        }).WithFrameMetadata(metadata[i]);
+
+        byte[] Encoded(Func<int, DocumentPage> page)
+        {
+            using var document = new Document(Enumerable.Range(0, images.Length).Select(page));
+            return Encode(Codec, document);
+        }
+
+        byte[] expected = Encoded(Rendered);
+        Assert.Equal(expected, Encoded(InMemory));
+
+        rendered.Clear();
+        Assert.Equal(expected, Encoded(i => i is 0 or 5 or 6 or 30 ? Rendered(i) : InMemory(i)));
+        Assert.Equal([0, 5, 6, 30], rendered);
+    }
+
+    [Fact]
+    public async Task Documents_Encoded_At_The_Same_Time_Do_Not_Disturb_Each_Other()
+    {
+        using var document = new Document(Enumerable.Range(0, 20).Select(i => DocumentPage.FromRaster(ManyColors(90, 90, seed: i))));
+        byte[] expected = Encode(Codec, document);
+
+        byte[][] results = await Task.WhenAll(Enumerable.Range(0, 32).Select(_ => Task.Run(() => Encode(Codec, document))));
+
+        Assert.All(results, result => Assert.Equal(expected, result));
+    }
+
+    [Fact]
+    public async Task Cancellation_Stops_A_Batch_Of_Pages()
+    {
+        // Far more work than can be done before the token is cancelled.
+        RasterImage image = ManyColors(500, 500, seed: 3);
+        using var document = new Document(Enumerable.Range(0, 400).Select(_ => DocumentPage.FromRaster(image)));
+        using var cancellation = new CancellationTokenSource();
+        using var output = new MemoryStream();
+        Task encoding = Task.Run(async () => await Codec.EncodeAsync(document, output, null, cancellation.Token));
+
+        await Task.Delay(20);
+        await cancellation.CancelAsync();
+        var exception = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => encoding);
+
+        Assert.Equal(cancellation.Token, exception.CancellationToken);
+        Assert.Equal(0, output.Length);
+    }
+
+    [Fact]
+    public void A_Page_Too_Large_For_The_Format_Is_Reported_Among_Pages_In_Memory()
+    {
+        RasterImage image = ManyColors(200, 200, seed: 4);
+        using var document = new Document(Enumerable.Range(0, 20).Select(i =>
+            DocumentPage.FromRaster(i is 9 or 11 ? new RasterImage(65_536, 1, PixelFormat.Mono1) : image)));
+
+        var exception = Assert.Throws<ImageCodecException>(() => Encode(Codec, document));
+
+        Assert.StartsWith("GIF: page 9 is 65536x1 pixels", exception.Message, StringComparison.Ordinal);
+    }
 
     [Fact]
     public void A_Still_Image_Has_No_Animation_Blocks()
@@ -591,6 +751,24 @@ public sealed class GifEncoderTests
         {
             RgbaColor color = i < colors ? palette[i] : palette[rng.Next(colors)];
             image.SetPixel(i % width, i / width, transparency && i >= colors && rng.Next(4) == 0 ? RgbaColor.Transparent : color);
+        }
+
+        return image;
+    }
+
+    /// <summary>Smooth shades with noise and every alpha value: far more than 256 colors.</summary>
+    private static RasterImage ManyColors(int width, int height, int seed)
+    {
+        var rng = new Random(seed);
+        var image = new RasterImage(width, height, PixelFormat.Rgba32);
+        for (int y = 0; y < height; y++)
+        {
+            for (int x = 0; x < width; x++)
+            {
+                int noise = rng.Next(20);
+                var color = new RgbaColor((byte)((x * 230 / width) + noise), (byte)((y * 230 / height) + noise), (byte)(235 - (x * 200 / width) - noise), (byte)(255 - (x * y % 200)));
+                image.SetPixel(x, y, color);
+            }
         }
 
         return image;
