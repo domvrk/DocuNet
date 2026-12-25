@@ -1234,31 +1234,149 @@ internal sealed class TiffDecoder : IDisposable
         private readonly int _bits = page.BitsPerSample;
         private readonly int _max = (1 << page.BitsPerSample) - 1;
 
+        /// <summary>Converts row <c>y</c> of the planes into <paramref name="output"/>, which starts out zeroed.</summary>
+        private delegate void RowConverter(int y, Span<byte> output);
+
         public void Convert(CancellationToken cancellationToken)
         {
+            RowConverter convertRow = SelectRowConverter();
             for (int y = 0; y < page.Height; y++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                Span<byte> output = image.GetRowSpan(y);
-                for (int x = 0; x < page.Width; x++)
-                {
-                    switch (image.Format)
-                    {
-                        case PixelFormat.Mono1:
-                            bool white = (Sample(y, x, 0) != 0) == (page.Photometric == 1);
-                            if (white)
-                            {
-                                output[x >> 3] |= (byte)(0x80 >> (x & 7));
-                            }
+                convertRow(y, image.GetRowSpan(y));
+            }
+        }
 
-                            break;
-                        case PixelFormat.Gray8:
-                            output[x] = SampleReader.To8Bit(GraySample(y, x), _bits);
-                            break;
-                        default:
-                            WriteColor(y, x, output);
-                            break;
-                    }
+        /// <summary>
+        /// Picks a whole-row conversion for the layouts scanners and image tools write; anything else (extra samples
+        /// next to gray, alpha on gray, premultiplied alpha, packed palette or RGB samples) is converted pixel by pixel.
+        /// </summary>
+        private RowConverter SelectRowConverter()
+        {
+            if (page.SamplesPerPixel == 1)
+            {
+                return (page.Photometric, _bits) switch
+                {
+                    (0 or 1, 1) => ConvertBilevelRow,
+                    (0, 8) => ConvertWhiteIsZeroGray8Row, // BlackIsZero is a direct layout: it needs no conversion
+                    (0 or 1, 2 or 4) => ConvertPackedGrayRow,
+                    (0 or 1, 16) => ConvertGray16Row,
+                    (3, 8) => ConvertPalette8Row,
+                    _ => ConvertRowByPixel,
+                };
+            }
+
+            return page.Photometric == 2 && _bits is 8 or 16 && !page.PremultipliedAlpha ? ConvertRgbRow : ConvertRowByPixel;
+        }
+
+        private void ConvertBilevelRow(int y, Span<byte> output)
+        {
+            ReadOnlySpan<byte> row = PlaneRow(0, y);
+            if (page.Photometric == 0)
+            {
+                RasterSimd.InvertAllBytes(row, output);
+            }
+            else
+            {
+                row.CopyTo(output);
+            }
+
+            // The padding bits after the last pixel may hold anything in the file; in the output they are 0.
+            int usedBits = page.Width & 7;
+            if (usedBits != 0)
+            {
+                output[^1] &= (byte)(0xFF00 >> usedBits);
+            }
+        }
+
+        private void ConvertWhiteIsZeroGray8Row(int y, Span<byte> output) => RasterSimd.InvertAllBytes(PlaneRow(0, y), output);
+
+        private void ConvertPackedGrayRow(int y, Span<byte> output)
+        {
+            ReadOnlySpan<byte> row = PlaneRow(0, y);
+            int scale = 255 / _max; // exact for 2 and 4 bits
+            int invert = page.Photometric == 0 ? 0xFF : 0;
+            for (int x = 0; x < output.Length; x++)
+            {
+                output[x] = (byte)((SampleReader.Read(row, x, _bits) * scale) ^ invert);
+            }
+        }
+
+        /// <summary>Keeps the high byte of each sample, which comes first (<see cref="PostProcess"/> made them big-endian).</summary>
+        private void ConvertGray16Row(int y, Span<byte> output)
+        {
+            ReadOnlySpan<byte> row = PlaneRow(0, y);
+            int invert = page.Photometric == 0 ? 0xFF : 0;
+            for (int x = 0; x < output.Length; x++)
+            {
+                output[x] = (byte)(row[x * 2] ^ invert);
+            }
+        }
+
+        private void ConvertPalette8Row(int y, Span<byte> output)
+        {
+            ReadOnlySpan<byte> row = PlaneRow(0, y);
+            ReadOnlySpan<ushort> red = colorMap.AsSpan(0, 256);
+            ReadOnlySpan<ushort> green = colorMap.AsSpan(256, 256);
+            ReadOnlySpan<ushort> blue = colorMap.AsSpan(512, 256);
+            for (int x = 0; x < row.Length; x++)
+            {
+                int index = row[x];
+                int d = x * 3;
+                output[d] = (byte)(red[index] >> 8);
+                output[d + 1] = (byte)(green[index] >> 8);
+                output[d + 2] = (byte)(blue[index] >> 8);
+            }
+        }
+
+        /// <summary>
+        /// Copies 8-bit samples, or the high bytes of big-endian 16-bit samples, one output channel at a time; chunky
+        /// and planar rows differ only in where a channel starts and how far apart its samples are.
+        /// </summary>
+        private void ConvertRgbRow(int y, Span<byte> output)
+        {
+            int channels = page.HasAlpha ? 4 : 3;
+            int sampleBytes = _bits / 8;
+            int step = page.SamplesPerPlanePixel * sampleBytes;
+            for (int channel = 0; channel < channels; channel++)
+            {
+                int sample = channel == 3 ? page.AlphaSample : channel;
+                ReadOnlySpan<byte> source = page.Planar ? PlaneRow(sample, y) : PlaneRow(0, y)[(sample * sampleBytes)..];
+                int from = 0;
+                for (int to = channel; to < output.Length; to += channels)
+                {
+                    output[to] = source[from];
+                    from += step;
+                }
+            }
+        }
+
+        private ReadOnlySpan<byte> PlaneRow(int plane, int y)
+        {
+            int rowBytes = (int)page.RowBytes;
+            return planes[plane].AsSpan(y * rowBytes, rowBytes);
+        }
+
+        private void ConvertRowByPixel(int y, Span<byte> output)
+        {
+            for (int x = 0; x < page.Width; x++)
+            {
+                switch (image.Format)
+                {
+                    case PixelFormat.Mono1:
+                        bool white = (Sample(y, x, 0) != 0) == (page.Photometric == 1);
+                        if (white)
+                        {
+                            output[x >> 3] |= (byte)(0x80 >> (x & 7));
+                        }
+
+                        break;
+                    case PixelFormat.Gray8:
+                        output[x] = SampleReader.To8Bit(GraySample(y, x), _bits);
+                        break;
+                    default:
+                        WriteColor(y, x, output);
+                        break;
                 }
             }
         }
