@@ -242,5 +242,10 @@ public sealed class PdfImageExtractorTests
         var jbig = ImageHeader(2, 2, N("DeviceGray"), 1);
         jbig.Add(("Filter", N("JBIG2Decode")));
         Assert.Throws<PdfParseException>(() => Extract(jbig, new byte[4]));
+
+        var trailingAfterDct = ImageHeader(2, 2, N("DeviceGray"), 8);
+        trailingAfterDct.Add(("Filter", A(N("DCTDecode"), N("FlateDecode"))));
+        PdfParseException trailingEx = Assert.Throws<PdfParseException>(() => Extract(trailingAfterDct, new byte[4]));
+        Assert.Contains("follow", trailingEx.Message, StringComparison.OrdinalIgnoreCase);
     }
 }

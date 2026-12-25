@@ -139,7 +139,7 @@ internal static class PdfXrefReader
     }
 
     /// <summary>Finds the byte offset stored after the last <c>startxref</c>, reading only the end of the file.</summary>
-    private static int FindStartXref(PdfByteSource data)
+    internal static long FindStartXref(PdfByteSource data)
     {
         if (data.IsInMemory)
         {
@@ -162,7 +162,7 @@ internal static class PdfXrefReader
             throw new PdfParseException("'startxref' is not followed by a valid byte offset", tailStart + pos);
         }
 
-        return (int)offset.IntegerValue;
+        return offset.IntegerValue;
     }
 
     /// <summary>Follows <c>startxref</c> and the <c>/Prev</c> chain, merging every revision newest-first.</summary>
@@ -196,7 +196,7 @@ internal static class PdfXrefReader
             if (sectionTrailer.TryGetLong("XRefStm", out long xrefStm) && visitedOffsets.Add(xrefStm))
             {
                 CheckOffset(data, xrefStm);
-                ReadXrefStream(data, (int)xrefStm, filters, revision, isSupplement: true, meter, cancellationToken);
+                ReadXrefStream(data, xrefStm, filters, revision, isSupplement: true, meter, cancellationToken);
             }
 
             foreach ((int number, PdfXrefEntry entry) in revision)
@@ -248,14 +248,14 @@ internal static class PdfXrefReader
             return found.Trailer;
         }
 
-        return ReadXrefStream(data, (int)offset, filters, revision, isSupplement: false, meter, cancellationToken);
+        return ReadXrefStream(data, offset, filters, revision, isSupplement: false, meter, cancellationToken);
     }
 
     private static void CheckOffset(PdfByteSource data, long offset)
     {
         if (offset < 0 || offset >= data.Length)
         {
-            throw new PdfParseException("Cross-reference offset is outside the file", (int)Math.Clamp(offset, 0, int.MaxValue));
+            throw new PdfParseException("Cross-reference offset is outside the file", offset);
         }
     }
 
@@ -272,7 +272,7 @@ internal static class PdfXrefReader
     /// </code>
     /// Entries are read as tokens rather than fixed 20-byte records, which tolerates sloppy line endings.
     /// </summary>
-    private static PdfDictionary ReadXrefTable(PdfLexer lexer, Dictionary<int, PdfXrefEntry> revision, CancellationToken cancellationToken)
+    internal static PdfDictionary ReadXrefTable(PdfLexer lexer, Dictionary<int, PdfXrefEntry> revision, CancellationToken cancellationToken)
     {
         lexer.NextToken(); // 'xref'
         while (true)
@@ -296,12 +296,13 @@ internal static class PdfXrefReader
             }
 
             long firstNumber = token.IntegerValue;
-            if (firstNumber < 0 || countToken.IntegerValue < 0 || firstNumber + countToken.IntegerValue - 1 > int.MaxValue)
+            long count = countToken.IntegerValue;
+            if (firstNumber < 0 || count < 0 || firstNumber > int.MaxValue || count > (long)int.MaxValue - firstNumber + 1)
             {
                 throw new PdfParseException("Xref subsection header is out of range", token.Offset);
             }
 
-            for (long i = 0; i < countToken.IntegerValue; i++)
+            for (long i = 0; i < count; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 PdfToken entryOffset = lexer.NextToken();
@@ -353,7 +354,7 @@ internal static class PdfXrefReader
     /// <param name="cancellationToken">Checked for every row.</param>
     private static PdfDictionary ReadXrefStream(
         PdfByteSource data,
-        int offset,
+        long offset,
         PdfFilterPipeline filters,
         Dictionary<int, PdfXrefEntry> revision,
         bool isSupplement,
@@ -435,7 +436,7 @@ internal static class PdfXrefReader
     }
 
     /// <summary>Reads <c>/Index</c> (pairs of first object number and count), defaulting to <c>[0 /Size]</c>.</summary>
-    private static List<(int First, int Count)> ReadSubsections(PdfDictionary dict, int offset)
+    private static List<(int First, int Count)> ReadSubsections(PdfDictionary dict, long offset)
     {
         if (!dict.TryGetLong("Size", out long size) || size < 0 || size > int.MaxValue)
         {
@@ -483,7 +484,7 @@ internal static class PdfXrefReader
         return subsections;
     }
 
-    private static (int First, int Count) CheckSubsection(long first, long count, long size, int offset)
+    private static (int First, int Count) CheckSubsection(long first, long count, long size, long offset)
     {
         if (first < 0 || count < 0 || first > int.MaxValue || count > int.MaxValue - first || first + count > size)
         {
@@ -493,12 +494,12 @@ internal static class PdfXrefReader
         return ((int)first, (int)count);
     }
 
-    private static int ToInt(ulong value, string field, int offset) =>
+    private static int ToInt(ulong value, string field, long offset) =>
         value <= int.MaxValue
             ? (int)value
             : throw new PdfParseException($"Cross-reference stream {field} {value} is out of range", offset);
 
-    private static long ToLong(ulong value, string field, int offset) =>
+    private static long ToLong(ulong value, string field, long offset) =>
         value <= long.MaxValue
             ? (long)value
             : throw new PdfParseException($"Cross-reference stream {field} {value} is out of range", offset);

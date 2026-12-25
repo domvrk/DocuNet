@@ -244,6 +244,8 @@ internal sealed class PdfObjectParser
 
         int dataStart = pos;
         bool declared = TryGetDeclaredLength(dictionary, out int length);
+        long declaredStreamEnd = (long)dataStart + length;
+        bool trustDeclared = declared && declaredStreamEnd != _lexer.RejectedDeclaredStreamEnd;
         bool truncated = _lexer.IsTruncated;
 
         // A window that ends before the stream's data is complete (see PdfByteSource.Parse): ask for one covering the
@@ -256,13 +258,13 @@ internal sealed class PdfObjectParser
                 throw new PdfWindowExhaustedException();
             }
 
-            if (declared && (long)dataStart + length + KeywordSlack > data.Length)
+            if (trustDeclared && declaredStreamEnd + KeywordSlack > data.Length)
             {
-                throw new PdfWindowExhaustedException((long)dataStart + length + KeywordSlack, endStreamSearchFrom: dataStart, declaredStreamEnd: (long)dataStart + length);
+                throw new PdfWindowExhaustedException(declaredStreamEnd + KeywordSlack, endStreamSearchFrom: dataStart, declaredStreamEnd: declaredStreamEnd);
             }
 
             // Whitespace runs to the end of the window: the keyword (if any) lies beyond it.
-            if (declared && SkipWhitespace(data, dataStart + length) + "endstream"u8.Length + 1 > data.Length)
+            if (trustDeclared && SkipWhitespace(data, dataStart + length) + "endstream"u8.Length + 1 > data.Length)
             {
                 throw new PdfWindowExhaustedException((long)data.Length * 4);
             }

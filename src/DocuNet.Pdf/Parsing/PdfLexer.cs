@@ -49,6 +49,14 @@ internal sealed class PdfLexer
     /// <summary>When set, the bytes examined are counted against this budget.</summary>
     internal PdfScanBudget? ScanBudget { get; init; }
 
+    /// <summary>
+    /// Window-relative offset of a stream's declared <c>/Length</c> endpoint that <see cref="PdfByteSource.Parse{T}"/>
+    /// already probed and confirmed does not hold <c>endstream</c>, or -1. When matched, the parser skips the bogus
+    /// declared length and uses the scanned <c>endstream</c> instead of throwing <see cref="PdfWindowExhaustedException"/>
+    /// for it again.
+    /// </summary>
+    internal long RejectedDeclaredStreamEnd { get; init; } = -1;
+
     /// <summary>The complete input.</summary>
     public ReadOnlyMemory<byte> Data => _data;
 

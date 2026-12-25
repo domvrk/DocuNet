@@ -385,7 +385,13 @@ public static class PdfImageExtractor
         long expected = (long)image.Width * image.Height * declared;
         long dctCap = (2 * expected) + (1L << 20) + limits.MaxIccProfileBytes;
         long budget = Math.Min(limits.MaxInputBytes, Math.Min(limits.MaxPixelBufferBytes + limits.MaxIccProfileBytes, dctCap));
-        byte[] jpeg = DecodeStreamData(image, budget, warnings.CancellationToken).Data;
+        PdfDecodedStream encoded = DecodeStreamData(image, budget, warnings.CancellationToken);
+        if (encoded.RemainingFilters.Count != 1)
+        {
+            throw new PdfParseException($"Image /{image.Name}: no filter may follow /DCTDecode");
+        }
+
+        byte[] jpeg = encoded.Data;
         if (jpeg.Length > limits.MaxInputBytes)
         {
             throw ImageCodecException.LimitExceeded($"PDF: image /{image.Name} JPEG data of {jpeg.Length} bytes exceeds the {limits.MaxInputBytes} byte limit");

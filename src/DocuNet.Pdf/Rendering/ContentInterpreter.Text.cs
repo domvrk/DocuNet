@@ -156,25 +156,46 @@ internal sealed partial class ContentInterpreter
             return;
         }
 
+        bool clips = _state.TextRenderMode is >= 4 and <= 7;
         object? last = _operands[_operandCount - 1].Value;
         switch (op)
         {
             case ContentOperator.ShowText when last is byte[] text:
+                if (clips)
+                {
+                    _hasTextClip = true;
+                }
+
                 ShowText(text);
                 break;
             case ContentOperator.NextLineShowText when last is byte[] text:
+                if (clips)
+                {
+                    _hasTextClip = true;
+                }
+
                 MoveText(0, -_state.Leading);
                 ShowText(text);
                 break;
             case ContentOperator.NextLineShowTextSpacing when last is byte[] text && _operandCount >= 3
                 && _operands[_operandCount - 3] is { IsNumber: true, Number: var aw } && double.IsFinite(aw)
                 && _operands[_operandCount - 2] is { IsNumber: true, Number: var ac } && double.IsFinite(ac):
+                if (clips)
+                {
+                    _hasTextClip = true;
+                }
+
                 _state.WordSpacing = aw;
                 _state.CharSpacing = ac;
                 MoveText(0, -_state.Leading);
                 ShowText(text);
                 break;
             case ContentOperator.ShowTextArray when last is PdfArray array:
+                if (clips)
+                {
+                    _hasTextClip = true;
+                }
+
                 ShowTextArray(array);
                 break;
             default:
@@ -255,7 +276,6 @@ internal sealed partial class ContentInterpreter
         PdfMatrix glyphToUser = fit.Multiply(PdfMatrix.Scaling(0.001, 0.001)).Multiply(textRendering);
         if (mode is >= 4 and <= 7)
         {
-            _hasTextClip = true;
             AddToTextClip(glyph, glyphToUser);
         }
 

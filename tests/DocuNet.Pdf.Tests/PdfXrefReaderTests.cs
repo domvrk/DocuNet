@@ -182,4 +182,133 @@ public sealed class PdfXrefReaderTests
         Assert.True(Assert.IsType<PdfDictionary>(eleven).TryGetBoolean("Eleven", out bool flag) && flag);
         Assert.False(objectStream.TryGetObject(12, 0, out _));
     }
+
+    [Theory]
+    [InlineData("9223372036854775807 10")]  // firstNumber + count - 1 overflows long negative
+    [InlineData("10 9223372036854775807")]  // count overflows long negative
+    [InlineData("2147483647 2")]            // last object number exceeds int.MaxValue
+    [InlineData("2147483648 0")]            // firstNumber exceeds int.MaxValue
+    public void Xref_Table_Subsection_Overflow_Throws_PdfParseException(string subsectionHeader)
+    {
+        byte[] bytes = Latin1($"xref\n{subsectionHeader}\n0000000000 00000 n \ntrailer\n<< /Size 1 >>\n");
+        var lexer = new PdfLexer(bytes);
+
+        PdfParseException ex = Assert.Throws<PdfParseException>(() => PdfXrefReader.ReadXrefTable(lexer, [], CancellationToken.None));
+        Assert.Contains("subsection", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Reads_Xref_Stream_And_XRefStm_At_64Bit_Offsets_Past_Int_MaxValue()
+    {
+        const long baseHighOffset = (long)int.MaxValue + 1024;
+        byte[] header = Latin1("%PDF-1.5\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+        long obj1Offset = "%PDF-1.5\n".Length;
+        long obj2Offset = header.AsSpan().IndexOf("2 0 obj"u8);
+
+        // Xref stream at > 2 GiB (W [1 2 1]) listing objects 0, 1, 2.
+        byte[] rows =
+        [
+            0, 0, 0, 255,
+            1, (byte)(obj1Offset >> 8), (byte)obj1Offset, 0,
+            1, (byte)(obj2Offset >> 8), (byte)obj2Offset, 0,
+        ];
+        byte[] xrefStreamObj =
+        [
+            .. Latin1($"3 0 obj\n<< /Type /XRef /Size 4 /Root 1 0 R /W [1 2 1] /Index [0 3] /Length {rows.Length} >>\nstream\n"),
+            .. rows,
+            .. Latin1($"\nendstream\nendobj\nstartxref\n{baseHighOffset}\n%%EOF\n"),
+        ];
+
+        using var sparse = new SparseStream(baseHighOffset + xrefStreamObj.Length, (0, header), (baseHighOffset, xrefStreamObj));
+        using PdfStreamBackend backend = PdfStreamBackend.OpenUnboundedForTest(sparse);
+        PdfByteSource source = PdfByteSource.FromBackend(backend);
+
+        Assert.Equal(baseHighOffset, PdfXrefReader.FindStartXref(source));
+
+        PdfCrossReferenceTable table = PdfXrefReader.Read(source);
+        Assert.False(table.WasRebuilt);
+        Assert.True(table.TryGetEntry(1, out PdfXrefEntry one) && one.Offset == obj1Offset);
+        Assert.True(table.TryGetEntry(2, out PdfXrefEntry two) && two.Offset == obj2Offset);
+
+        // Also verify hybrid /XRefStm pointing past int.MaxValue.
+        byte[] supplementRows = [2, 0, 9, 4]; // object 5 compressed in object stream 9 index 4
+        byte[] supplementObj =
+        [
+            .. Latin1($"4 0 obj\n<< /Type /XRef /Size 6 /W [1 2 1] /Index [5 1] /Length {supplementRows.Length} >>\nstream\n"),
+            .. supplementRows,
+            .. Latin1("\nendstream\nendobj\n"),
+        ];
+        long hybridTableOffset = baseHighOffset + supplementObj.Length;
+        byte[] hybridTable = Latin1(
+            $"xref\n0 3\n0000000000 65535 f \n{obj1Offset:D10} 00000 n \n{obj2Offset:D10} 00000 n \n" +
+            $"trailer\n<< /Size 6 /Root 1 0 R /XRefStm {baseHighOffset} >>\nstartxref\n{hybridTableOffset}\n%%EOF\n");
+
+        using var hybridSparse = new SparseStream(
+            hybridTableOffset + hybridTable.Length,
+            (0, header),
+            (baseHighOffset, supplementObj),
+            (hybridTableOffset, hybridTable));
+        using PdfStreamBackend hybridBackend = PdfStreamBackend.OpenUnboundedForTest(hybridSparse);
+        PdfCrossReferenceTable hybrid = PdfXrefReader.Read(PdfByteSource.FromBackend(hybridBackend));
+
+        Assert.False(hybrid.WasRebuilt);
+        Assert.True(hybrid.TryGetEntry(5, out PdfXrefEntry five) && five.Type == PdfXrefEntryType.Compressed);
+        Assert.Equal(9, five.ObjectStreamNumber);
+        Assert.Equal(4, five.IndexInObjectStream);
+    }
+
+    /// <summary>A seekable virtual stream backed by a few mapped byte ranges, so offsets past <see cref="int.MaxValue"/> cost no RAM.</summary>
+    private sealed class SparseStream(long length, params (long Offset, byte[] Bytes)[] segments) : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => true;
+        public override bool CanWrite => false;
+        public override long Length => length;
+        public override long Position { get; set; }
+
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+        public override int Read(Span<byte> buffer)
+        {
+            if (Position >= length || buffer.IsEmpty)
+            {
+                return 0;
+            }
+
+            int toRead = (int)Math.Min(buffer.Length, length - Position);
+            Span<byte> slice = buffer[..toRead];
+            slice.Clear();
+            long readStart = Position;
+            long readEnd = Position + toRead;
+            foreach ((long segStart, byte[] bytes) in segments)
+            {
+                long segEnd = segStart + bytes.Length;
+                long overlapStart = Math.Max(readStart, segStart);
+                long overlapEnd = Math.Min(readEnd, segEnd);
+                if (overlapStart < overlapEnd)
+                {
+                    bytes.AsSpan((int)(overlapStart - segStart), (int)(overlapEnd - overlapStart))
+                        .CopyTo(slice.Slice((int)(overlapStart - readStart)));
+                }
+            }
+
+            Position = readEnd;
+            return toRead;
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => Position = origin switch
+        {
+            SeekOrigin.Begin => offset,
+            SeekOrigin.Current => Position + offset,
+            SeekOrigin.End => length + offset,
+            _ => throw new ArgumentOutOfRangeException(nameof(origin)),
+        };
+
+        public override void Flush()
+        {
+        }
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
 }
