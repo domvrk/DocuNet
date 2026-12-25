@@ -375,7 +375,18 @@ internal sealed class InlineBuilder
                         AddBreak(style);
                     }
 
-                    AddCollapsed(lines[i].Trim(' ', '\t', '\f'), style, background);
+                    string segment = lines[i];
+                    if (i > 0)
+                    {
+                        segment = segment.TrimStart(' ', '\t', '\f');
+                    }
+
+                    if (i < lines.Length - 1)
+                    {
+                        segment = segment.TrimEnd(' ', '\t', '\f');
+                    }
+
+                    AddCollapsed(segment, style, background);
                 }
 
                 break;

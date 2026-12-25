@@ -588,9 +588,9 @@ internal sealed class HtmlParser
             SkipPast(">");
         }
 
-        if (element.Name == "textarea" && raw.StartsWith('\n'))
+        if (element.Name == "textarea")
         {
-            raw = raw[1..];
+            raw = StripLeadingNewline(raw);
         }
 
         string text = decode ? HtmlEntities.Decode(raw, inAttribute: false) : raw;
@@ -638,6 +638,8 @@ internal sealed class HtmlParser
 
     private void FlushText()
     {
+        bool skipLeadingNewline = _skipLeadingNewline;
+        _skipLeadingNewline = false;
         if (_text.Length == 0)
         {
             return;
@@ -645,17 +647,9 @@ internal sealed class HtmlParser
 
         string raw = _text.ToString();
         _text.Clear();
-        if (_skipLeadingNewline)
+        if (skipLeadingNewline)
         {
-            _skipLeadingNewline = false;
-            if (raw.StartsWith("\r\n", StringComparison.Ordinal))
-            {
-                raw = raw[2..];
-            }
-            else if (raw.StartsWith('\n') || raw.StartsWith('\r'))
-            {
-                raw = raw[1..];
-            }
+            raw = StripLeadingNewline(raw);
         }
 
         string text = HtmlEntities.Decode(raw, inAttribute: false);
@@ -675,6 +669,21 @@ internal sealed class HtmlParser
         }
 
         AddNode(Current, new HtmlTextNode(text));
+    }
+
+    private static string StripLeadingNewline(string raw)
+    {
+        if (raw.StartsWith("\r\n", StringComparison.Ordinal))
+        {
+            return raw[2..];
+        }
+
+        if (raw.StartsWith('\n') || raw.StartsWith('\r'))
+        {
+            return raw[1..];
+        }
+
+        return raw;
     }
 
     private void EnsureHead()

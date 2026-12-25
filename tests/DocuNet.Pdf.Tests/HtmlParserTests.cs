@@ -185,6 +185,24 @@ public sealed class HtmlParserTests
         Assert.Equal("  code\n", TextOf(ById(Parse("<pre id=p>\n  code\n</pre>"), "p")));
     }
 
+    [Fact]
+    public void A_Leading_Newline_In_Textarea_Is_Dropped_For_All_Line_Endings()
+    {
+        Assert.Equal("hello", TextOf(ById(Parse("<textarea id=t>\nhello</textarea>"), "t")));
+        Assert.Equal("hello", TextOf(ById(Parse("<textarea id=t>\r\nhello</textarea>"), "t")));
+        Assert.Equal("hello", TextOf(ById(Parse("<textarea id=t>\rhello</textarea>"), "t")));
+        Assert.Equal("\r\nhello", TextOf(ById(Parse("<textarea id=t>\r\n\r\nhello</textarea>"), "t")));
+    }
+
+    [Fact]
+    public void Pre_Leading_Newline_Skip_Does_Not_Leak_Past_Tags_Or_Comments()
+    {
+        Assert.Equal("\nhello", TextOf(ById(Parse("<pre id=p><br>\nhello</pre>"), "p")));
+        Assert.Equal("\nhello", TextOf(ById(Parse("<pre id=p><!-- c -->\nhello</pre>"), "p")));
+        Assert.Equal("\nhello", TextOf(ById(Parse("<pre></pre><p id=p>\nhello</p>"), "p")));
+        Assert.Equal("\nhello", TextOf(ById(Parse("<listing id=p><span></span>\nhello</listing>"), "p")));
+    }
+
     [Theory]
     [InlineData("<p>unclosed <b>bold <i>both")]
     [InlineData("</div></p></span>stray end tags")]

@@ -143,4 +143,82 @@ public sealed class HtmlTableAndBorderTests
             Assert.Equal(2.25, Child("border-width:unset").BorderWidth(side));
         }
     }
+
+    [Fact]
+    public void Border_Width_Rem_Uses_Root_Font_Size_Not_Element_Font_Size()
+    {
+        ComputedStyle style = StyleOf(
+            "<style>html { font-size: 20pt } #t { font-size: 8pt; border: 1rem solid #000 }</style><div id=t>x</div>",
+            "t");
+        Assert.Equal(20, style.BorderWidth(0), 6);
+    }
+
+    [Fact]
+    public void Invalid_Border_Style_Does_Not_Override_Cascade()
+    {
+        ComputedStyle keptVisible = StyleOf(
+            "<style>#t { border: 2pt solid #000; border-top-style: bogus; }</style><div id=t>x</div>",
+            "t");
+        Assert.True(keptVisible.BorderVisible[0]);
+
+        ComputedStyle keptHidden = StyleOf(
+            "<style>#t { border: 2pt none #000; border-top-style: bogus; }</style><div id=t>x</div>",
+            "t");
+        Assert.False(keptHidden.BorderVisible[0]);
+    }
+
+    [Fact]
+    public void Invalid_Second_Border_Spacing_Token_Is_Rejected()
+    {
+        ComputedStyle invalidKeyword = StyleOf(
+            "<style>#t { border-spacing: 6pt; border-spacing: 2pt invalid; }</style><table id=t><tr><td>x</table>",
+            "t");
+        Assert.Equal(6, invalidKeyword.BorderSpacing, 6);
+
+        ComputedStyle negativeSecond = StyleOf(
+            "<style>#t { border-spacing: 6pt; border-spacing: 2pt -1pt; }</style><table id=t><tr><td>x</table>",
+            "t");
+        Assert.Equal(6, negativeSecond.BorderSpacing, 6);
+
+        ComputedStyle validTwoTokens = StyleOf(
+            "<style>#t { border-spacing: 4pt 8pt; }</style><table id=t><tr><td>x</table>",
+            "t");
+        Assert.Equal(4, validTwoTokens.BorderSpacing, 6);
+    }
+
+    [Fact]
+    public void Multi_Row_Table_Header_Crossing_Page_Break_Does_Not_Inflate_Header_Height()
+    {
+        // Page height is 100pt. Spacer (30pt) + H1 (40pt) fits on page 1; H2 (40pt) crosses onto page 2 (y=100..140).
+        // True header height is 80pt (40+40), so a 17pt body row crossing page 2 (y=191..208) still fits with the
+        // repeated header on page 3 (80 + 17 = 97 <= 100). Before the fix, headerHeight included the inter-page gap
+        // (140 - 30 = 110 > 100), preventing the repeated header on page 3.
+        const string Html = """
+            <style>
+            body { margin: 0; font-size: 10pt; line-height: 10pt }
+            table { border-collapse: collapse; border-spacing: 0; width: 100% }
+            th, td { padding: 0; border: 0 }
+            </style>
+            <div style="height:30pt"></div>
+            <table>
+              <thead>
+                <tr style="height:40pt"><th>H1</th></tr>
+                <tr style="height:40pt"><th>H2</th></tr>
+              </thead>
+              <tbody>
+                <tr style="height:17pt"><td>B1</td></tr>
+                <tr style="height:17pt"><td>B2</td></tr>
+                <tr style="height:17pt"><td>B3</td></tr>
+                <tr style="height:17pt"><td>B4</td></tr>
+              </tbody>
+            </table>
+            """;
+
+        using PdfDocument document = Open(Html, SmallPage(200, 100));
+        Assert.True(document.PageCount >= 3, $"Expected at least 3 pages, got {document.PageCount}");
+        string page3Text = AllText(document.Pages[2]);
+        Assert.Contains("H1", page3Text, StringComparison.Ordinal);
+        Assert.Contains("H2", page3Text, StringComparison.Ordinal);
+        Assert.Contains("B4", page3Text, StringComparison.Ordinal);
+    }
 }

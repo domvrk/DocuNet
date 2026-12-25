@@ -1325,6 +1325,35 @@ public sealed class HtmlToPdfConverterTests
     }
 
     [Fact]
+    public void Pre_Line_Preserves_Boundary_Spaces_Between_Inline_Elements_And_Trims_Around_Newlines()
+    {
+        using PdfDocument inlineSpace = Open("<p style='white-space:pre-line'>hello <b>world</b></p>", SmallPage(300, 100));
+        PdfPage inlinePage = inlineSpace.Pages[0];
+        Assert.Equal("hello world", string.Concat(TextRuns(inlinePage).Select(r => r.Text)));
+        Assert.Equal(PdfPageBuilder.MeasureText("hello ", 12), Run(inlinePage, "world").X, 2);
+
+        using PdfDocument withNewline = Open("<p style='white-space:pre-line'>a  \n  b <b>c</b></p>", SmallPage(300, 100));
+        PdfPage page = withNewline.Pages[0];
+        Assert.Equal(["a", "b ", "c"], TextRuns(page).Select(r => r.Text));
+        Assert.True(Run(page, "a").Y > Run(page, "b").Y);
+        Assert.Equal(Run(page, "b").Y, Run(page, "c").Y, 2);
+    }
+
+    [Fact]
+    public void Border_Box_Image_Max_Width_Includes_Padding_And_Border()
+    {
+        string png = PngDataUri(SolidImage(200, 100, Red));
+        using PdfDocument document = Open(
+            $"<img src='{png}' style='display:block;box-sizing:border-box;padding:10pt;border:5pt solid #0000ff;max-width:100pt'>",
+            SmallPage(200, 200));
+        RasterImage raster = Render(document.Pages[0]);
+
+        // Border-box max-width is 100pt: right border sits around x=95..100, and x=105 must be outside (white).
+        Assert.True(IsBlue(PixelFromTop(raster, 97, 25)));
+        Assert.True(Near(PixelFromTop(raster, 105, 25), RgbaColor.White));
+    }
+
+    [Fact]
     public void Representative_Document_Renders_Without_Warnings()
     {
         string png = PngDataUri(SolidImage(10, 10, Green));
