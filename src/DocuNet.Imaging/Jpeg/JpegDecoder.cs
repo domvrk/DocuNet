@@ -459,7 +459,7 @@ internal sealed partial class JpegDecoder
     /// Reads the density of a JFIF <c>APP0</c> segment; returns false, leaving the resolution alone, when it has none in
     /// physical units.
     /// </summary>
-    private static bool ReadJfif(ReadOnlySpan<byte> segment, ref double dpiX, ref double dpiY)
+    internal static bool ReadJfif(ReadOnlySpan<byte> segment, ref double dpiX, ref double dpiY)
     {
         // "JFIF\0", version (2), units (1), Xdensity (2), Ydensity (2), thumbnail size (2) ...
         if (segment.Length < 12 || !segment.StartsWith("JFIF\0"u8))
@@ -578,8 +578,11 @@ internal sealed partial class JpegDecoder
         _frame = new Frame(width, height, components, baseline: marker == 0xC0, progressiveOutputSamples: null, _limits, neutralFill: _lenient, allocatePlanes: !ValidateOnly);
     }
 
-    /// <summary>Parses and validates a SOF0, SOF1 or SOF2 segment; allocates nothing that depends on the image size.</summary>
-    private static (int Width, int Height, Component[] Components) ParseFrameHeader(ReadOnlySpan<byte> segment, ImageDecodeLimits limits)
+    /// <summary>
+    /// Validates a SOF0, SOF1 or SOF2 segment and returns the image size and component count. Applies no
+    /// <see cref="ImageDecodeLimits"/>: the size may be anything the file claims, up to 65535 x 65535.
+    /// </summary>
+    internal static (int Width, int Height, int Components) ValidateFrameHeader(ReadOnlySpan<byte> segment)
     {
         if (segment.Length < 6)
         {
@@ -599,7 +602,11 @@ internal sealed partial class JpegDecoder
             throw new ImageCodecException("JPEG: images whose height is set by a DNL marker are not supported");
         }
 
-        ImageIO.CheckDimensions(width, height, limits, Fmt);
+        if (width == 0)
+        {
+            throw new ImageCodecException($"JPEG: invalid image size {width}x{height}");
+        }
+
         if (count is not (1 or 3 or 4))
         {
             throw new ImageCodecException($"JPEG: unsupported component count {count} (expected 1, 3 or 4)");
@@ -610,7 +617,6 @@ internal sealed partial class JpegDecoder
             throw new ImageCodecException("JPEG: truncated SOF segment");
         }
 
-        var components = new Component[count];
         for (int i = 0; i < count; i++)
         {
             ReadOnlySpan<byte> c = segment.Slice(6 + (i * 3), 3);
@@ -623,13 +629,26 @@ internal sealed partial class JpegDecoder
 
             for (int j = 0; j < i; j++)
             {
-                if (components[j].Id == c[0])
+                if (segment[6 + (j * 3)] == c[0])
                 {
                     throw new ImageCodecException("JPEG: duplicate component id");
                 }
             }
+        }
 
-            components[i] = new Component(c[0], h, v, c[2]);
+        return (width, height, count);
+    }
+
+    /// <summary>Parses and validates a SOF0, SOF1 or SOF2 segment; allocates nothing that depends on the image size.</summary>
+    private static (int Width, int Height, Component[] Components) ParseFrameHeader(ReadOnlySpan<byte> segment, ImageDecodeLimits limits)
+    {
+        (int width, int height, int count) = ValidateFrameHeader(segment);
+        ImageIO.CheckDimensions(width, height, limits, Fmt);
+        var components = new Component[count];
+        for (int i = 0; i < count; i++)
+        {
+            ReadOnlySpan<byte> c = segment.Slice(6 + (i * 3), 3);
+            components[i] = new Component(c[0], c[1] >> 4, c[1] & 15, c[2]);
         }
 
         return (width, height, components);
