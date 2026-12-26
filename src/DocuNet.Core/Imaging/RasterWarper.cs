@@ -26,7 +26,7 @@ internal static class RasterWarper
     private const double MaxFilterScale = 8.0;
 
     /// <summary>The most taps per axis: <c>2 · 3 (Lanczos3) · MaxFilterScale + 2</c>, rounded up.</summary>
-    private const int MaxTaps = 52;
+    internal const int MaxTaps = 52;
 
     /// <summary>
     /// Renders a <paramref name="dstWidth"/> x <paramref name="dstHeight"/> image of <paramref name="source"/>'s format
@@ -54,6 +54,8 @@ internal static class RasterWarper
         RasterResizer.EncodePixel(bgArray.AsSpan(0, channels), format, 0, bgPixelArray, 1.0);
         bool bgMonoWhite = format == PixelFormat.Mono1 && (bgPixelArray[0] & 0x80) != 0;
 
+        bool vectorized = filter != ResizeFilter.NearestNeighbor && (long)dstWidth * dstHeight >= RasterWarpKernel.MinPixels && RasterWarpKernel.IsSupported(format);
+
         ParallelRows.ForRange(dstWidth, dstHeight, (startY, endY) =>
         {
             var sampler = new Sampler(source, filter, channels, bgArray);
@@ -62,12 +64,14 @@ internal static class RasterWarper
             Span<double> wy = stackalloc double[MaxTaps];
             Span<double> rowAccumulator = stackalloc double[4];
             ReadOnlySpan<byte> bgPixel = bgPixelArray;
+            Span<double> kernelWeights = stackalloc double[2 * MaxTaps];
 
             for (int dy = startY; dy < endY; dy++)
             {
                 Span<byte> dstRow = result.AsSpan(dy * dstStride, dstStride);
                 double y = dy + 0.5;
-                for (int dx = 0; dx < dstWidth; dx++)
+                int dx = 0;
+                while (dx < dstWidth)
                 {
                     double x = dx + 0.5;
                     double w = (x * inverse.M13) + (y * inverse.M23) + inverse.M33;
@@ -83,21 +87,15 @@ internal static class RasterWarper
                         }
                         else
                         {
-                            // Local shrink factors along the source axes from the Jacobian of the inverse mapping.
-                            double dudx = (inverse.M11 - (u * inverse.M13)) / w;
-                            double dudy = (inverse.M21 - (u * inverse.M23)) / w;
-                            double dvdx = (inverse.M12 - (v * inverse.M13)) / w;
-                            double dvdy = (inverse.M22 - (v * inverse.M23)) / w;
-                            double scaleU = Math.Clamp(Math.Sqrt((dudx * dudx) + (dudy * dudy)), 1.0, MaxFilterScale);
-                            double scaleV = Math.Clamp(Math.Sqrt((dvdx * dvdx) + (dvdy * dvdy)), 1.0, MaxFilterScale);
-                            if (double.IsNaN(scaleU))
+                            (double scaleU, double scaleV) = LocalScales(inverse, u, v, w);
+                            if (vectorized && sampler.IsWellInside(u, v, scaleU, scaleV))
                             {
-                                scaleU = 1.0;
-                            }
-
-                            if (double.IsNaN(scaleV))
-                            {
-                                scaleV = 1.0;
+                                int next = RasterWarpKernel.RenderRun(source, inverse, filter, kernelWeights, dstRow, dx, dy, dstWidth);
+                                if (next > dx)
+                                {
+                                    dx = next;
+                                    continue;
+                                }
                             }
 
                             sampled = sampler.TrySampleFiltered(u, v, scaleU, scaleV, wx, wy, rowAccumulator, pixel);
@@ -112,11 +110,29 @@ internal static class RasterWarper
                     {
                         WriteBackground(format, dstRow, dx, bytesPerPixel, bgPixel, bgMonoWhite);
                     }
+
+                    dx++;
                 }
             }
         });
 
         return result;
+    }
+
+    /// <summary>
+    /// The local shrink factors along the source axes at the source point (<paramref name="u"/>, <paramref name="v"/>)
+    /// of homogeneous weight <paramref name="w"/>, from the Jacobian of the inverse mapping, between 1 and
+    /// <see cref="MaxFilterScale"/>.
+    /// </summary>
+    internal static (double ScaleU, double ScaleV) LocalScales(in ProjectiveTransform inverse, double u, double v, double w)
+    {
+        double dudx = (inverse.M11 - (u * inverse.M13)) / w;
+        double dudy = (inverse.M21 - (u * inverse.M23)) / w;
+        double dvdx = (inverse.M12 - (v * inverse.M13)) / w;
+        double dvdy = (inverse.M22 - (v * inverse.M23)) / w;
+        double scaleU = Math.Clamp(Math.Sqrt((dudx * dudx) + (dudy * dudy)), 1.0, MaxFilterScale);
+        double scaleV = Math.Clamp(Math.Sqrt((dvdx * dvdx) + (dvdy * dvdy)), 1.0, MaxFilterScale);
+        return (double.IsNaN(scaleU) ? 1.0 : scaleU, double.IsNaN(scaleV) ? 1.0 : scaleV);
     }
 
     private static void WriteBackground(PixelFormat format, Span<byte> dstRow, int x, int bytesPerPixel, ReadOnlySpan<byte> bgPixel, bool bgMonoWhite)
@@ -231,6 +247,19 @@ internal static class RasterWarper
 
             row.Slice(sx * bytesPerPixel, bytesPerPixel).CopyTo(dstRow.Slice(dx * bytesPerPixel, bytesPerPixel));
             return true;
+        }
+
+        /// <summary>
+        /// True when the filter window around (u, v) lies inside the source with <see cref="RasterWarpKernel.Margin"/>
+        /// pixels to spare at the right edge.
+        /// </summary>
+        public bool IsWellInside(double u, double v, double scaleU, double scaleV)
+        {
+            double radiusU = _support * scaleU;
+            double radiusV = _support * scaleV;
+            double px = u - 0.5;
+            double py = v - 0.5;
+            return px - radiusU >= 0 && py - radiusV >= 0 && px + radiusU < _width - RasterWarpKernel.Margin && py + radiusV < _height;
         }
 
         /// <summary>
