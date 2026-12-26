@@ -583,6 +583,56 @@ public sealed class HtmlCssTests
         Assert.Equal(40, rootStyle.Margin.Left.Value, 6);
     }
 
+    private const string DefaultsHtml =
+        "<style>#t{font-size:medium;line-height:normal;text-indent:2em}#u{font-size:initial;line-height:initial;color:initial;font-family:initial}</style><p id=t>x</p><p id=u>y</p>";
+
+    [Fact]
+    public void Changed_Default_Options_Apply_To_The_Next_Resolver()
+    {
+        var options = new HtmlToPdfOptions();
+        Assert.Equal(12, StyleOf(DefaultsHtml, "t", options).FontSize, 6);
+
+        ChangeDefaults(options);
+
+        ComputedStyle keywords = StyleOf(DefaultsHtml, "t", options);
+        Assert.Equal(20, keywords.FontSize, 6);
+        Assert.Equal(40, keywords.TextIndent.Value, 6);
+        Assert.Equal(2.0, keywords.LineHeightMultiplier);
+        ComputedStyle initial = StyleOf(DefaultsHtml, "u", options);
+        Assert.Equal(20, initial.FontSize, 6);
+        Assert.Equal(2.0, initial.LineHeightMultiplier);
+        Assert.Equal(new RgbaColor(1, 2, 3), initial.Color);
+        Assert.Equal(FontFamilyKind.Serif, initial.FontFamily);
+    }
+
+    [Fact]
+    public void Changing_Default_Options_Does_Not_Mix_Defaults_Within_One_Resolver()
+    {
+        HtmlDocument document = Parse(DefaultsHtml);
+        var options = new HtmlToPdfOptions();
+        var resolver = new StyleResolver(document, options);
+
+        ChangeDefaults(options);
+
+        // Keywords and 'initial' take the defaults by different paths; both keep those of the construction.
+        foreach (string id in (string[])["t", "u"])
+        {
+            ComputedStyle style = resolver.Compute(ById(document, id), resolver.RootParent);
+            Assert.Equal(12, style.FontSize, 6);
+            Assert.Equal(1.3, style.LineHeightMultiplier);
+            Assert.Equal(RgbaColor.Black, style.Color);
+            Assert.Equal(FontFamilyKind.Sans, style.FontFamily);
+        }
+    }
+
+    private static void ChangeDefaults(HtmlToPdfOptions options)
+    {
+        options.DefaultFontSize = 20;
+        options.DefaultLineHeight = 2;
+        options.DefaultTextColor = new RgbaColor(1, 2, 3);
+        options.DefaultFont = PdfStandardFont.TimesRoman;
+    }
+
     /// <summary>Computes the style of the element <c>t</c>, which must exceed the CSS budget; returns the work charged by then.</summary>
     private static long ComputeUntilBudgetExceeded(string html, HtmlToPdfOptions options)
     {

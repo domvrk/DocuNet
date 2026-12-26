@@ -108,7 +108,7 @@ internal sealed class CssCompound
             string[] classes = element.Classes;
             foreach (string name in Classes)
             {
-                budget?.ChargeCss(1 + classes.Length); // a linear search of the element's class list
+                budget?.ChargeCss(ClassTestWork(element));
                 if (Array.IndexOf(classes, name) < 0)
                 {
                     return false;
@@ -126,6 +126,12 @@ internal sealed class CssCompound
 
         return MatchesPseudoClasses(element);
     }
+
+    /// <summary>True for a lone tag, id or class, or <c>*</c>.</summary>
+    public bool IsSingleName => Ids.Count + Classes.Count + (Tag is null ? 0 : 1) <= 1 && Attributes.Count == 0 && PseudoCount == 0;
+
+    /// <summary>The CSS work of testing one class on <paramref name="element"/>: a linear search of its class list.</summary>
+    public static int ClassTestWork(HtmlElement element) => 1 + element.Classes.Length;
 
     private bool MatchesPseudoClasses(HtmlElement element)
     {
