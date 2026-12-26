@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Numerics;
 
 namespace DocuNet.Core.Imaging;
 
@@ -21,9 +22,11 @@ namespace DocuNet.Core.Imaging;
 /// of 8-bit values are computed without rounding drift.
 /// </para>
 /// <para>
-/// The first pass runs along one axis a line at a time into a small ring holding just the lines the second pass's
-/// filter window needs, so the working memory is bounded by the second filter's width, not by the image. The pass
-/// order (horizontal first or vertical first) is chosen to keep that ring small.
+/// Large images are split into bands of destination rows that run in parallel. Each band reads the source rows it needs
+/// from top to bottom and keeps only a ring of a few rows (<see cref="RowPlan"/>), so the working memory is bounded by
+/// the row length and the number of bands, not by the image height. The pass order (horizontal first or vertical first)
+/// decides the order of the floating-point additions, which never depends on the bands or on the hardware, so neither
+/// does the result.
 /// </para>
 /// </remarks>
 internal static class RasterResizer
@@ -98,23 +101,19 @@ internal static class RasterResizer
         using Kernel xKernel = Kernel.Build(source.Width, scaledWidth, filter, windowX, dstWidth);
         using Kernel yKernel = Kernel.Build(source.Height, scaledHeight, filter, windowY, dstHeight);
 
-        // The ring holds whole lines of the first pass's output (dstWidth-long rows when going horizontal first,
-        // dstHeight-long columns when going vertical first), no more of them than the window's source span along the
-        // second axis; the first pass decodes only the window's source span along the first axis.
-        int ringLines = byRows ? Math.Min(yMaxTaps, yKernel.SpanLength) : Math.Min(xMaxTaps, xKernel.SpanLength);
-        int ringLength = CheckedArrayLength((long)ringLines * (byRows ? dstWidth : dstHeight) * channels);
-        CheckedArrayLength((long)(byRows ? xKernel.SpanLength : yKernel.SpanLength) * channels);
+        // The size limit: one filter window of the second pass, as whole lines of the first pass's output (rows when going
+        // horizontal first, columns when going vertical first), must fit in an array. The bands' own buffers are checked too.
+        int windowLines = byRows ? Math.Min(yMaxTaps, yKernel.SpanLength) : Math.Min(xMaxTaps, xKernel.SpanLength);
+        CheckedArrayLength((long)windowLines * (byRows ? dstWidth : dstHeight) * channels);
+        RowPlan plan = RowPlan.Create(xKernel, yKernel, channels, byRows);
 
         byte[] result = new byte[source.Format.CalculateBufferSize(dstWidth, dstHeight)];
-        if (byRows)
-        {
-            ResizeHorizontalFirst(source, result, xKernel, yKernel, channels, ringLength);
-        }
-        else
-        {
-            ResizeVerticalFirst(source, result, xKernel, yKernel, channels, ringLength);
-        }
 
+        // Reading a large source dominates a downscale and writing a large destination an upscale, so the larger area
+        // decides whether threads pay off.
+        long work = Math.Max((long)xKernel.SpanLength * yKernel.SpanLength, (long)dstWidth * dstHeight);
+        ParallelRows.ForRange((int)Math.Min(int.MaxValue, work / dstHeight), dstHeight, plan.MaxBands, (startY, endY) =>
+            ResizeBand(source, result, xKernel, yKernel, plan, startY, endY));
         return result;
     }
 
@@ -168,69 +167,25 @@ internal static class RasterResizer
         }
     }
 
-    /// <summary>Resamples each source row horizontally into a ring of rows, then each destination row vertically.</summary>
-    private static void ResizeHorizontalFirst(RasterImage source, byte[] destination, Kernel xKernel, Kernel yKernel, int channels, int ringLength)
+    /// <summary>Resamples destination rows <paramref name="startY"/> up to <paramref name="endY"/>, using working buffers of its own.</summary>
+    private static void ResizeBand(RasterImage source, byte[] destination, Kernel xKernel, Kernel yKernel, RowPlan plan, int startY, int endY)
     {
-        PixelFormat format = source.Format;
-        int dstWidth = xKernel.Length;
-        int dstHeight = yKernel.Length;
-
-        // Any vertical window has at most MaxTaps distinct rows, so slot (row % capacity) never evicts a row the
-        // current window still needs.
-        int rowLength = dstWidth * channels;
-        int capacity = ringLength / rowLength;
-        int firstColumn = xKernel.SpanStart;
-        int columns = xKernel.SpanLength;
-        int decodedLength = columns * channels;
-
         double[]? ring = null;
-        int[]? slotRow = null;
         double[]? decoded = null;
-        double[]? accumulator = null;
+        double[]? resampled = null;
         try
         {
-            ring = ArrayPool<double>.Shared.Rent(ringLength);
-            slotRow = ArrayPool<int>.Shared.Rent(capacity);
-            decoded = ArrayPool<double>.Shared.Rent(decodedLength);
-            accumulator = ArrayPool<double>.Shared.Rent(rowLength);
-            Array.Fill(slotRow, -1, 0, capacity);
-            double norm = xKernel.Norm * yKernel.Norm;
-            int dstStride = format.CalculateStride(dstWidth);
-            Span<double> accSpan = accumulator.AsSpan(0, rowLength);
-            Span<double> decSpan = decoded.AsSpan(0, decodedLength);
-
-            for (int dy = 0; dy < dstHeight; dy++)
+            ring = ArrayPool<double>.Shared.Rent(plan.RingLines * plan.LineStride);
+            decoded = ArrayPool<double>.Shared.Rent(plan.DecodedStride);
+            resampled = ArrayPool<double>.Shared.Rent(plan.OutputStride);
+            var band = new Band(source, destination, xKernel, yKernel, plan, ring, decoded, resampled);
+            if (plan.RingHoldsSums)
             {
-                accSpan.Clear();
-                int start = yKernel.Starts[dy];
-                int count = yKernel.Counts[dy];
-                ReadOnlySpan<double> weights = yKernel.Weights.AsSpan(dy * yKernel.MaxTaps, count);
-
-                for (int k = 0; k < count; k++)
-                {
-                    int sy = start + k;
-                    int slot = sy % capacity;
-                    Span<double> row = ring.AsSpan(slot * rowLength, rowLength);
-                    if (slotRow[slot] != sy)
-                    {
-                        ReadOnlySpan<byte> srcRow = source.GetReadOnlyRowSpan(sy);
-                        for (int x = 0; x < columns; x++)
-                        {
-                            DecodePixel(srcRow, format, firstColumn + x, decSpan.Slice(x * channels, channels));
-                        }
-
-                        ResampleLine(decSpan, row, xKernel, channels, firstColumn);
-                        slotRow[slot] = sy;
-                    }
-
-                    RasterSimd.AddScaled(accSpan, row, weights[k]);
-                }
-
-                Span<byte> dstRow = destination.AsSpan(dy * dstStride, dstStride);
-                for (int dx = 0; dx < dstWidth; dx++)
-                {
-                    EncodePixel(accSpan.Slice(dx * channels, channels), format, dx, dstRow, norm);
-                }
+                AddSourceRowsToSums(band, startY, endY);
+            }
+            else
+            {
+                SumRingOfSourceRows(band, startY, endY);
             }
         }
         finally
@@ -240,107 +195,87 @@ internal static class RasterResizer
                 ArrayPool<double>.Shared.Return(ring);
             }
 
-            if (slotRow is not null)
-            {
-                ArrayPool<int>.Shared.Return(slotRow);
-            }
-
             if (decoded is not null)
             {
                 ArrayPool<double>.Shared.Return(decoded);
             }
 
-            if (accumulator is not null)
+            if (resampled is not null)
             {
-                ArrayPool<double>.Shared.Return(accumulator);
+                ArrayPool<double>.Shared.Return(resampled);
             }
         }
     }
 
-    /// <summary>Resamples each source column vertically into a ring of columns, then each destination column horizontally.</summary>
-    private static void ResizeVerticalFirst(RasterImage source, byte[] destination, Kernel xKernel, Kernel yKernel, int channels, int ringLength)
+    /// <summary>
+    /// Reads each source row once and adds it to the running sum of every destination row whose vertical window covers
+    /// it. Windows start and end in order, so those rows are always the run <c>[first, next)</c>.
+    /// </summary>
+    private static void AddSourceRowsToSums(in Band band, int startY, int endY)
     {
-        PixelFormat format = source.Format;
-        int dstWidth = xKernel.Length;
-        int dstHeight = yKernel.Length;
+        Kernel yKernel = band.YKernel;
+        int first = startY;
+        int next = startY;
+        int sy = yKernel.Starts[startY];
+        while (first < endY)
+        {
+            while (next < endY && yKernel.Starts[next] <= sy)
+            {
+                band.RingLine(next).Clear();
+                next++;
+            }
 
-        // Any horizontal window has at most MaxTaps distinct columns, so slot (column % capacity) never evicts a
-        // column the current window still needs.
-        int columnLength = dstHeight * channels;
-        int capacity = ringLength / columnLength;
-        int firstRow = yKernel.SpanStart;
-        int rows = yKernel.SpanLength;
-        int decodedLength = rows * channels;
+            ReadOnlySpan<double> line = band.ReadSourceLine(sy);
+            for (int dy = first; dy < next; dy++)
+            {
+                RasterResizeKernels.AddScaled(band.RingLine(dy), line, yKernel.Weights[(dy * yKernel.MaxTaps) + sy - yKernel.Starts[dy]]);
+            }
 
-        double[]? ring = null;
-        int[]? slotColumn = null;
-        double[]? decoded = null;
-        double[]? accumulator = null;
+            while (first < next && yKernel.Starts[first] + yKernel.Counts[first] - 1 <= sy)
+            {
+                band.WriteRow(first, band.PaddedRingLine(first));
+                first++;
+            }
+
+            sy++;
+        }
+    }
+
+    /// <summary>
+    /// Keeps the source rows of the current vertical window and sums them for each destination row: needs fewer rows than
+    /// <see cref="AddSourceRowsToSums"/> when upscaling, where many destination rows share a window.
+    /// </summary>
+    private static void SumRingOfSourceRows(in Band band, int startY, int endY)
+    {
+        // Windows start and end in order and span at most RingLines rows, so a new row only replaces one that no later
+        // window needs.
+        Kernel yKernel = band.YKernel;
+        double[] sum = ArrayPool<double>.Shared.Rent(band.Plan.LineStride);
         try
         {
-            ring = ArrayPool<double>.Shared.Rent(ringLength);
-            slotColumn = ArrayPool<int>.Shared.Rent(capacity);
-            decoded = ArrayPool<double>.Shared.Rent(decodedLength);
-            accumulator = ArrayPool<double>.Shared.Rent(columnLength);
-            Array.Fill(slotColumn, -1, 0, capacity);
-            double norm = xKernel.Norm * yKernel.Norm;
-            int dstStride = format.CalculateStride(dstWidth);
-            Span<double> accSpan = accumulator.AsSpan(0, columnLength);
-            Span<double> decSpan = decoded.AsSpan(0, decodedLength);
-
-            for (int dx = 0; dx < dstWidth; dx++)
+            Span<double> sumSpan = sum.AsSpan(0, band.Plan.LineLength);
+            int nextSource = yKernel.Starts[startY];
+            for (int dy = startY; dy < endY; dy++)
             {
-                accSpan.Clear();
-                int start = xKernel.Starts[dx];
-                int count = xKernel.Counts[dx];
-                ReadOnlySpan<double> weights = xKernel.Weights.AsSpan(dx * xKernel.MaxTaps, count);
+                int start = yKernel.Starts[dy];
+                int count = yKernel.Counts[dy];
+                for (nextSource = Math.Max(nextSource, start); nextSource < start + count; nextSource++)
+                {
+                    band.ReadSourceLine(nextSource).CopyTo(band.RingLine(nextSource));
+                }
 
+                sumSpan.Clear();
                 for (int k = 0; k < count; k++)
                 {
-                    int sx = start + k;
-                    int slot = sx % capacity;
-                    Span<double> column = ring.AsSpan(slot * columnLength, columnLength);
-                    if (slotColumn[slot] != sx)
-                    {
-                        for (int y = 0; y < rows; y++)
-                        {
-                            DecodePixel(source.GetReadOnlyRowSpan(firstRow + y), format, sx, decSpan.Slice(y * channels, channels));
-                        }
-
-                        ResampleLine(decSpan, column, yKernel, channels, firstRow);
-                        slotColumn[slot] = sx;
-                    }
-
-                    RasterSimd.AddScaled(accSpan, column, weights[k]);
+                    RasterResizeKernels.AddScaled(sumSpan, band.RingLine(start + k), yKernel.Weights[(dy * yKernel.MaxTaps) + k]);
                 }
 
-                for (int dy = 0; dy < dstHeight; dy++)
-                {
-                    EncodePixel(accSpan.Slice(dy * channels, channels), format, dx, destination.AsSpan(dy * dstStride, dstStride), norm);
-                }
+                band.WriteRow(dy, sum);
             }
         }
         finally
         {
-            if (ring is not null)
-            {
-                ArrayPool<double>.Shared.Return(ring);
-            }
-
-            if (slotColumn is not null)
-            {
-                ArrayPool<int>.Shared.Return(slotColumn);
-            }
-
-            if (decoded is not null)
-            {
-                ArrayPool<double>.Shared.Return(decoded);
-            }
-
-            if (accumulator is not null)
-            {
-                ArrayPool<double>.Shared.Return(accumulator);
-            }
+            ArrayPool<double>.Shared.Return(sum);
         }
     }
 
@@ -407,32 +342,6 @@ internal static class RasterResizer
             default:
                 dst[0] = ((row[x >> 3] >> (7 - (x & 7))) & 1) != 0 ? 255.0 : 0.0;
                 break;
-        }
-    }
-
-    /// <summary>
-    /// Applies a 1-D kernel to one line of interleaved channels (a row or a column) whose first element is source
-    /// index <paramref name="srcOffset"/>.
-    /// </summary>
-    private static void ResampleLine(ReadOnlySpan<double> src, Span<double> dst, Kernel kernel, int channels, int srcOffset)
-    {
-        int dstLength = kernel.Length;
-        for (int d = 0; d < dstLength; d++)
-        {
-            int count = kernel.Counts[d];
-            ReadOnlySpan<double> weights = kernel.Weights.AsSpan(d * kernel.MaxTaps, count);
-            int s = (kernel.Starts[d] - srcOffset) * channels;
-            int o = d * channels;
-            for (int c = 0; c < channels; c++)
-            {
-                double sum = 0;
-                for (int k = 0, si = s + c; k < count; k++, si += channels)
-                {
-                    sum += weights[k] * src[si];
-                }
-
-                dst[o + c] = sum;
-            }
         }
     }
 
@@ -541,8 +450,143 @@ internal static class RasterResizer
             ? (int)length
             : throw new ArgumentOutOfRangeException(nameof(length), length, "The resize needs a working buffer larger than an array can hold.");
 
-    /// <summary>Precomputed 1-D resampling weights: for each destination index, a run of source taps (pooled arrays).</summary>
-    private readonly struct Kernel : IDisposable
+    /// <summary>
+    /// The length of the array <see cref="ArrayPool{T}.Shared"/> rents for a request of <paramref name="length"/> elements:
+    /// the next power of two, at least 16. Requests above the pool's largest array get exactly what they ask for.
+    /// </summary>
+    internal static long RentedLength(int length)
+    {
+        const int SmallestPooled = 16;
+        const int LargestPooled = 1 << 30;
+        return length > LargestPooled ? length : BitOperations.RoundUpToPowerOf2((uint)Math.Max(length, SmallestPooled));
+    }
+
+    /// <summary>How the bands of a resize lay out their working rows, and how many bands may run at once.</summary>
+    internal readonly struct RowPlan
+    {
+        /// <summary>
+        /// The most working memory the row buffers of all bands may use together, in doubles (64 MiB), counted as the
+        /// arrays the pool really rents. A single band may need more; it then runs alone.
+        /// </summary>
+        internal const long MaxWorkingDoubles = 8L * 1024 * 1024;
+
+        /// <summary>
+        /// Neighboring bands both read the source rows their windows share. At most one such row is allowed for this many
+        /// source and destination rows, so splitting adds little work when every core is already busy.
+        /// </summary>
+        private const int RowsPerSharedRow = 4;
+
+        public required int Channels { get; init; }
+
+        /// <summary>True to resample rows horizontally before they are summed vertically, false for the reverse.</summary>
+        public required bool HorizontalFirst { get; init; }
+
+        /// <summary>True when the ring holds sums of destination rows, false when it holds source rows.</summary>
+        public required bool RingHoldsSums { get; init; }
+
+        public required int RingLines { get; init; }
+
+        /// <summary>The values in a row that is summed vertically.</summary>
+        public required int LineLength { get; init; }
+
+        /// <summary>The length of a <see cref="LineLength"/> buffer, with <see cref="RasterResizeKernels.Padding"/>.</summary>
+        public required int LineStride { get; init; }
+
+        /// <summary>The length of a buffer for a decoded source row, with <see cref="RasterResizeKernels.Padding"/>.</summary>
+        public required int DecodedStride { get; init; }
+
+        /// <summary>The length of a buffer for a row of destination pixels, with <see cref="RasterResizeKernels.Padding"/>.</summary>
+        public required int OutputStride { get; init; }
+
+        public required int MaxBands { get; init; }
+
+        /// <exception cref="ArgumentOutOfRangeException">A band would need a working buffer larger than an array can hold.</exception>
+        public static RowPlan Create(Kernel xKernel, Kernel yKernel, int channels, bool horizontalFirst)
+        {
+            int decodedStride = CheckedArrayLength(((long)xKernel.SpanLength * channels) + RasterResizeKernels.Padding);
+            int outputStride = CheckedArrayLength(((long)xKernel.Length * channels) + RasterResizeKernels.Padding);
+            int lineStride = horizontalFirst ? outputStride : decodedStride;
+            int openWindows = yKernel.MaxOpenWindows();
+            int windowRows = Math.Min(yKernel.MaxTaps, yKernel.SpanLength);
+            int ringLines = Math.Min(openWindows, windowRows);
+            int ringLength = CheckedArrayLength((long)ringLines * lineStride);
+
+            bool ringHoldsSums = openWindows <= windowRows;
+
+            // Every buffer a band rents: see ResizeBand, and SumRingOfSourceRows for the separate row of sums.
+            long bandDoubles = RentedLength(ringLength) + RentedLength(decodedStride) + RentedLength(outputStride)
+                + (ringHoldsSums ? 0 : RentedLength(lineStride));
+            long byMemory = MaxWorkingDoubles / bandDoubles;
+            long bySharedRows = ((long)yKernel.SpanLength + yKernel.Length) / ((long)RowsPerSharedRow * windowRows);
+            return new RowPlan
+            {
+                Channels = channels,
+                HorizontalFirst = horizontalFirst,
+                RingHoldsSums = ringHoldsSums,
+                RingLines = ringLines,
+                LineLength = lineStride - RasterResizeKernels.Padding,
+                LineStride = lineStride,
+                DecodedStride = decodedStride,
+                OutputStride = outputStride,
+                MaxBands = (int)Math.Clamp(Math.Min(byMemory, bySharedRows), 1, int.MaxValue),
+            };
+        }
+    }
+
+    /// <summary>The inputs and working buffers of one band.</summary>
+    private readonly ref struct Band(
+        RasterImage source, byte[] destination, Kernel xKernel, Kernel yKernel, RowPlan plan, double[] ring, double[] decoded, double[] resampled)
+    {
+        private readonly int _dstStride = source.Format.CalculateStride(xKernel.Length);
+        private readonly int _firstColumn = xKernel.SpanStart;
+        private readonly int _columns = xKernel.SpanLength;
+        private readonly double _norm = xKernel.Norm * yKernel.Norm;
+
+        public Kernel YKernel { get; } = yKernel;
+
+        public RowPlan Plan { get; } = plan;
+
+        /// <summary>The ring slot of a source or destination row.</summary>
+        public Span<double> RingLine(int row) => PaddedRingLine(row)[..Plan.LineLength];
+
+        /// <summary><see cref="RingLine"/> with its padding, as <see cref="WriteRow"/> needs it.</summary>
+        public Span<double> PaddedRingLine(int row) => ring.AsSpan(row % Plan.RingLines * Plan.LineStride, Plan.LineStride);
+
+        /// <summary>Decodes source row <paramref name="sy"/>, resampled horizontally when that pass comes first; valid until the next call.</summary>
+        public ReadOnlySpan<double> ReadSourceLine(int sy)
+        {
+            RasterResizeKernels.DecodeRow(source.GetReadOnlyRowSpan(sy), source.Format, _firstColumn, _columns, decoded);
+            if (!Plan.HorizontalFirst)
+            {
+                return decoded.AsSpan(0, Plan.LineLength);
+            }
+
+            ResampleRow(decoded, resampled);
+            return resampled.AsSpan(0, Plan.LineLength);
+        }
+
+        /// <summary>Finishes and packs destination row <paramref name="dy"/> from its vertical sums, which must be padded.</summary>
+        public void WriteRow(int dy, ReadOnlySpan<double> sums)
+        {
+            if (!Plan.HorizontalFirst)
+            {
+                ResampleRow(sums, resampled);
+                sums = resampled;
+            }
+
+            RasterResizeKernels.EncodeRow(sums, source.Format, xKernel.Length, destination.AsSpan(dy * _dstStride, _dstStride), _norm);
+        }
+
+        private void ResampleRow(ReadOnlySpan<double> src, Span<double> dst) =>
+            RasterResizeKernels.ResampleRow(
+                src, dst, xKernel.Starts.AsSpan(0, xKernel.Length), xKernel.Counts, xKernel.Weights, xKernel.MaxTaps, Plan.Channels, _firstColumn);
+    }
+
+    /// <summary>
+    /// Precomputed 1-D resampling weights: for each destination index, a run of source taps (pooled arrays). The runs
+    /// start and end in order: neither the first nor the last tap ever moves back from one index to the next.
+    /// </summary>
+    internal readonly struct Kernel : IDisposable
     {
         /// <summary>The logical number of destination indices.</summary>
         public required int Length { get; init; }
@@ -566,35 +610,27 @@ internal static class RasterResizer
         public required double Norm { get; init; }
 
         /// <summary>The lowest source index any destination index reads.</summary>
-        public int SpanStart
-        {
-            get
-            {
-                int min = int.MaxValue;
-                for (int d = 0; d < Length; d++)
-                {
-                    min = Math.Min(min, Starts[d]);
-                }
-
-                return Length == 0 ? 0 : min;
-            }
-        }
+        public int SpanStart => Starts[0];
 
         /// <summary>The number of source indices from <see cref="SpanStart"/> through the highest one any destination index reads.</summary>
-        public int SpanLength
+        public int SpanLength => Starts[Length - 1] + Counts[Length - 1] - Starts[0];
+
+        /// <summary>The most destination indices whose runs of taps are open at the same source index.</summary>
+        public int MaxOpenWindows()
         {
-            get
+            int most = 1;
+            int next = 0;
+            for (int first = 0; first < Length; first++)
             {
-                int min = int.MaxValue;
-                int max = -1;
-                for (int d = 0; d < Length; d++)
+                while (next < Length && Starts[next] < Starts[first] + Counts[first])
                 {
-                    min = Math.Min(min, Starts[d]);
-                    max = Math.Max(max, Starts[d] + Counts[d] - 1);
+                    next++;
                 }
 
-                return max < 0 ? 0 : max - min + 1;
+                most = Math.Max(most, next - first);
             }
+
+            return most;
         }
 
         public void Dispose()
@@ -694,6 +730,7 @@ internal static class RasterResizer
                     Array.Clear(raw, 0, taps);
                 }
 
+                OrderRuns(count, maxTaps, starts, counts, weights);
                 transferred = true;
                 return new Kernel { Length = count, Starts = starts, Counts = counts, Weights = weights, MaxTaps = maxTaps, Norm = 1.0 };
             }
@@ -720,6 +757,37 @@ internal static class RasterResizer
                     {
                         ArrayPool<double>.Shared.Return(weights);
                     }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Extends runs with zero weights so that they start and end in order. A run is shortened where the filter is
+        /// zero at its first or last tap, so it can start after, or end before, one of its neighbors. A zero tap leaves the
+        /// sum's bits unchanged, and the extended run still fits: it stays inside the filter's support, which moves forward only.
+        /// </summary>
+        private static void OrderRuns(int count, int maxTaps, int[] starts, int[] counts, double[] weights)
+        {
+            for (int d = count - 2; d >= 0; d--)
+            {
+                int extra = starts[d] - starts[d + 1];
+                if (extra > 0)
+                {
+                    Span<double> row = weights.AsSpan(d * maxTaps, counts[d] + extra);
+                    row[..counts[d]].CopyTo(row[extra..]);
+                    row[..extra].Clear();
+                    starts[d] -= extra;
+                    counts[d] += extra;
+                }
+            }
+
+            for (int d = 1; d < count; d++)
+            {
+                int extra = starts[d - 1] + counts[d - 1] - (starts[d] + counts[d]);
+                if (extra > 0)
+                {
+                    weights.AsSpan((d * maxTaps) + counts[d], extra).Clear();
+                    counts[d] += extra;
                 }
             }
         }
