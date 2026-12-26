@@ -1,3 +1,5 @@
+using DocuNet.Core.Internal;
+
 namespace DocuNet.Core.Imaging;
 
 /// <summary>
@@ -343,9 +345,9 @@ public static class ColorSpaceConverter
     /// <exception cref="ArgumentOutOfRangeException">A weighting factor is not a finite number greater than zero.</exception>
     public static double DeltaE2000(CieLabColor a, CieLabColor b, double kL, double kC, double kH)
     {
-        ThrowIfNotPositive(kL);
-        ThrowIfNotPositive(kC);
-        ThrowIfNotPositive(kH);
+        Guard.ThrowIfNotFinitePositive(kL);
+        Guard.ThrowIfNotFinitePositive(kC);
+        Guard.ThrowIfNotFinitePositive(kH);
 
         const double Pow25To7 = 6103515625.0; // 25^7
         const double DegToRad = Math.PI / 180.0;
@@ -592,13 +594,5 @@ public static class ColorSpaceConverter
             co12 / det, ((a * i) - (c * g)) / det, ((c * d) - (a * f)) / det,
             co13 / det, ((b * g) - (a * h)) / det, ((a * e) - (b * d)) / det,
         ];
-    }
-
-    private static void ThrowIfNotPositive(double value, [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(value))] string? paramName = null)
-    {
-        if (!double.IsFinite(value) || value <= 0)
-        {
-            throw new ArgumentOutOfRangeException(paramName, value, "The weighting factor must be a finite number greater than zero.");
-        }
     }
 }

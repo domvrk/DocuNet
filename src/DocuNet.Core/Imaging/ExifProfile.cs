@@ -371,31 +371,11 @@ public sealed class ExifProfile
     {
         profile = null;
         data = ExifMetadata.SkipJpegIdentifier(data);
-        if (data.Length < 8)
+        if (!ExifMetadata.TryReadHeader(data, out bool bigEndian, out uint ifd0Offset))
         {
             return false;
         }
 
-        bool bigEndian;
-        if (data[0] == 'I' && data[1] == 'I')
-        {
-            bigEndian = false;
-        }
-        else if (data[0] == 'M' && data[1] == 'M')
-        {
-            bigEndian = true;
-        }
-        else
-        {
-            return false;
-        }
-
-        if (ReadUInt16(data[2..], bigEndian) != 42)
-        {
-            return false;
-        }
-
-        uint ifd0Offset = ReadUInt32(data[4..], bigEndian);
         if (ifd0Offset < 8 || ifd0Offset > (uint)data.Length - 2)
         {
             return false;
@@ -1534,13 +1514,13 @@ public sealed class ExifProfile
         return [new ExifRational(degrees, 1), new ExifRational(minutes, 1), new ExifRational(secScaled, 10000)];
     }
 
-    private static ushort ReadUInt16(ReadOnlySpan<byte> s, bool bigEndian) =>
+    internal static ushort ReadUInt16(ReadOnlySpan<byte> s, bool bigEndian) =>
         bigEndian ? BinaryPrimitives.ReadUInt16BigEndian(s) : BinaryPrimitives.ReadUInt16LittleEndian(s);
 
     private static short ReadInt16(ReadOnlySpan<byte> s, bool bigEndian) =>
         bigEndian ? BinaryPrimitives.ReadInt16BigEndian(s) : BinaryPrimitives.ReadInt16LittleEndian(s);
 
-    private static uint ReadUInt32(ReadOnlySpan<byte> s, bool bigEndian) =>
+    internal static uint ReadUInt32(ReadOnlySpan<byte> s, bool bigEndian) =>
         bigEndian ? BinaryPrimitives.ReadUInt32BigEndian(s) : BinaryPrimitives.ReadUInt32LittleEndian(s);
 
     private static int ReadInt32(ReadOnlySpan<byte> s, bool bigEndian) =>
@@ -1549,7 +1529,7 @@ public sealed class ExifProfile
     private static long ReadInt64(ReadOnlySpan<byte> s, bool bigEndian) =>
         bigEndian ? BinaryPrimitives.ReadInt64BigEndian(s) : BinaryPrimitives.ReadInt64LittleEndian(s);
 
-    private static void WriteUInt16(Span<byte> s, ushort v, bool bigEndian)
+    internal static void WriteUInt16(Span<byte> s, ushort v, bool bigEndian)
     {
         if (bigEndian)
         {
@@ -1573,7 +1553,7 @@ public sealed class ExifProfile
         }
     }
 
-    private static void WriteUInt32(Span<byte> s, uint v, bool bigEndian)
+    internal static void WriteUInt32(Span<byte> s, uint v, bool bigEndian)
     {
         if (bigEndian)
         {

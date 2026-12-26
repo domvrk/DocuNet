@@ -147,7 +147,7 @@ internal static class RasterFilters
         for (int i = 0; i < width * channels; i += channels)
         {
             double alpha = src[i + channels - 1];
-            if (wide ? PixelAccess.ScaledToU16(alpha) == 0 : ToByte(alpha) == 0)
+            if (wide ? PixelAccess.ScaledToU16(alpha) == 0 : PixelAccess.ScaledToU8(alpha) == 0)
             {
                 continue; // transparent black
             }
@@ -160,7 +160,7 @@ internal static class RasterFilters
                 }
                 else
                 {
-                    dstRow[i + c] = ToByte(src[i + c]);
+                    dstRow[i + c] = PixelAccess.ScaledToU8(src[i + c]);
                 }
             }
         }
@@ -181,16 +181,16 @@ internal static class RasterFilters
                 for (int i = 0; i < width * 4; i += 4)
                 {
                     double alpha = src[i + 3];
-                    byte alphaByte = ToByte(alpha);
+                    byte alphaByte = PixelAccess.ScaledToU8(alpha);
                     if (alphaByte == 0)
                     {
                         continue;
                     }
 
                     double scale = 255.0 / alpha;
-                    dstRow[i] = ToByte(src[i] * scale);
-                    dstRow[i + 1] = ToByte(src[i + 1] * scale);
-                    dstRow[i + 2] = ToByte(src[i + 2] * scale);
+                    dstRow[i] = PixelAccess.ScaledToU8(src[i] * scale);
+                    dstRow[i + 1] = PixelAccess.ScaledToU8(src[i + 1] * scale);
+                    dstRow[i + 2] = PixelAccess.ScaledToU8(src[i + 2] * scale);
                     dstRow[i + 3] = alphaByte;
                 }
 
@@ -200,7 +200,7 @@ internal static class RasterFilters
             case PixelFormat.Gray8:
                 for (int i = 0; i < width * format.GetChannelCount(); i++)
                 {
-                    dstRow[i] = ToByte(src[i]);
+                    dstRow[i] = PixelAccess.ScaledToU8(src[i]);
                 }
 
                 break;
@@ -208,13 +208,13 @@ internal static class RasterFilters
                 for (int i = 0; i < width * 2; i += 2)
                 {
                     double alpha = src[i + 1];
-                    byte alphaByte = ToByte(alpha);
+                    byte alphaByte = PixelAccess.ScaledToU8(alpha);
                     if (alphaByte == 0)
                     {
                         continue;
                     }
 
-                    dstRow[i] = ToByte(src[i] * 255.0 / alpha);
+                    dstRow[i] = PixelAccess.ScaledToU8(src[i] * 255.0 / alpha);
                     dstRow[i + 1] = alphaByte;
                 }
 
@@ -248,7 +248,7 @@ internal static class RasterFilters
             default:
                 for (int x = 0; x < width; x++)
                 {
-                    if (ToByte(src[x]) >= 128)
+                    if (PixelAccess.ScaledToU8(src[x]) >= 128)
                     {
                         dstRow[x >> 3] |= (byte)(0x80 >> (x & 7));
                     }
@@ -257,9 +257,6 @@ internal static class RasterFilters
                 break;
         }
     }
-
-    /// <summary>Clamps to <c>[0, 255]</c> and rounds half up (NaN becomes 0).</summary>
-    public static byte ToByte(double value) => value >= 0 ? (byte)(Math.Min(value, 255.0) + 0.5) : (byte)0;
 
     /// <summary>
     /// The sigma at and below which a Gaussian is the identity: the nearest tap's weight <c>exp(−1 / 2σ²)</c> is below

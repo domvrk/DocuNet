@@ -58,9 +58,9 @@ public sealed partial class RasterImage
             {
                 double c = v / 255.0;
                 // Summed in the same order as the color path, so a gray level maps exactly as the equal RGB pixel does.
-                byte r = ToUnitByte((c * matrix.M11) + (c * matrix.M21) + (c * matrix.M31) + matrix.M41 + matrix.M51);
-                byte g = ToUnitByte((c * matrix.M12) + (c * matrix.M22) + (c * matrix.M32) + matrix.M42 + matrix.M52);
-                byte b = ToUnitByte((c * matrix.M13) + (c * matrix.M23) + (c * matrix.M33) + matrix.M43 + matrix.M53);
+                byte r = PixelAccess.ToU8((c * matrix.M11) + (c * matrix.M21) + (c * matrix.M31) + matrix.M41 + matrix.M51);
+                byte g = PixelAccess.ToU8((c * matrix.M12) + (c * matrix.M22) + (c * matrix.M32) + matrix.M42 + matrix.M52);
+                byte b = PixelAccess.ToU8((c * matrix.M13) + (c * matrix.M23) + (c * matrix.M33) + matrix.M43 + matrix.M53);
                 lut[v] = new RgbaColor(r, g, b).ToGray8();
             }
 
@@ -82,12 +82,12 @@ public sealed partial class RasterImage
                     double g = src[i + 1] / 255.0;
                     double b = src[i + 2] / 255.0;
                     double a = hasAlpha ? src[i + 3] / 255.0 : 1.0;
-                    dst[i] = ToUnitByte((r * matrix.M11) + (g * matrix.M21) + (b * matrix.M31) + (a * matrix.M41) + matrix.M51);
-                    dst[i + 1] = ToUnitByte((r * matrix.M12) + (g * matrix.M22) + (b * matrix.M32) + (a * matrix.M42) + matrix.M52);
-                    dst[i + 2] = ToUnitByte((r * matrix.M13) + (g * matrix.M23) + (b * matrix.M33) + (a * matrix.M43) + matrix.M53);
+                    dst[i] = PixelAccess.ToU8((r * matrix.M11) + (g * matrix.M21) + (b * matrix.M31) + (a * matrix.M41) + matrix.M51);
+                    dst[i + 1] = PixelAccess.ToU8((r * matrix.M12) + (g * matrix.M22) + (b * matrix.M32) + (a * matrix.M42) + matrix.M52);
+                    dst[i + 2] = PixelAccess.ToU8((r * matrix.M13) + (g * matrix.M23) + (b * matrix.M33) + (a * matrix.M43) + matrix.M53);
                     if (hasAlpha)
                     {
-                        dst[i + 3] = ToUnitByte((r * matrix.M14) + (g * matrix.M24) + (b * matrix.M34) + (a * matrix.M44) + matrix.M54);
+                        dst[i + 3] = PixelAccess.ToU8((r * matrix.M14) + (g * matrix.M24) + (b * matrix.M34) + (a * matrix.M44) + matrix.M54);
                     }
                 }
             }
@@ -252,7 +252,7 @@ public sealed partial class RasterImage
         byte[] lut = new byte[256];
         for (int v = 0; v < 256; v++)
         {
-            lut[v] = ToUnitByte(Math.Pow(v / 255.0, exponent));
+            lut[v] = PixelAccess.ToU8(Math.Pow(v / 255.0, exponent));
         }
 
         ApplyLutTo(result, lut);
@@ -666,7 +666,4 @@ public sealed partial class RasterImage
                 throw new InvalidOperationException($"An 8-bit lookup table does not apply to {Format}.");
         }
     }
-
-    /// <summary>Clamps a channel value to <c>[0, 1]</c> and rounds it to 8 bits.</summary>
-    private static byte ToUnitByte(double value) => (byte)((Math.Clamp(value, 0.0, 1.0) * 255.0) + 0.5);
 }

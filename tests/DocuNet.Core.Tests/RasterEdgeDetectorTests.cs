@@ -195,7 +195,7 @@ public sealed class RasterEdgeDetectorTests
             PixelAccess.WriteU16(expectedWords, i * 2, PixelAccess.ScaledToU16(magnitudes[i]));
         }
 
-        Assert.Equal(magnitudes.Select(m => RasterFilters.ToByte(m)), bytes);
+        Assert.Equal(magnitudes.Select(m => PixelAccess.ScaledToU8(m)), bytes);
         Assert.Equal(expectedWords, words);
     }
 

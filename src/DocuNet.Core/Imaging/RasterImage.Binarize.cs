@@ -1,3 +1,5 @@
+using DocuNet.Core.Internal;
+
 namespace DocuNet.Core.Imaging;
 
 /// <content>Binarization: global (fixed, Otsu) and adaptive (Bradley, Sauvola) thresholding to <see cref="PixelFormat.Mono1"/>.</content>
@@ -96,7 +98,7 @@ public sealed partial class RasterImage
     /// </exception>
     public RasterImage Binarize(ThresholdMode mode = ThresholdMode.Otsu, byte fixedThreshold = 128, int windowSize = 15, double sensitivity = 0.15)
     {
-        ThrowIfUndefined(mode, nameof(mode));
+        Guard.ThrowIfUndefined(mode, nameof(mode));
         if (mode is ThresholdMode.Bradley or ThresholdMode.Sauvola)
         {
             if (windowSize < 3 || windowSize % 2 == 0)

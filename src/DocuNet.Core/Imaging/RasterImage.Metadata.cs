@@ -253,19 +253,7 @@ public sealed partial class RasterImage
             });
         }
 
-        byte[]? reorientedExif = ReorientedExifProfile();
-        byte[]? reorientedXmp = ReorientedXmpProfile();
-        if (ReferenceEquals(reorientedExif, ExifProfileData) && ReferenceEquals(reorientedXmp, XmpProfileData))
-        {
-            return this;
-        }
-
-        return new RasterImage(Width, Height, Format, _pixels, DpiX, DpiY)
-        {
-            IccProfileData = IccProfileData,
-            ExifProfileData = reorientedExif,
-            XmpProfileData = reorientedXmp,
-        };
+        return WithReorientedMetadataSharingBuffer();
     }
 
     /// <summary>

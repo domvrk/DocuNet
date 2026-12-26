@@ -1,5 +1,3 @@
-using System.Buffers.Binary;
-
 namespace DocuNet.Core.Imaging;
 
 /// <summary>
@@ -54,8 +52,8 @@ public static class ExifMetadata
             return false;
         }
 
-        ushort type = ReadUInt16(exif[(entry + 2)..], bigEndian);
-        uint count = ReadUInt32(exif[(entry + 4)..], bigEndian);
+        ushort type = ExifProfile.ReadUInt16(exif[(entry + 2)..], bigEndian);
+        uint count = ExifProfile.ReadUInt32(exif[(entry + 4)..], bigEndian);
         if (count != 1)
         {
             // Orientation is a single value; a multi-valued entry may be stored out of line, so its value field would
@@ -66,8 +64,8 @@ public static class ExifMetadata
         ReadOnlySpan<byte> value = exif.Slice(entry + 8, 4);
         uint raw = type switch
         {
-            TypeShort => ReadUInt16(value, bigEndian),
-            TypeLong => ReadUInt32(value, bigEndian),
+            TypeShort => ExifProfile.ReadUInt16(value, bigEndian),
+            TypeLong => ExifProfile.ReadUInt32(value, bigEndian),
             TypeByte => value[0],
             _ => 0,
         };
@@ -93,7 +91,7 @@ public static class ExifMetadata
         ExifOrientationHelpers.ThrowIfUndefined(orientation);
         byte[] exif = new byte[MinimalProfileLength];
         WriteHeader(exif, bigEndian, ifdOffset: 8);
-        WriteUInt16(exif.AsSpan(8), 1, bigEndian);
+        ExifProfile.WriteUInt16(exif.AsSpan(8), 1, bigEndian);
         WriteEntry(exif.AsSpan(10), OrientationTag, TypeShort, 1, (ushort)orientation, bigEndian);
         return exif; // the next-IFD pointer stays 0
     }
@@ -123,8 +121,8 @@ public static class ExifMetadata
 
         if (TryFindEntry(exif, OrientationTag, out _, out int entry))
         {
-            ushort type = ReadUInt16(exif[(entry + 2)..], bigEndian);
-            uint count = ReadUInt32(exif[(entry + 4)..], bigEndian);
+            ushort type = ExifProfile.ReadUInt16(exif[(entry + 2)..], bigEndian);
+            uint count = ExifProfile.ReadUInt32(exif[(entry + 4)..], bigEndian);
             if (count == 1 && type is TypeShort or TypeLong or TypeByte)
             {
                 byte[] patched = exif.ToArray();
@@ -133,10 +131,10 @@ public static class ExifMetadata
                 switch (type)
                 {
                     case TypeShort:
-                        WriteUInt16(value, (ushort)orientation, bigEndian);
+                        ExifProfile.WriteUInt16(value, (ushort)orientation, bigEndian);
                         break;
                     case TypeLong:
-                        WriteUInt32(value, (uint)orientation, bigEndian);
+                        ExifProfile.WriteUInt32(value, (uint)orientation, bigEndian);
                         break;
                     default:
                         value[0] = (byte)orientation;
@@ -179,8 +177,8 @@ public static class ExifMetadata
         int unit = 2;
         if (TryFindEntry(exif, ResolutionUnitTag, out bool bigEndian, out int entry))
         {
-            unit = ReadUInt16(exif[(entry + 2)..], bigEndian) == TypeShort && ReadUInt32(exif[(entry + 4)..], bigEndian) == 1
-                ? ReadUInt16(exif[(entry + 8)..], bigEndian)
+            unit = ExifProfile.ReadUInt16(exif[(entry + 2)..], bigEndian) == TypeShort && ExifProfile.ReadUInt32(exif[(entry + 4)..], bigEndian) == 1
+                ? ExifProfile.ReadUInt16(exif[(entry + 8)..], bigEndian)
                 : 0;
         }
 
@@ -203,19 +201,19 @@ public static class ExifMetadata
     {
         value = 0;
         if (!TryFindEntry(exif, tag, out bool bigEndian, out int entry)
-            || ReadUInt16(exif[(entry + 2)..], bigEndian) != TypeRational || ReadUInt32(exif[(entry + 4)..], bigEndian) != 1)
+            || ExifProfile.ReadUInt16(exif[(entry + 2)..], bigEndian) != TypeRational || ExifProfile.ReadUInt32(exif[(entry + 4)..], bigEndian) != 1)
         {
             return false;
         }
 
-        uint offset = ReadUInt32(exif[(entry + 8)..], bigEndian);
+        uint offset = ExifProfile.ReadUInt32(exif[(entry + 8)..], bigEndian);
         if (offset < HeaderSize || offset > (uint)exif.Length || (uint)exif.Length - offset < 8)
         {
             return false;
         }
 
-        uint numerator = ReadUInt32(exif[(int)offset..], bigEndian);
-        uint denominator = ReadUInt32(exif[((int)offset + 4)..], bigEndian);
+        uint numerator = ExifProfile.ReadUInt32(exif[(int)offset..], bigEndian);
+        uint denominator = ExifProfile.ReadUInt32(exif[((int)offset + 4)..], bigEndian);
         if (numerator == 0 || denominator == 0)
         {
             return false;
@@ -229,7 +227,7 @@ public static class ExifMetadata
     internal static ReadOnlySpan<byte> SkipJpegIdentifier(ReadOnlySpan<byte> exif) =>
         exif.StartsWith(JpegIdentifier) ? exif[JpegIdentifier.Length..] : exif;
 
-    private static bool TryReadHeader(ReadOnlySpan<byte> exif, out bool bigEndian, out uint ifdOffset)
+    internal static bool TryReadHeader(ReadOnlySpan<byte> exif, out bool bigEndian, out uint ifdOffset)
     {
         bigEndian = false;
         ifdOffset = 0;
@@ -251,12 +249,12 @@ public static class ExifMetadata
             return false;
         }
 
-        if (ReadUInt16(exif[2..], bigEndian) != 42)
+        if (ExifProfile.ReadUInt16(exif[2..], bigEndian) != 42)
         {
             return false;
         }
 
-        ifdOffset = ReadUInt32(exif[4..], bigEndian);
+        ifdOffset = ExifProfile.ReadUInt32(exif[4..], bigEndian);
         return true;
     }
 
@@ -273,7 +271,7 @@ public static class ExifMetadata
         }
 
         int ifd = (int)ifdOffset;
-        int count = ReadUInt16(exif[ifd..], bigEndian);
+        int count = ExifProfile.ReadUInt16(exif[ifd..], bigEndian);
         if (ifd + 2 + ((long)count * EntrySize) > exif.Length)
         {
             return false;
@@ -282,7 +280,7 @@ public static class ExifMetadata
         for (int i = 0; i < count; i++)
         {
             int e = ifd + 2 + (i * EntrySize);
-            if (ReadUInt16(exif[e..], bigEndian) == tag)
+            if (ExifProfile.ReadUInt16(exif[e..], bigEndian) == tag)
             {
                 entry = e;
                 return true;
@@ -303,12 +301,12 @@ public static class ExifMetadata
         if (ifdOffset >= 8 && ifdOffset <= (uint)exif.Length - 2)
         {
             int ifd = (int)ifdOffset;
-            int count = ReadUInt16(exif[ifd..], bigEndian);
+            int count = ExifProfile.ReadUInt16(exif[ifd..], bigEndian);
             int available = Math.Min(count, (exif.Length - ifd - 2) / EntrySize);
             for (int i = 0; i < available; i++)
             {
                 ReadOnlySpan<byte> raw = exif.Slice(ifd + 2 + (i * EntrySize), EntrySize);
-                ushort tag = ReadUInt16(raw, bigEndian);
+                ushort tag = ExifProfile.ReadUInt16(raw, bigEndian);
                 if (tag != OrientationTag)
                 {
                     entries.Add((tag, raw.ToArray()));
@@ -318,7 +316,7 @@ public static class ExifMetadata
             int nextPointer = ifd + 2 + (count * EntrySize);
             if (available == count && nextPointer + 4 <= exif.Length)
             {
-                nextIfd = ReadUInt32(exif[nextPointer..], bigEndian);
+                nextIfd = ExifProfile.ReadUInt32(exif[nextPointer..], bigEndian);
             }
         }
 
@@ -335,60 +333,30 @@ public static class ExifMetadata
         int newIfd = (exif.Length + 1) & ~1; // IFDs start on a word boundary
         byte[] result = new byte[newIfd + 2 + (entries.Count * EntrySize) + 4];
         exif.CopyTo(result);
-        WriteUInt32(result.AsSpan(4), (uint)newIfd, bigEndian);
-        WriteUInt16(result.AsSpan(newIfd), (ushort)entries.Count, bigEndian);
+        ExifProfile.WriteUInt32(result.AsSpan(4), (uint)newIfd, bigEndian);
+        ExifProfile.WriteUInt16(result.AsSpan(newIfd), (ushort)entries.Count, bigEndian);
         for (int i = 0; i < entries.Count; i++)
         {
             entries[i].Bytes.CopyTo(result.AsSpan(newIfd + 2 + (i * EntrySize)));
         }
 
-        WriteUInt32(result.AsSpan(newIfd + 2 + (entries.Count * EntrySize)), nextIfd, bigEndian);
+        ExifProfile.WriteUInt32(result.AsSpan(newIfd + 2 + (entries.Count * EntrySize)), nextIfd, bigEndian);
         return result;
     }
 
     private static void WriteHeader(Span<byte> exif, bool bigEndian, uint ifdOffset)
     {
         exif[0] = exif[1] = bigEndian ? (byte)'M' : (byte)'I';
-        WriteUInt16(exif[2..], 42, bigEndian);
-        WriteUInt32(exif[4..], ifdOffset, bigEndian);
+        ExifProfile.WriteUInt16(exif[2..], 42, bigEndian);
+        ExifProfile.WriteUInt32(exif[4..], ifdOffset, bigEndian);
     }
 
     private static void WriteEntry(Span<byte> entry, ushort tag, ushort type, uint count, ushort value, bool bigEndian)
     {
-        WriteUInt16(entry, tag, bigEndian);
-        WriteUInt16(entry[2..], type, bigEndian);
-        WriteUInt32(entry[4..], count, bigEndian);
+        ExifProfile.WriteUInt16(entry, tag, bigEndian);
+        ExifProfile.WriteUInt16(entry[2..], type, bigEndian);
+        ExifProfile.WriteUInt32(entry[4..], count, bigEndian);
         entry.Slice(8, 4).Clear();
-        WriteUInt16(entry[8..], value, bigEndian);
-    }
-
-    private static ushort ReadUInt16(ReadOnlySpan<byte> data, bool bigEndian) =>
-        bigEndian ? BinaryPrimitives.ReadUInt16BigEndian(data) : BinaryPrimitives.ReadUInt16LittleEndian(data);
-
-    private static uint ReadUInt32(ReadOnlySpan<byte> data, bool bigEndian) =>
-        bigEndian ? BinaryPrimitives.ReadUInt32BigEndian(data) : BinaryPrimitives.ReadUInt32LittleEndian(data);
-
-    private static void WriteUInt16(Span<byte> data, ushort value, bool bigEndian)
-    {
-        if (bigEndian)
-        {
-            BinaryPrimitives.WriteUInt16BigEndian(data, value);
-        }
-        else
-        {
-            BinaryPrimitives.WriteUInt16LittleEndian(data, value);
-        }
-    }
-
-    private static void WriteUInt32(Span<byte> data, uint value, bool bigEndian)
-    {
-        if (bigEndian)
-        {
-            BinaryPrimitives.WriteUInt32BigEndian(data, value);
-        }
-        else
-        {
-            BinaryPrimitives.WriteUInt32LittleEndian(data, value);
-        }
+        ExifProfile.WriteUInt16(entry[8..], value, bigEndian);
     }
 }

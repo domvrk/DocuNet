@@ -192,7 +192,7 @@ public sealed partial class RasterImage
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="mode"/> is not a defined <see cref="EdgeDetectorMode"/>.</exception>
     public RasterImage EdgeDetection(EdgeDetectorMode mode = EdgeDetectorMode.Sobel)
     {
-        ThrowIfUndefined(mode, nameof(mode));
+        Guard.ThrowIfUndefined(mode, nameof(mode));
         RasterImage result = CreateSameShape();
         RasterEdgeDetector.Detect(this, result, mode);
         return result;
@@ -317,34 +317,34 @@ public sealed partial class RasterImage
                         int i = x * 4;
                         double alpha = src[i + 3] / 255.0;
                         double outAlpha = opacity + (alpha * (1 - opacity));
-                        byte outAlphaByte = RasterFilters.ToByte(outAlpha * 255);
+                        byte outAlphaByte = PixelAccess.ScaledToU8(outAlpha * 255);
                         if (outAlphaByte == 0)
                         {
                             break; // (nearly) transparent: transparent black
                         }
 
                         double under = alpha * (1 - opacity);
-                        dst[i] = RasterFilters.ToByte(((tint.R * opacity) + (src[i] * under)) / outAlpha);
-                        dst[i + 1] = RasterFilters.ToByte(((tint.G * opacity) + (src[i + 1] * under)) / outAlpha);
-                        dst[i + 2] = RasterFilters.ToByte(((tint.B * opacity) + (src[i + 2] * under)) / outAlpha);
+                        dst[i] = PixelAccess.ScaledToU8(((tint.R * opacity) + (src[i] * under)) / outAlpha);
+                        dst[i + 1] = PixelAccess.ScaledToU8(((tint.G * opacity) + (src[i + 1] * under)) / outAlpha);
+                        dst[i + 2] = PixelAccess.ScaledToU8(((tint.B * opacity) + (src[i + 2] * under)) / outAlpha);
                         dst[i + 3] = outAlphaByte;
                         break;
                     }
                     case PixelFormat.Rgb24:
                     {
                         int i = x * 3;
-                        dst[i] = RasterFilters.ToByte(src[i] + ((tint.R - src[i]) * opacity));
-                        dst[i + 1] = RasterFilters.ToByte(src[i + 1] + ((tint.G - src[i + 1]) * opacity));
-                        dst[i + 2] = RasterFilters.ToByte(src[i + 2] + ((tint.B - src[i + 2]) * opacity));
+                        dst[i] = PixelAccess.ScaledToU8(src[i] + ((tint.R - src[i]) * opacity));
+                        dst[i + 1] = PixelAccess.ScaledToU8(src[i + 1] + ((tint.G - src[i + 1]) * opacity));
+                        dst[i + 2] = PixelAccess.ScaledToU8(src[i + 2] + ((tint.B - src[i + 2]) * opacity));
                         break;
                     }
                     case PixelFormat.Gray8:
-                        dst[x] = RasterFilters.ToByte(src[x] + ((tintGray - src[x]) * opacity));
+                        dst[x] = PixelAccess.ScaledToU8(src[x] + ((tintGray - src[x]) * opacity));
                         break;
                     case PixelFormat.Mono1:
                     {
                         double gray = ((src[x >> 3] >> (7 - (x & 7))) & 1) != 0 ? 255.0 : 0.0;
-                        if (RasterFilters.ToByte(gray + ((tintGray - gray) * opacity)) >= 128)
+                        if (PixelAccess.ScaledToU8(gray + ((tintGray - gray) * opacity)) >= 128)
                         {
                             dst[x >> 3] |= (byte)(0x80 >> (x & 7));
                         }

@@ -206,16 +206,7 @@ public sealed partial class RasterImage
     public RgbaColor GetPixel(int x, int y)
     {
         ValidateCoordinates(x, y);
-        ReadOnlySpan<byte> row = GetReadOnlyRowSpan(y);
-
-        return Format switch
-        {
-            PixelFormat.Rgba32 => new RgbaColor(row[x * 4], row[(x * 4) + 1], row[(x * 4) + 2], row[(x * 4) + 3]),
-            PixelFormat.Rgb24 => new RgbaColor(row[x * 3], row[(x * 3) + 1], row[(x * 3) + 2], 255),
-            PixelFormat.Gray8 => new RgbaColor(row[x], row[x], row[x], 255),
-            PixelFormat.Mono1 => ((row[x >> 3] >> (7 - (x & 7))) & 1) != 0 ? RgbaColor.White : RgbaColor.Black,
-            _ => PixelAccess.Read(row, Format, x),
-        };
+        return PixelAccess.Read(GetReadOnlyRowSpan(y), Format, x);
     }
 
     /// <summary>
@@ -253,34 +244,7 @@ public sealed partial class RasterImage
     public void SetPixel(int x, int y, RgbaColor color)
     {
         ValidateCoordinates(x, y);
-        Span<byte> row = GetRowSpan(y);
-
-        switch (Format)
-        {
-            case PixelFormat.Rgba32:
-            {
-                int i = x * 4;
-                row[i] = color.R;
-                row[i + 1] = color.G;
-                row[i + 2] = color.B;
-                row[i + 3] = color.A;
-                break;
-            }
-            case PixelFormat.Rgb24:
-            {
-                int i = x * 3;
-                row[i] = color.R;
-                row[i + 1] = color.G;
-                row[i + 2] = color.B;
-                break;
-            }
-            case PixelFormat.Gray8:
-                row[x] = color.ToGray8();
-                break;
-            default:
-                PixelAccess.Write(row, Format, x, color);
-                break;
-        }
+        PixelAccess.Write(GetRowSpan(y), Format, x, color);
     }
 
     /// <summary>
@@ -557,22 +521,14 @@ public sealed partial class RasterImage
     {
         ReadOnlySpan<byte> src = _pixels;
         Span<byte> dst = result._pixels;
-        int padBits = (Stride * 8) - Width;
-        byte lastByteMask = (byte)(0xFF << padBits);
-
         if (angle == RotationAngle.None)
         {
             src[..dst.Length].CopyTo(dst);
-            if (padBits != 0)
-            {
-                for (int y = 0; y < Height; y++)
-                {
-                    dst[((y + 1) * Stride) - 1] &= lastByteMask;
-                }
-            }
+            ZeroMono1Padding(result);
             return;
         }
 
+        int padBits = (Stride * 8) - Width;
         for (int dy = 0; dy < Height; dy++)
         {
             MirrorMono1Row(src.Slice((Height - 1 - dy) * Stride, Stride), dst.Slice(dy * Stride, Stride), padBits);
