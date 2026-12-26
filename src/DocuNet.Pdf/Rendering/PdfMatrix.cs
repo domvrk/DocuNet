@@ -17,17 +17,17 @@ internal readonly record struct PdfMatrix
 
     private PdfMatrix(AffineTransform transform) => _transform = transform;
 
-    public double A => _transform.M11;
+    public double A { get => _transform.M11; init => _transform = _transform with { M11 = value }; }
 
-    public double B => _transform.M12;
+    public double B { get => _transform.M12; init => _transform = _transform with { M12 = value }; }
 
-    public double C => _transform.M21;
+    public double C { get => _transform.M21; init => _transform = _transform with { M21 = value }; }
 
-    public double D => _transform.M22;
+    public double D { get => _transform.M22; init => _transform = _transform with { M22 = value }; }
 
-    public double E => _transform.Tx;
+    public double E { get => _transform.Tx; init => _transform = _transform with { Tx = value }; }
 
-    public double F => _transform.Ty;
+    public double F { get => _transform.Ty; init => _transform = _transform with { Ty = value }; }
 
     /// <summary>The identity transformation.</summary>
     public static PdfMatrix Identity { get; } = new(AffineTransform.Identity);

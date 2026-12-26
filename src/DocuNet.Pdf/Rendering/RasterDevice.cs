@@ -24,6 +24,7 @@ internal sealed class RasterDevice : IRenderDevice
     private readonly RenderBudget _budget;
     private readonly PdfWarnings _warnings;
     private readonly ScanlineRasterizer _rasterizer = new();
+    private readonly GlyphRasterizer _glyphs = new();
     private readonly Dictionary<PdfStream, RasterImage?> _images = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<(PdfStream Image, int FactorX, int FactorY), RasterImage> _reducedImages = []; // PdfStream compares by reference
     private readonly PdfIccProfileCache _iccProfiles;
@@ -198,9 +199,14 @@ internal sealed class RasterDevice : IRenderDevice
             return;
         }
 
-        _budget.AddWork(glyph.Polygons.Count);
         ClipRegion clip = state.Clip!;
         var sink = new PaintSink(_canvas, clip, useStrokeColor ? state.StrokeColor : state.FillColor, ToOpacity(alpha));
+        if (_glyphs.TryFill(glyph, m, clip.Bounds, _budget, sink))
+        {
+            return;
+        }
+
+        _budget.AddWork(glyph.Polygons.Count);
         _rasterizer.Fill(glyph.Polygons, m, FillRule.NonZero, clip.Bounds, _budget, sink);
     }
 
@@ -383,24 +389,37 @@ internal sealed class RasterDevice : IRenderDevice
     }
 
     /// <summary>Blends a color onto the canvas through the coverage and the clip.</summary>
-    private readonly record struct PaintSink(RasterImage Canvas, ClipRegion Clip, RgbColor Color, float Opacity) : ICoverageSink
+    private readonly record struct PaintSink(RasterImage Canvas, ClipRegion Clip, RgbColor Color, float Opacity) : IGlyphCoverageSink
     {
+        public int AlphaAt(int y, int x, float coverage)
+        {
+            ReadOnlySpan<byte> mask = Clip.MaskRow(y);
+            float a = coverage * Opacity;
+            return Quantize(mask.IsEmpty ? a : a * (mask[x - Clip.Bounds.X0] / 255f));
+        }
+
         public void AddRow(int y, int x0, ReadOnlySpan<float> coverage)
         {
-            Span<byte> row = Canvas.GetRowSpan(y);
+            Span<byte> row = Canvas.GetRowSpan(y).Slice(x0 * 3, coverage.Length * 3);
             ReadOnlySpan<byte> mask = Clip.MaskRow(y);
-            int maskOffset = x0 - Clip.Bounds.X0;
-            for (int i = 0; i < coverage.Length; i++)
+            if (mask.IsEmpty)
             {
-                float a = coverage[i] * Opacity;
-                if (!mask.IsEmpty)
+                for (int i = 0; i < coverage.Length; i++)
                 {
-                    a *= mask[maskOffset + i] / 255f;
+                    Blend(row, i * 3, Color, Quantize(coverage[i] * Opacity));
                 }
 
-                Blend(row, (x0 + i) * 3, Color, (int)((a * 255) + 0.5f));
+                return;
+            }
+
+            mask = mask.Slice(x0 - Clip.Bounds.X0, coverage.Length);
+            for (int i = 0; i < coverage.Length; i++)
+            {
+                Blend(row, i * 3, Color, Quantize(coverage[i] * Opacity * (mask[i] / 255f)));
             }
         }
+
+        private static int Quantize(float a) => (int)((a * 255) + 0.5f);
     }
 
     private readonly record struct ImagePaint(ImageSampler Sampler, PdfMatrix Inverse, bool IsStencil, RgbColor Fill, double Opacity);
