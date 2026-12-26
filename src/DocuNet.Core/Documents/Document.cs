@@ -91,14 +91,7 @@ public sealed class Document : IDisposable
     public Document Rotate(RotationAngle angle)
     {
         RotationAngleHelpers.ThrowIfUndefined(angle);
-
-        var pages = new List<DocumentPage>(_pages.Count);
-        foreach (DocumentPage page in _pages)
-        {
-            pages.Add(page.Rotate(angle));
-        }
-
-        return new Document(pages, SourceFormat, backingResource: null, Animation);
+        return MapPages(page => page.Rotate(angle));
     }
 
     /// <summary>Returns a new document in which only the page at <paramref name="pageIndex"/> is rotated clockwise by <paramref name="angle"/>.</summary>
@@ -118,13 +111,9 @@ public sealed class Document : IDisposable
     /// </exception>
     public Document RotatePage(int pageIndex, RotationAngle angle)
     {
-        ArgumentOutOfRangeException.ThrowIfNegative(pageIndex);
-        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(pageIndex, _pages.Count);
+        CheckPageIndex(pageIndex);
         RotationAngleHelpers.ThrowIfUndefined(angle);
-
-        var pages = new List<DocumentPage>(_pages);
-        pages[pageIndex] = _pages[pageIndex].Rotate(angle);
-        return new Document(pages, SourceFormat, backingResource: null, Animation);
+        return ReplacePage(pageIndex, _pages[pageIndex].Rotate(angle));
     }
 
     /// <summary>Returns a new document with every page mirrored along <paramref name="mode"/>.</summary>
@@ -159,13 +148,9 @@ public sealed class Document : IDisposable
     /// </exception>
     public Document FlipPage(int pageIndex, FlipMode mode)
     {
-        ArgumentOutOfRangeException.ThrowIfNegative(pageIndex);
-        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(pageIndex, _pages.Count);
+        CheckPageIndex(pageIndex);
         FlipModeHelpers.ThrowIfUndefined(mode);
-
-        var pages = new List<DocumentPage>(_pages);
-        pages[pageIndex] = _pages[pageIndex].Flip(mode);
-        return new Document(pages, SourceFormat, backingResource: null, Animation);
+        return ReplacePage(pageIndex, _pages[pageIndex].Flip(mode));
     }
 
     /// <summary>
@@ -192,6 +177,19 @@ public sealed class Document : IDisposable
         return new Document(pages, SourceFormat, backingResource: null, Animation);
     }
 
+    private void CheckPageIndex(int pageIndex)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(pageIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(pageIndex, _pages.Count);
+    }
+
+    private Document ReplacePage(int pageIndex, DocumentPage replacement)
+    {
+        var pages = new List<DocumentPage>(_pages);
+        pages[pageIndex] = replacement;
+        return new Document(pages, SourceFormat, backingResource: null, Animation);
+    }
+
     /// <summary>
     /// Returns a new document in which every page's image is passed through <paramref name="transform"/>, such as
     /// <c>document.Transform(image =&gt; image.Trim().Resize(0.5))</c>.
@@ -210,14 +208,7 @@ public sealed class Document : IDisposable
     public Document Transform(Func<RasterImage, RasterImage> transform)
     {
         ArgumentNullException.ThrowIfNull(transform);
-
-        var pages = new List<DocumentPage>(_pages.Count);
-        foreach (DocumentPage page in _pages)
-        {
-            pages.Add(page.Transform(transform));
-        }
-
-        return new Document(pages, SourceFormat, backingResource: null, Animation);
+        return MapPages(page => page.Transform(transform));
     }
 
     /// <summary>
@@ -239,13 +230,9 @@ public sealed class Document : IDisposable
     /// <exception cref="InvalidOperationException"><paramref name="transform"/> returned null for a raster page.</exception>
     public Document TransformPage(int pageIndex, Func<RasterImage, RasterImage> transform)
     {
-        ArgumentOutOfRangeException.ThrowIfNegative(pageIndex);
-        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(pageIndex, _pages.Count);
+        CheckPageIndex(pageIndex);
         ArgumentNullException.ThrowIfNull(transform);
-
-        var pages = new List<DocumentPage>(_pages);
-        pages[pageIndex] = _pages[pageIndex].Transform(transform);
-        return new Document(pages, SourceFormat, backingResource: null, Animation);
+        return ReplacePage(pageIndex, _pages[pageIndex].Transform(transform));
     }
 
     /// <summary>Releases the owned backing resource, if any. Safe to call more than once and from several threads.</summary>

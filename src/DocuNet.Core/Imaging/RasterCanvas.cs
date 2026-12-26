@@ -1,3 +1,5 @@
+using DocuNet.Core.Internal;
+
 namespace DocuNet.Core.Imaging;
 
 /// <summary>
@@ -136,7 +138,7 @@ public sealed class RasterCanvas
     {
         RasterImage target = Target;
         RasterImage.ValidateDrawImage(overlay, opacity, blendMode, alphaMode);
-        ThrowIfUndefined(anchor, nameof(anchor));
+        Guard.ThrowIfUndefined(anchor, nameof(anchor));
         (int x, int y) = target.AnchorOffset(overlay, anchor);
         RasterImage.CompositeImage(target, overlay, x, y, opacity, blendMode, alphaMode);
         return this;
@@ -176,9 +178,9 @@ public sealed class RasterCanvas
         RasterImage target = Target;
         ThrowIfNotFinite(x);
         ThrowIfNotFinite(y);
-        ThrowIfNegativeOrNotFinite(width);
-        ThrowIfNegativeOrNotFinite(height);
-        ThrowIfUndefined(blendMode, nameof(blendMode));
+        Guard.ThrowIfNotFiniteNonNegative(width);
+        Guard.ThrowIfNotFiniteNonNegative(height);
+        Guard.ThrowIfUndefined(blendMode, nameof(blendMode));
 
         var path = new RasterPath(target.Width, target.Height);
         path.AddRectangle(x, y, width, height);
@@ -204,10 +206,10 @@ public sealed class RasterCanvas
         RasterImage target = Target;
         ThrowIfNotFinite(x);
         ThrowIfNotFinite(y);
-        ThrowIfNegativeOrNotFinite(width);
-        ThrowIfNegativeOrNotFinite(height);
-        ThrowIfNotPositive(strokeWidth);
-        ThrowIfUndefined(blendMode, nameof(blendMode));
+        Guard.ThrowIfNotFiniteNonNegative(width);
+        Guard.ThrowIfNotFiniteNonNegative(height);
+        Guard.ThrowIfNotFinitePositive(strokeWidth);
+        Guard.ThrowIfUndefined(blendMode, nameof(blendMode));
 
         double half = strokeWidth / 2;
         var path = new RasterPath(target.Width, target.Height);
@@ -239,10 +241,10 @@ public sealed class RasterCanvas
         RasterImage target = Target;
         ThrowIfNotFinite(x);
         ThrowIfNotFinite(y);
-        ThrowIfNegativeOrNotFinite(width);
-        ThrowIfNegativeOrNotFinite(height);
-        ThrowIfNegativeOrNotFinite(cornerRadius);
-        ThrowIfUndefined(blendMode, nameof(blendMode));
+        Guard.ThrowIfNotFiniteNonNegative(width);
+        Guard.ThrowIfNotFiniteNonNegative(height);
+        Guard.ThrowIfNotFiniteNonNegative(cornerRadius);
+        Guard.ThrowIfUndefined(blendMode, nameof(blendMode));
 
         var path = new RasterPath(target.Width, target.Height);
         path.AddRoundedRectangle(x, y, width, height, cornerRadius);
@@ -272,11 +274,11 @@ public sealed class RasterCanvas
         RasterImage target = Target;
         ThrowIfNotFinite(x);
         ThrowIfNotFinite(y);
-        ThrowIfNegativeOrNotFinite(width);
-        ThrowIfNegativeOrNotFinite(height);
-        ThrowIfNegativeOrNotFinite(cornerRadius);
-        ThrowIfNotPositive(strokeWidth);
-        ThrowIfUndefined(blendMode, nameof(blendMode));
+        Guard.ThrowIfNotFiniteNonNegative(width);
+        Guard.ThrowIfNotFiniteNonNegative(height);
+        Guard.ThrowIfNotFiniteNonNegative(cornerRadius);
+        Guard.ThrowIfNotFinitePositive(strokeWidth);
+        Guard.ThrowIfUndefined(blendMode, nameof(blendMode));
 
         double half = strokeWidth / 2;
         double radius = Math.Min(cornerRadius, Math.Min(width, height) / 2);
@@ -313,8 +315,8 @@ public sealed class RasterCanvas
         ThrowIfNotFinite(y0);
         ThrowIfNotFinite(x1);
         ThrowIfNotFinite(y1);
-        ThrowIfNotPositive(strokeWidth);
-        ThrowIfUndefined(blendMode, nameof(blendMode));
+        Guard.ThrowIfNotFinitePositive(strokeWidth);
+        Guard.ThrowIfUndefined(blendMode, nameof(blendMode));
 
         var path = new RasterPath(target.Width, target.Height);
         path.AddCapsule(x0, y0, x1, y1, strokeWidth / 2);
@@ -339,8 +341,8 @@ public sealed class RasterCanvas
     {
         RasterImage target = Target;
         ThrowIfNotFinite(points);
-        ThrowIfNotPositive(strokeWidth);
-        ThrowIfUndefined(blendMode, nameof(blendMode));
+        Guard.ThrowIfNotFinitePositive(strokeWidth);
+        Guard.ThrowIfUndefined(blendMode, nameof(blendMode));
 
         var path = new RasterPath(target.Width, target.Height);
         path.AddStroke(points, strokeWidth / 2, closed: false);
@@ -367,9 +369,9 @@ public sealed class RasterCanvas
         RasterImage target = Target;
         ThrowIfNotFinite(centerX);
         ThrowIfNotFinite(centerY);
-        ThrowIfNegativeOrNotFinite(radiusX);
-        ThrowIfNegativeOrNotFinite(radiusY);
-        ThrowIfUndefined(blendMode, nameof(blendMode));
+        Guard.ThrowIfNotFiniteNonNegative(radiusX);
+        Guard.ThrowIfNotFiniteNonNegative(radiusY);
+        Guard.ThrowIfUndefined(blendMode, nameof(blendMode));
 
         var path = new RasterPath(target.Width, target.Height);
         path.AddEllipse(centerX, centerY, radiusX, radiusY);
@@ -398,10 +400,10 @@ public sealed class RasterCanvas
         RasterImage target = Target;
         ThrowIfNotFinite(centerX);
         ThrowIfNotFinite(centerY);
-        ThrowIfNegativeOrNotFinite(radiusX);
-        ThrowIfNegativeOrNotFinite(radiusY);
-        ThrowIfNotPositive(strokeWidth);
-        ThrowIfUndefined(blendMode, nameof(blendMode));
+        Guard.ThrowIfNotFiniteNonNegative(radiusX);
+        Guard.ThrowIfNotFiniteNonNegative(radiusY);
+        Guard.ThrowIfNotFinitePositive(strokeWidth);
+        Guard.ThrowIfUndefined(blendMode, nameof(blendMode));
 
         double half = strokeWidth / 2;
         var path = new RasterPath(target.Width, target.Height);
@@ -458,8 +460,8 @@ public sealed class RasterCanvas
     {
         RasterImage target = Target;
         ThrowIfNotFinite(points);
-        ThrowIfUndefined(fillRule, nameof(fillRule));
-        ThrowIfUndefined(blendMode, nameof(blendMode));
+        Guard.ThrowIfUndefined(fillRule, nameof(fillRule));
+        Guard.ThrowIfUndefined(blendMode, nameof(blendMode));
         if (points.Length < 3)
         {
             return this;
@@ -488,8 +490,8 @@ public sealed class RasterCanvas
     {
         RasterImage target = Target;
         ThrowIfNotFinite(points);
-        ThrowIfNotPositive(strokeWidth);
-        ThrowIfUndefined(blendMode, nameof(blendMode));
+        Guard.ThrowIfNotFinitePositive(strokeWidth);
+        Guard.ThrowIfUndefined(blendMode, nameof(blendMode));
 
         var path = new RasterPath(target.Width, target.Height);
         path.AddStroke(points, strokeWidth / 2, closed: true);
@@ -560,7 +562,7 @@ public sealed class RasterCanvas
         ThrowIfNotFinite(y1);
         ThrowIfInvalidStops(stops);
         ValidateRect(rectX, rectY, rectWidth, rectHeight);
-        ThrowIfUndefined(blendMode, nameof(blendMode));
+        Guard.ThrowIfUndefined(blendMode, nameof(blendMode));
 
         var path = new RasterPath(target.Width, target.Height);
         path.AddRectangle(rectX, rectY, rectWidth, rectHeight);
@@ -620,10 +622,10 @@ public sealed class RasterCanvas
         RasterImage target = Target;
         ThrowIfNotFinite(centerX);
         ThrowIfNotFinite(centerY);
-        ThrowIfNegativeOrNotFinite(radius);
+        Guard.ThrowIfNotFiniteNonNegative(radius);
         ThrowIfInvalidStops(stops);
         ValidateRect(rectX, rectY, rectWidth, rectHeight);
-        ThrowIfUndefined(blendMode, nameof(blendMode));
+        Guard.ThrowIfUndefined(blendMode, nameof(blendMode));
 
         var path = new RasterPath(target.Width, target.Height);
         path.AddRectangle(rectX, rectY, rectWidth, rectHeight);
@@ -664,13 +666,13 @@ public sealed class RasterCanvas
         ArgumentNullException.ThrowIfNull(text);
         ThrowIfNotFinite(x);
         ThrowIfNotFinite(y);
-        ThrowIfNotPositive(fontSize);
+        Guard.ThrowIfNotFinitePositive(fontSize);
         if (strokeWidth is { } width && (!double.IsFinite(width) || width <= 0))
         {
             throw new ArgumentOutOfRangeException(nameof(strokeWidth), width, "The value must be a finite number greater than 0.");
         }
 
-        ThrowIfUndefined(blendMode, nameof(blendMode));
+        Guard.ThrowIfUndefined(blendMode, nameof(blendMode));
 
         double pen = strokeWidth ?? (RasterVectorFont.DefaultStrokeWidth * fontSize);
         var path = new RasterPath(target.Width, target.Height);
@@ -693,7 +695,7 @@ public sealed class RasterCanvas
     public static (double Width, double Height) MeasureText(string text, double fontSize)
     {
         ArgumentNullException.ThrowIfNull(text);
-        ThrowIfNotPositive(fontSize);
+        Guard.ThrowIfNotFinitePositive(fontSize);
         return RasterVectorFont.Measure(text, fontSize);
     }
 
@@ -741,28 +743,12 @@ public sealed class RasterCanvas
         }
     }
 
-    private static void ThrowIfNegativeOrNotFinite(double value, [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(value))] string? paramName = null)
-    {
-        if (!double.IsFinite(value) || value < 0)
-        {
-            throw new ArgumentOutOfRangeException(paramName, value, "The value must be a finite number, 0 or more.");
-        }
-    }
-
-    private static void ThrowIfNotPositive(double value, [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(value))] string? paramName = null)
-    {
-        if (!double.IsFinite(value) || value <= 0)
-        {
-            throw new ArgumentOutOfRangeException(paramName, value, "The value must be a finite number greater than 0.");
-        }
-    }
-
     private static void ValidateRect(double rectX, double rectY, double rectWidth, double rectHeight)
     {
         ThrowIfNotFinite(rectX);
         ThrowIfNotFinite(rectY);
-        ThrowIfNegativeOrNotFinite(rectWidth);
-        ThrowIfNegativeOrNotFinite(rectHeight);
+        Guard.ThrowIfNotFiniteNonNegative(rectWidth);
+        Guard.ThrowIfNotFiniteNonNegative(rectHeight);
     }
 
     private static void ThrowIfInvalidStops(ReadOnlySpan<GradientStop> stops)
@@ -770,15 +756,6 @@ public sealed class RasterCanvas
         if (stops.IsEmpty)
         {
             throw new ArgumentException("A gradient needs at least one stop.", nameof(stops));
-        }
-    }
-
-    private static void ThrowIfUndefined<TEnum>(TEnum value, string paramName)
-        where TEnum : struct, Enum
-    {
-        if (!Enum.IsDefined(value))
-        {
-            throw new ArgumentOutOfRangeException(paramName, value, $"The value is not a defined {typeof(TEnum).Name}.");
         }
     }
 }

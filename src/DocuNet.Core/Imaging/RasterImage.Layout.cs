@@ -1,3 +1,5 @@
+using DocuNet.Core.Internal;
+
 namespace DocuNet.Core.Imaging;
 
 /// <content>
@@ -39,9 +41,9 @@ public sealed partial class RasterImage
     public RasterImage Resize(ResizeOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
-        ThrowIfUndefined(options.Mode, nameof(options));
-        ThrowIfUndefined(options.Filter, nameof(options));
-        ThrowIfUndefined(options.Anchor, nameof(options));
+        Guard.ThrowIfUndefined(options.Mode, nameof(options));
+        Guard.ThrowIfUndefined(options.Filter, nameof(options));
+        Guard.ThrowIfUndefined(options.Anchor, nameof(options));
 
         if (options.Width == 0 || options.Height == 0)
         {
@@ -128,7 +130,7 @@ public sealed partial class RasterImage
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(targetWidth, Width);
         ArgumentOutOfRangeException.ThrowIfLessThan(targetHeight, Height);
-        ThrowIfUndefined(anchor, nameof(anchor));
+        Guard.ThrowIfUndefined(anchor, nameof(anchor));
         ThrowIfBufferTooLarge(targetWidth, targetHeight, Format, nameof(targetWidth));
 
         return PlaceOnCanvas(

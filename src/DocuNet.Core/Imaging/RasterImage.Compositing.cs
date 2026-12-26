@@ -1,3 +1,5 @@
+using DocuNet.Core.Internal;
+
 namespace DocuNet.Core.Imaging;
 
 /// <content>
@@ -106,7 +108,7 @@ public sealed partial class RasterImage
         AlphaCompositionMode alphaMode = AlphaCompositionMode.SrcOver)
     {
         ValidateDrawImage(overlay, opacity, blendMode, alphaMode);
-        ThrowIfUndefined(anchor, nameof(anchor));
+        Guard.ThrowIfUndefined(anchor, nameof(anchor));
         (int x, int y) = AnchorOffset(overlay, anchor);
         return DrawImage(overlay, x, y, opacity, blendMode, alphaMode);
     }
@@ -155,8 +157,8 @@ public sealed partial class RasterImage
             throw new ArgumentOutOfRangeException(nameof(opacity), opacity, "The opacity must be a finite number from 0 to 1.");
         }
 
-        ThrowIfUndefined(blendMode, nameof(blendMode));
-        ThrowIfUndefined(alphaMode, nameof(alphaMode));
+        Guard.ThrowIfUndefined(blendMode, nameof(blendMode));
+        Guard.ThrowIfUndefined(alphaMode, nameof(alphaMode));
     }
 
     /// <summary>

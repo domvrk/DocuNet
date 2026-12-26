@@ -53,7 +53,7 @@ public sealed partial class RasterImage
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(height);
-        ThrowIfUndefined(filter, nameof(filter));
+        Guard.ThrowIfUndefined(filter, nameof(filter));
         ThrowIfBufferTooLarge(width, height, Format, nameof(width));
 
         byte[] pixels = RasterResizer.Resize(this, width, height, filter);
@@ -76,7 +76,7 @@ public sealed partial class RasterImage
     public RasterImage Resize(double scale, ResizeFilter filter = ResizeFilter.Lanczos3)
     {
         Guard.ThrowIfNotFinitePositive(scale);
-        ThrowIfUndefined(filter, nameof(filter));
+        Guard.ThrowIfUndefined(filter, nameof(filter));
         return Resize(ScaleDimension(Width, scale, nameof(scale)), ScaleDimension(Height, scale, nameof(scale)), filter);
     }
 
@@ -104,7 +104,7 @@ public sealed partial class RasterImage
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxWidth);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxHeight);
-        ThrowIfUndefined(filter, nameof(filter));
+        Guard.ThrowIfUndefined(filter, nameof(filter));
 
         if (!allowUpscale && Width <= maxWidth && Height <= maxHeight)
         {
@@ -380,7 +380,7 @@ public sealed partial class RasterImage
     {
         Guard.ThrowIfNotFinitePositive(dpiX);
         Guard.ThrowIfNotFinitePositive(dpiY);
-        ThrowIfUndefined(filter, nameof(filter));
+        Guard.ThrowIfUndefined(filter, nameof(filter));
 
         int width = ScaleDimension(Width, dpiX / DpiX, nameof(dpiX));
         int height = ScaleDimension(Height, dpiY / DpiY, nameof(dpiY));
@@ -455,8 +455,8 @@ public sealed partial class RasterImage
     /// </exception>
     public RasterImage ConvertTo(PixelFormat targetFormat, DitherMode dither, byte monoThreshold = 128)
     {
-        ThrowIfUndefined(targetFormat, nameof(targetFormat));
-        ThrowIfUndefined(dither, nameof(dither));
+        Guard.ThrowIfUndefined(targetFormat, nameof(targetFormat));
+        Guard.ThrowIfUndefined(dither, nameof(dither));
 
         if (dither == DitherMode.None || targetFormat != PixelFormat.Mono1 || Format == PixelFormat.Mono1)
         {
@@ -477,18 +477,14 @@ public sealed partial class RasterImage
     /// </summary>
     private RasterImage CopyImageWithZeroPadding()
     {
-        byte[] pixels = CopyPixels();
-        int padBits = (Stride * 8) - Width;
-        if (Format == PixelFormat.Mono1 && padBits > 0)
+        var copy = new RasterImage(Width, Height, Format, CopyPixels(), DpiX, DpiY)
         {
-            byte lastByteMask = (byte)(0xFF << padBits);
-            for (int y = 0; y < Height; y++)
-            {
-                pixels[(y * Stride) + (Stride - 1)] &= lastByteMask;
-            }
-        }
-
-        return new RasterImage(Width, Height, Format, pixels, DpiX, DpiY) { IccProfileData = IccProfileData, ExifProfileData = ExifProfileData, XmpProfileData = XmpProfileData };
+            IccProfileData = IccProfileData,
+            ExifProfileData = ExifProfileData,
+            XmpProfileData = XmpProfileData,
+        };
+        ZeroMono1Padding(copy);
+        return copy;
     }
 
     /// <summary><c>Max(1, Round(size * factor))</c> (halves away from zero), rejecting results beyond <see cref="int.MaxValue"/>.</summary>
@@ -515,15 +511,6 @@ public sealed partial class RasterImage
         {
             throw new ArgumentOutOfRangeException(
                 paramName, $"A {width}x{height} {format} image is larger than the largest supported pixel buffer.");
-        }
-    }
-
-    private static void ThrowIfUndefined<TEnum>(TEnum value, string paramName)
-        where TEnum : struct, Enum
-    {
-        if (!Enum.IsDefined(value))
-        {
-            throw new ArgumentOutOfRangeException(paramName, value, $"The value is not a defined {typeof(TEnum).Name}.");
         }
     }
 

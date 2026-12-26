@@ -450,7 +450,7 @@ internal static class RasterResizer
                 // Keep the raw (unclamped) alpha sum: un-premultiplying by it recovers the weighted average color even
                 // where Bicubic/Lanczos ringing overshoots alpha past 255, instead of brightening the color.
                 double rawAlpha = src[3];
-                byte alphaByte = ToByte(rawAlpha / norm);
+                byte alphaByte = PixelAccess.ScaledToU8(rawAlpha / norm);
                 if (alphaByte == 0 || rawAlpha <= 0)
                 {
                     // Fully transparent: no meaningful color survives, so leave transparent black.
@@ -458,9 +458,9 @@ internal static class RasterResizer
                 }
 
                 int i = x * 4;
-                dstRow[i] = ToByte(src[0] / rawAlpha);
-                dstRow[i + 1] = ToByte(src[1] / rawAlpha);
-                dstRow[i + 2] = ToByte(src[2] / rawAlpha);
+                dstRow[i] = PixelAccess.ScaledToU8(src[0] / rawAlpha);
+                dstRow[i + 1] = PixelAccess.ScaledToU8(src[1] / rawAlpha);
+                dstRow[i + 2] = PixelAccess.ScaledToU8(src[2] / rawAlpha);
                 dstRow[i + 3] = alphaByte;
                 break;
             }
@@ -468,25 +468,25 @@ internal static class RasterResizer
             case PixelFormat.Bgr24:
             {
                 int i = x * 3;
-                dstRow[i] = ToByte(src[0] / norm);
-                dstRow[i + 1] = ToByte(src[1] / norm);
-                dstRow[i + 2] = ToByte(src[2] / norm);
+                dstRow[i] = PixelAccess.ScaledToU8(src[0] / norm);
+                dstRow[i + 1] = PixelAccess.ScaledToU8(src[1] / norm);
+                dstRow[i + 2] = PixelAccess.ScaledToU8(src[2] / norm);
                 break;
             }
             case PixelFormat.Gray8:
-                dstRow[x] = ToByte(src[0] / norm);
+                dstRow[x] = PixelAccess.ScaledToU8(src[0] / norm);
                 break;
             case PixelFormat.GrayAlpha16:
             {
                 double rawAlpha = src[1];
-                byte alphaByte = ToByte(rawAlpha / norm);
+                byte alphaByte = PixelAccess.ScaledToU8(rawAlpha / norm);
                 if (alphaByte == 0 || rawAlpha <= 0)
                 {
                     return;
                 }
 
                 int i = x * 2;
-                dstRow[i] = ToByte(src[0] / rawAlpha);
+                dstRow[i] = PixelAccess.ScaledToU8(src[0] / rawAlpha);
                 dstRow[i + 1] = alphaByte;
                 break;
             }
@@ -521,7 +521,7 @@ internal static class RasterResizer
                 // The destination is zeroed, so only white bits are set and the row padding stays zero.
                 // Round to the nearest 8-bit gray level before thresholding so exact boundary values (such as 128
                 // computed as 127.99999999999999 in floating point) match Gray8 -> Mono1 consistently.
-                if (ToByte(src[0] / norm) >= MonoThreshold)
+                if (PixelAccess.ScaledToU8(src[0] / norm) >= MonoThreshold)
                 {
                     dstRow[x >> 3] |= (byte)(0x80 >> (x & 7));
                 }
@@ -535,8 +535,6 @@ internal static class RasterResizer
 
     /// <summary>The (unnormalized) weight of a filter other than <see cref="ResizeFilter.Box"/> or <see cref="ResizeFilter.NearestNeighbor"/> at distance <paramref name="x"/>.</summary>
     internal static double FilterWeight(ResizeFilter filter, double x) => Kernel.Evaluate(filter, x);
-
-    private static byte ToByte(double value) => (byte)(Math.Clamp(value, 0.0, 255.0) + 0.5);
 
     private static int CheckedArrayLength(long length) =>
         length <= Array.MaxLength

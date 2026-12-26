@@ -645,7 +645,7 @@ internal static class RasterEdgeDetector
         }
     }
 
-    /// <summary>Rounds each magnitude as <see cref="RasterFilters.ToByte"/> does.</summary>
+    /// <summary>Rounds each magnitude as <see cref="PixelAccess.ScaledToU8"/> does.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static void EncodeBytes(ReadOnlySpan<float> magnitudes, Span<byte> dst, bool useVectors)
     {
@@ -657,7 +657,7 @@ internal static class RasterEdgeDetector
 
         for (; i < dst.Length; i++)
         {
-            dst[i] = RasterFilters.ToByte(magnitudes[i]);
+            dst[i] = PixelAccess.ScaledToU8(magnitudes[i]);
         }
     }
 

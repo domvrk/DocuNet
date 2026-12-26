@@ -1,3 +1,5 @@
+using DocuNet.Core.Internal;
+
 namespace DocuNet.Core.Imaging;
 
 /// <summary>
@@ -117,7 +119,7 @@ public readonly record struct ColorMatrix(
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="amount"/> is negative, NaN or infinite.</exception>
     public static ColorMatrix CreateBrightness(double amount)
     {
-        ThrowIfNotFiniteNonNegative(amount, nameof(amount));
+        Guard.ThrowIfNotFiniteNonNegative(amount);
         return Diagonal(amount, amount, amount, 1);
     }
 
@@ -130,7 +132,7 @@ public readonly record struct ColorMatrix(
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="amount"/> is negative, NaN or infinite.</exception>
     public static ColorMatrix CreateContrast(double amount)
     {
-        ThrowIfNotFiniteNonNegative(amount, nameof(amount));
+        Guard.ThrowIfNotFiniteNonNegative(amount);
         double offset = 0.5 * (1 - amount);
         return Diagonal(amount, amount, amount, 1) with { M51 = offset, M52 = offset, M53 = offset };
     }
@@ -144,7 +146,7 @@ public readonly record struct ColorMatrix(
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="amount"/> is negative, NaN or infinite.</exception>
     public static ColorMatrix CreateSaturation(double amount)
     {
-        ThrowIfNotFiniteNonNegative(amount, nameof(amount));
+        Guard.ThrowIfNotFiniteNonNegative(amount);
         double inverse = 1 - amount;
         double r = Bt709R * inverse;
         double g = Bt709G * inverse;
@@ -207,7 +209,7 @@ public readonly record struct ColorMatrix(
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="amount"/> is negative, NaN or infinite.</exception>
     public static ColorMatrix CreateLightness(double amount)
     {
-        ThrowIfNotFiniteNonNegative(amount, nameof(amount));
+        Guard.ThrowIfNotFiniteNonNegative(amount);
         if (amount <= 1)
         {
             return Diagonal(amount, amount, amount, 1);
@@ -278,14 +280,6 @@ public readonly record struct ColorMatrix(
         0, 0, b, 0,
         0, 0, 0, a,
         0, 0, 0, 0);
-
-    private static void ThrowIfNotFiniteNonNegative(double value, string paramName)
-    {
-        if (!double.IsFinite(value) || value < 0)
-        {
-            throw new ArgumentOutOfRangeException(paramName, value, "The value must be a finite number of at least zero.");
-        }
-    }
 
     private static void ThrowIfNotUnitInterval(double value, string paramName)
     {

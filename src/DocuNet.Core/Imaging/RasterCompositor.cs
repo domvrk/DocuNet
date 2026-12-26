@@ -178,25 +178,25 @@ internal static class RasterCompositor
         if (format == PixelFormat.Rgba32)
         {
             int i = x * 4;
-            byte a = ToByte(alpha);
+            byte a = PixelAccess.ToU8(alpha);
             if (a == 0)
             {
                 row[i] = row[i + 1] = row[i + 2] = row[i + 3] = 0;
                 return;
             }
 
-            row[i] = ToByte(pr / alpha);
-            row[i + 1] = ToByte(pg / alpha);
-            row[i + 2] = ToByte(pb / alpha);
+            row[i] = PixelAccess.ToU8(pr / alpha);
+            row[i + 1] = PixelAccess.ToU8(pg / alpha);
+            row[i + 2] = PixelAccess.ToU8(pb / alpha);
             row[i + 3] = a;
             return;
         }
 
         // Opaque formats: flatten what is left onto white.
         double white = 1 - alpha;
-        byte r = ToByte(pr + white);
-        byte g = ToByte(pg + white);
-        byte b = ToByte(pb + white);
+        byte r = PixelAccess.ToU8(pr + white);
+        byte g = PixelAccess.ToU8(pg + white);
+        byte b = PixelAccess.ToU8(pb + white);
         switch (format)
         {
             case PixelFormat.Rgb24:
@@ -211,19 +211,8 @@ internal static class RasterCompositor
                 row[x] = new RgbaColor(r, g, b).ToGray8();
                 return;
             default:
-            {
-                byte mask = (byte)(1 << (7 - (x & 7)));
-                if (new RgbaColor(r, g, b).ToGray8() >= 128)
-                {
-                    row[x >> 3] |= mask;
-                }
-                else
-                {
-                    row[x >> 3] &= (byte)~mask;
-                }
-
+                PixelAccess.SetMonoBit(row, x, new RgbaColor(r, g, b).ToGray8() >= 128);
                 return;
-            }
         }
     }
 
@@ -263,8 +252,4 @@ internal static class RasterCompositor
         Composite(blend, alphaMode, sr, sg, sb, sa, br, bg, bb, ba, out double pr, out double pg, out double pb, out double alpha);
         Write(row, format, x, pr, pg, pb, alpha);
     }
-
-    /// <summary>A <c>[0, 1]</c> value (clamped) rounded to 8 bits, halves up.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static byte ToByte(double value) => (byte)((Math.Clamp(value, 0.0, 1.0) * 255.0) + 0.5);
 }

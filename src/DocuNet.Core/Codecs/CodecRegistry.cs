@@ -603,13 +603,7 @@ public sealed class CodecRegistry
         EncodeOptions? encodeOptions = null)
     {
         CheckRotateArguments(input, output, angle);
-
-        // The source document owns the backing resource the rotated document's lazy pages read from: it stays open
-        // until the rotated document is fully encoded.
-        using Document doc = Decode(input, decodeOptions);
-        IFormatCodec codec = FindEncoder(doc.SourceFormat);
-        using Document rotated = doc.Rotate(angle);
-        codec.Encode(rotated, output, encodeOptions ?? EncodeOptions.Default);
+        Reencode(input, output, doc => doc.Rotate(angle), decodeOptions, encodeOptions);
     }
 
     /// <summary>
@@ -636,12 +630,7 @@ public sealed class CodecRegistry
         CancellationToken cancellationToken = default)
     {
         CheckRotateArguments(input, output, angle);
-
-        using Document doc = await DecodeAsync(input, decodeOptions, cancellationToken).ConfigureAwait(false);
-        IFormatCodec codec = FindEncoder(doc.SourceFormat);
-        using Document rotated = doc.Rotate(angle);
-        cancellationToken.ThrowIfCancellationRequested();
-        await codec.EncodeAsync(rotated, output, encodeOptions ?? EncodeOptions.Default, cancellationToken).ConfigureAwait(false);
+        await ReencodeAsync(input, output, doc => doc.Rotate(angle), decodeOptions, encodeOptions, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -671,11 +660,7 @@ public sealed class CodecRegistry
     {
         CheckRotateArguments(input, output, angle);
         ArgumentOutOfRangeException.ThrowIfNegative(pageIndex);
-
-        using Document doc = Decode(input, decodeOptions);
-        IFormatCodec codec = FindEncoder(doc.SourceFormat);
-        using Document rotated = doc.RotatePage(pageIndex, angle);
-        codec.Encode(rotated, output, encodeOptions ?? EncodeOptions.Default);
+        Reencode(input, output, doc => doc.RotatePage(pageIndex, angle), decodeOptions, encodeOptions);
     }
 
     /// <summary>Asynchronous counterpart of <see cref="RotatePage"/> (see <see cref="RotateAsync"/>).</summary>
@@ -704,12 +689,7 @@ public sealed class CodecRegistry
     {
         CheckRotateArguments(input, output, angle);
         ArgumentOutOfRangeException.ThrowIfNegative(pageIndex);
-
-        using Document doc = await DecodeAsync(input, decodeOptions, cancellationToken).ConfigureAwait(false);
-        IFormatCodec codec = FindEncoder(doc.SourceFormat);
-        using Document rotated = doc.RotatePage(pageIndex, angle);
-        cancellationToken.ThrowIfCancellationRequested();
-        await codec.EncodeAsync(rotated, output, encodeOptions ?? EncodeOptions.Default, cancellationToken).ConfigureAwait(false);
+        await ReencodeAsync(input, output, doc => doc.RotatePage(pageIndex, angle), decodeOptions, encodeOptions, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>

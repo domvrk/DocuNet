@@ -277,6 +277,10 @@ internal static class PixelAccess
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static ushort ToU16(double value) => (ushort)((Math.Clamp(value, 0.0, 1.0) * 65535.0) + 0.5);
 
+    /// <summary>A value on the 8-bit scale <c>[0, 255]</c> clamped and rounded half up (NaN becomes 0).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static byte ScaledToU8(double value) => value >= 0 ? (byte)(Math.Min(value, 255.0) + 0.5) : (byte)0;
+
     /// <summary>
     /// A value on the 8-bit scale <c>[0, 255]</c> (clamped; NaN becomes 0) as a 16-bit channel: <c>round(v × 257)</c>,
     /// halves up. The float pipelines (resampling, filters) carry 16-bit channels as <c>v / 257</c>, so they share the
