@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using DocuNet.Core.Internal;
 using DocuNet.Imaging;
 
 namespace DocuNet.Pdf.Parsing;
@@ -115,6 +116,17 @@ internal sealed class PdfByteSource
         return one[0];
     }
 
+    /// <summary>
+    /// Has the stream's read window cover the part of a range that lies inside the view, so that the reads of that range
+    /// which follow take at most one read of the stream together. Does nothing for in-memory data.
+    /// </summary>
+    /// <exception cref="PdfParseException">The stream ended early.</exception>
+    public void Prefetch(long position, int length)
+    {
+        long start = Math.Clamp(position, 0, Length);
+        long end = Math.Clamp(position + length, start, Length);
+        _backend?.Prefetch(_start + start, (int)(end - start));
+    }
 
     /// <summary>
     /// Runs <paramref name="parse"/> on a lexer positioned at <paramref name="offset"/>, growing the window and
@@ -124,13 +136,14 @@ internal sealed class PdfByteSource
     /// For in-memory data the lexer spans the whole file and is positioned at <paramref name="offset"/> (positions are
     /// file offsets). For a stream the lexer spans a window starting at <paramref name="offset"/> and is positioned at
     /// 0 (positions are relative to the window). <paramref name="parse"/> may run more than once, so it must not have
-    /// side effects that a retry would repeat.
+    /// side effects that a retry would repeat. The bytes examined, and those read again into a larger window, are
+    /// counted against <paramref name="budget"/> when it is given.
     /// </remarks>
-    public T Parse<T>(long offset, Func<PdfLexer, T> parse, int initialWindow = DefaultWindowSize)
+    public T Parse<T>(long offset, Func<PdfLexer, T> parse, int initialWindow = DefaultWindowSize, PdfScanBudget? budget = null)
     {
         if (_backend is null)
         {
-            return parse(new PdfLexer(_memory, (int)Math.Min(offset, Length)));
+            return parse(new PdfLexer(_memory, (int)Math.Min(offset, Length)) { ScanBudget = budget });
         }
 
         if (TestInitialWindowOverride > 0)
@@ -140,6 +153,7 @@ internal sealed class PdfByteSource
 
         long remaining = Math.Max(0, Length - offset);
         int size = (int)Math.Min(initialWindow, remaining);
+        long rejectedDeclaredStreamEnd = -1;
         while (true)
         {
             byte[] window = new byte[size];
@@ -147,7 +161,11 @@ internal sealed class PdfByteSource
             bool truncated = size < remaining;
             try
             {
-                return parse(new PdfLexer(window, 0, truncated));
+                return parse(new PdfLexer(window, 0, truncated)
+                {
+                    ScanBudget = budget,
+                    RejectedDeclaredStreamEnd = rejectedDeclaredStreamEnd,
+                });
             }
             catch (PdfWindowExhaustedException ex) when (truncated)
             {
@@ -163,20 +181,21 @@ internal sealed class PdfByteSource
                     }
                     else
                     {
-                        long needed = ScanForEndStream(offset + ex.EndStreamSearchFrom, MaxEndStreamScanBytes);
+                        long needed = ScanForEndStream(offset + ex.EndStreamSearchFrom, MaxEndStreamScanBytes, budget);
                         if (needed < 0)
                         {
                             throw new PdfParseException("Stream is missing its 'endstream' keyword", offset + ex.EndStreamSearchFrom);
                         }
 
-                        next = Math.Max((long)size * 2, needed - offset + EndStreamSlack);
+                        rejectedDeclaredStreamEnd = ex.DeclaredStreamEnd;
+                        next = Math.Max(size, needed - offset + EndStreamSlack);
                     }
                 }
                 else if (ex.EndStreamSearchFrom >= 0)
                 {
                     // A stream without a usable /Length: rather than growing the window towards the end of the file,
                     // scan ahead in small chunks for the bytes the endstream search needs, and read just those.
-                    long needed = ScanForEndStream(offset + ex.EndStreamSearchFrom, MaxEndStreamScanBytes);
+                    long needed = ScanForEndStream(offset + ex.EndStreamSearchFrom, MaxEndStreamScanBytes, budget);
                     if (needed < 0)
                     {
                         throw new PdfParseException("Stream is missing its 'endstream' keyword", offset + ex.EndStreamSearchFrom);
@@ -192,6 +211,7 @@ internal sealed class PdfByteSource
                 }
 
                 size = (int)Math.Min(next, remaining);
+                budget?.Charge(size);
             }
         }
     }
@@ -204,7 +224,7 @@ internal sealed class PdfByteSource
     /// file contains no <c>endstream</c> at all.
     /// </summary>
     /// <exception cref="PdfParseException">The search does not settle within <paramref name="budget"/> bytes.</exception>
-    internal long ScanForEndStream(long dataStart, long budget)
+    internal long ScanForEndStream(long dataStart, long budget, PdfScanBudget? work = null)
     {
         const int Overlap = 8; // "endstream".Length - 1: a keyword split across two chunks is found in the second
         long maxEnd = budget >= Length - dataStart ? Length : dataStart + budget;
@@ -215,6 +235,7 @@ internal sealed class PdfByteSource
         while (chunkStart < maxEnd)
         {
             int length = (int)Math.Min(EndStreamScanChunk, maxEnd - chunkStart);
+            work?.Charge(length);
             ReadOnlySpan<byte> chunk = GetBytes(chunkStart, length).Span;
             int pos = (int)Math.Max(0, searchFrom - chunkStart);
             while (pos < chunk.Length)
@@ -229,6 +250,7 @@ internal sealed class PdfByteSource
                 pos += relative + 1;
                 searchFrom = candidate + 1;
                 int score = RankEndStreamCandidate(candidate, dataStart, maxEnd, out long candidateNeeds);
+                work?.Charge(candidateNeeds - candidate);
                 needed = Math.Max(needed, candidateNeeds);
                 if (search.Offer(candidate, score))
                 {
@@ -347,62 +369,70 @@ internal struct PdfEndStreamSearch
 }
 
 /// <summary>
-/// The bytes of a PDF read from a stream without loading it whole (the stream counterpart of <c>TiffByteSource</c>).
+/// The bytes of a PDF read from a stream without loading it whole (delegating stream spilling, temporary-file
+/// lifecycle, and reading in blocks to <see cref="WindowedByteSource"/>, with reads and disposal serialised by a
+/// lock).
 /// </summary>
-/// <remarks>
-/// <para>
-/// A seekable input is read in place, from its position when opening started, and is never disposed here: the caller
-/// keeps owning it and must keep it open while the document is used. A non-seekable input is copied first: into
-/// memory up to <see cref="SpillThresholdBytes"/>, beyond that into a temporary file opened with
-/// <see cref="FileOptions.DeleteOnClose"/> (owner-only on Unix); that copy is owned and released by <see cref="Dispose"/>.
-/// </para>
-/// <para>Small reads go through a 64 KiB window. Reads are serialised with a lock.</para>
-/// </remarks>
 internal sealed class PdfStreamBackend : IDisposable
 {
     /// <summary>The largest non-seekable input kept in memory before spilling to a temporary file (4 MiB).</summary>
-    internal const int SpillThresholdBytes = 4 * 1024 * 1024;
+    internal const int SpillThresholdBytes = WindowedByteSource.SpillThresholdBytes;
 
-    private const int WindowSize = 64 * 1024;
-    private const int CopyChunkSize = 81920;
+    /// <summary>Test hook: when set (for the current async flow), told the path of every temporary file created.</summary>
+    internal static readonly AsyncLocal<Action<string>?> TestTempFileCreated = new();
+
+    private static readonly WindowedByteSourceProfile Profile = new()
+    {
+        FormatName = "PDF",
+        TempFilePrefix = "docunet-pdf-",
+        CreateLimitExceededException = static (knownLength, maxBytes) => knownLength is { } remaining
+            ? ImageCodecException.LimitExceeded($"PDF: input of {remaining} bytes exceeds the {maxBytes} byte limit")
+            : ImageCodecException.LimitExceeded($"PDF: input exceeds the {maxBytes} byte limit"),
+        CreateOutOfRangeException = static (position, length) =>
+            new PdfParseException($"PDF: read of {length} bytes at offset {position} lies outside the file"),
+        CreateUnexpectedEndException = static (endOffset, inner) =>
+            new PdfParseException($"PDF: the input ended before offset {endOffset}", inner) { IsInputFailure = true },
+    };
 
     private readonly Lock _sync = new();
-    private readonly long _origin;
-    private Stream? _stream;
-    private byte[]? _window;
-    private long _windowStart;
-    private int _windowLength;
-    private bool _disposed;
+    private WindowedByteSource _source; // replaced by TakeOver only
 
-    private PdfStreamBackend(Stream stream, long origin, long length, bool ownsStream)
+    private PdfStreamBackend(WindowedByteSource source, bool isSparse = false)
     {
-        _stream = stream;
-        _origin = origin;
-        Length = length;
-        OwnsStream = ownsStream;
-        if (ownsStream && stream is MemoryStream memory && memory.TryGetBuffer(out ArraySegment<byte> buffer))
-        {
-            InMemory = buffer.Slice(0, (int)length);
-        }
+        _source = source;
+        IsSparse = isSparse;
     }
 
+    /// <summary>True while reading from a <see cref="DocuNet.Imaging.Internal.SparseReadStream"/>.</summary>
+    internal bool IsSparse { get; private set; }
+
     /// <summary>The length of the PDF in bytes.</summary>
-    public long Length { get; }
+    public long Length => _source.Length;
 
     /// <summary>True when the bytes are a copy held by this backend (the input was not seekable).</summary>
-    public bool OwnsStream { get; }
+    public bool OwnsStream => _source.OwnsStream;
+
+    /// <summary>True when reading may call code of the application.</summary>
+    internal bool ReadsCustomStream => _source.ReadsCustomStream;
 
     /// <summary>The whole file, when the copy is held in memory.</summary>
-    public ArraySegment<byte> InMemory { get; private set; }
+    public ArraySegment<byte> InMemory => _source.InMemory;
 
     /// <summary>True when the copy was spilled to a temporary file.</summary>
-    internal bool IsFileBacked => OwnsStream && _stream is FileStream;
+    internal bool IsFileBacked => _source.IsFileBacked;
 
     /// <summary>The temporary file's path, when <see cref="IsFileBacked"/> (for tests).</summary>
-    internal string? TempFilePath => IsFileBacked ? ((FileStream)_stream!).Name : null;
+    internal string? TempFilePath => _source.TempFilePath;
 
     /// <summary>True once disposed.</summary>
-    public bool IsDisposed => _disposed;
+    public bool IsDisposed => _source.IsDisposed;
+
+    /// <summary>Opens a seekable stream without the <see cref="Array.MaxLength"/> cap (for testing 64-bit offsets).</summary>
+    internal static PdfStreamBackend OpenUnboundedForTest(Stream input)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        return new PdfStreamBackend(WindowedByteSource.Open(input, long.MaxValue, Profile));
+    }
 
     /// <summary>
     /// Opens <paramref name="input"/>: in place when seekable, otherwise by copying it (memory, then a temporary file).
@@ -415,24 +445,15 @@ internal sealed class PdfStreamBackend : IDisposable
         ArgumentNullException.ThrowIfNull(input);
         ArgumentOutOfRangeException.ThrowIfNegative(maxBytes);
         maxBytes = Math.Min(maxBytes, Array.MaxLength);
-        if (input.CanSeek)
-        {
-            long origin = input.Position;
-            long remaining = CheckSeekableRemaining(input, maxBytes);
-            return new PdfStreamBackend(input, origin, remaining, ownsStream: false);
-        }
-
-        return Spill(input, maxBytes);
+        return new PdfStreamBackend(
+            WindowedByteSource.Open(input, maxBytes, Profile, TestTempFileCreated.Value),
+            input is DocuNet.Imaging.Internal.SparseReadStream);
     }
 
     /// <summary>
-    /// Asynchronously opens <paramref name="input"/>. Only an exact <see cref="MemoryStream"/> or <see cref="FileStream"/> (not a subclass, which may forbid synchronous reads; local
-    /// streams whose synchronous reads are cheap and always allowed) is read in place, as by <see cref="Open"/>. Any
-    /// other input, seekable or not (a network or cloud blob stream, an ASP.NET Core body), is copied with asynchronous
-    /// I/O only (<see cref="Stream.ReadAsync(Memory{byte}, CancellationToken)"/> from the input, into memory and then an
-    /// asynchronous temporary file), so later object loading never reads the caller's stream synchronously. A seekable
-    /// input's remaining length is checked against the limit before anything is copied. If the copy fails or is
-    /// cancelled, the partial copy (and its temporary file) is released.
+    /// Asynchronously opens <paramref name="input"/>. Only an exact <see cref="MemoryStream"/> or
+    /// <see cref="FileStream"/> is read in place, as by <see cref="Open"/>; any other input is copied with asynchronous
+    /// I/O only.
     /// </summary>
     /// <exception cref="ImageCodecException">The input exceeds the limit.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
@@ -441,167 +462,41 @@ internal sealed class PdfStreamBackend : IDisposable
         ArgumentNullException.ThrowIfNull(input);
         ArgumentOutOfRangeException.ThrowIfNegative(maxBytes);
         cancellationToken.ThrowIfCancellationRequested();
-        if ((input.GetType() == typeof(MemoryStream) || input.GetType() == typeof(FileStream)) && input.CanSeek)
-        {
-            return Open(input, maxBytes);
-        }
-
         maxBytes = Math.Min(maxBytes, Array.MaxLength);
-        if (input.CanSeek)
-        {
-            CheckSeekableRemaining(input, maxBytes);
-        }
-
-        Stream copy = new MemoryStream();
-        try
-        {
-            byte[] chunk = new byte[CopyChunkSize];
-            long total = 0;
-            while (true)
-            {
-                // At most one byte past the remaining budget; compared before adding, so the total cannot overflow.
-                long budget = maxBytes - total;
-                int toRead = budget >= chunk.Length ? chunk.Length : (int)(budget + 1);
-                int read = await input.ReadAsync(chunk.AsMemory(0, toRead), cancellationToken).ConfigureAwait(false);
-                if (read <= 0)
-                {
-                    break;
-                }
-
-                if (read > budget)
-                {
-                    throw ImageCodecException.LimitExceeded($"PDF: input exceeds the {maxBytes} byte limit");
-                }
-
-                total += read;
-                if (copy is MemoryStream memory && total > SpillThresholdBytes)
-                {
-                    copy = CreateTempFile(asynchronous: true);
-                    await copy.WriteAsync(memory.GetBuffer().AsMemory(0, (int)memory.Length), cancellationToken).ConfigureAwait(false);
-                    await memory.DisposeAsync().ConfigureAwait(false);
-                }
-
-                await copy.WriteAsync(chunk.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
-            }
-
-            await copy.FlushAsync(cancellationToken).ConfigureAwait(false);
-            return new PdfStreamBackend(copy, origin: 0, total, ownsStream: true);
-        }
-        catch
-        {
-            await copy.DisposeAsync().ConfigureAwait(false);
-            throw;
-        }
-    }
-
-    /// <summary>The bytes left in a seekable <paramref name="input"/>, rejected when over <paramref name="maxBytes"/>.</summary>
-    private static long CheckSeekableRemaining(Stream input, long maxBytes)
-    {
-        long remaining = Math.Max(0, input.Length - input.Position);
-        if (remaining > maxBytes)
-        {
-            throw ImageCodecException.LimitExceeded($"PDF: input of {remaining} bytes exceeds the {maxBytes} byte limit");
-        }
-
-        return remaining;
-    }
-
-    private static PdfStreamBackend Spill(Stream input, long maxBytes)
-    {
-        Stream copy = new MemoryStream();
-        try
-        {
-            byte[] chunk = new byte[CopyChunkSize];
-            long total = 0;
-            while (true)
-            {
-                // Ask for at most one byte past the remaining budget, to detect a longer input without reading much of
-                // it; compared before adding, so the total cannot overflow.
-                long budget = maxBytes - total;
-                int toRead = budget >= chunk.Length ? chunk.Length : (int)(budget + 1);
-                int read = input.Read(chunk, 0, toRead);
-                if (read <= 0)
-                {
-                    break;
-                }
-
-                if (read > budget)
-                {
-                    throw ImageCodecException.LimitExceeded($"PDF: input exceeds the {maxBytes} byte limit");
-                }
-
-                total += read;
-
-                // Checked before writing, so the in-memory copy never grows past the threshold.
-                if (copy is MemoryStream memory && total > SpillThresholdBytes)
-                {
-                    copy = CreateTempFile(asynchronous: false);
-                    memory.Position = 0;
-                    memory.CopyTo(copy);
-                    memory.Dispose();
-                }
-
-                copy.Write(chunk, 0, read);
-            }
-
-            copy.Flush();
-            return new PdfStreamBackend(copy, origin: 0, total, ownsStream: true);
-        }
-        catch
-        {
-            copy.Dispose();
-            throw;
-        }
+        WindowedByteSource source = await WindowedByteSource
+            .OpenAsync(input, maxBytes, Profile, cancellationToken, TestTempFileCreated.Value)
+            .ConfigureAwait(false);
+        return new PdfStreamBackend(source);
     }
 
     /// <summary>
-    /// An exclusive, randomly named temporary file deleted by the OS when closed; on Unix readable and writable by the
-    /// current user only (0600), since the shared temporary directory is visible to other users.
+    /// Goes on reading from <paramref name="copy"/>, a copy of the same bytes, whose source this backend owns from now on:
+    /// <paramref name="copy"/> itself must not be used or disposed any more. Positions, and views of this backend, stay valid.
     /// </summary>
-    /// <param name="asynchronous">
-    /// True to open it with <see cref="FileOptions.Asynchronous"/> (overlapped I/O on Windows), for copies written with
-    /// asynchronous writes so they do not block thread-pool threads.
-    /// </param>
-    internal static FileStream CreateTempFile(bool asynchronous)
+    /// <exception cref="ArgumentException">The copy has another length.</exception>
+    /// <exception cref="ObjectDisposedException">This backend is closed.</exception>
+    public void TakeOver(PdfStreamBackend copy)
     {
-        string path = Path.Combine(Path.GetTempPath(), "docunet-pdf-" + Path.GetRandomFileName() + ".tmp");
-        var options = new FileStreamOptions
+        lock (_sync)
         {
-            Mode = FileMode.CreateNew,
-            Access = FileAccess.ReadWrite,
-            Share = FileShare.None,
-            BufferSize = CopyChunkSize,
-            Options = FileOptions.DeleteOnClose | FileOptions.RandomAccess | (asynchronous ? FileOptions.Asynchronous : FileOptions.None),
-        };
-        if (!OperatingSystem.IsWindows())
-        {
-            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            ObjectDisposedException.ThrowIf(_source.IsDisposed, this);
+            if (copy.Length != Length)
+            {
+                throw new ArgumentException("The copy has another length.", nameof(copy));
+            }
+
+            _source.Dispose();
+            _source = copy._source;
+            IsSparse = copy.IsSparse;
         }
-
-        var stream = new FileStream(path, options);
-        TestTempFileCreated.Value?.Invoke(path);
-        return stream;
     }
-
-    /// <summary>Test hook: when set (for the current async flow), told the path of every temporary file created.</summary>
-    internal static readonly AsyncLocal<Action<string>?> TestTempFileCreated = new();
 
     /// <summary>
     /// Fails once disposed, or when the caller's (not owned) seekable input has been closed, so that using the
     /// document after closing its input fails consistently rather than only when a read misses a cache.
     /// </summary>
     /// <exception cref="ObjectDisposedException">The backend or the caller's stream is closed.</exception>
-    public void EnsureReadable()
-    {
-        Stream? stream = _stream;
-        ObjectDisposedException.ThrowIf(_disposed || stream is null, this);
-        if (!stream.CanRead)
-        {
-            throw new ObjectDisposedException(
-                stream.GetType().FullName,
-                "The PDF input stream was closed; a seekable input is read in place and must stay open until the document is disposed.");
-        }
-    }
+    public void EnsureReadable() => _source.EnsureReadable(this);
 
     /// <summary>Reads exactly <paramref name="destination"/>.Length bytes at <paramref name="position"/>.</summary>
     /// <exception cref="PdfParseException">The range lies outside the file, or the stream ended early.</exception>
@@ -610,56 +505,23 @@ internal sealed class PdfStreamBackend : IDisposable
     {
         lock (_sync)
         {
-            EnsureReadable();
-            if (position < 0 || position > Length || destination.Length > Length - position)
-            {
-                throw new PdfParseException($"PDF: read of {destination.Length} bytes at offset {position} lies outside the file");
-            }
-
-            if (destination.IsEmpty)
-            {
-                return;
-            }
-
-            if (InMemory.Array is not null)
-            {
-                InMemory.AsSpan((int)position, destination.Length).CopyTo(destination);
-                return;
-            }
-
-            if (destination.Length >= WindowSize)
-            {
-                ReadFromStream(position, destination);
-                return;
-            }
-
-            if (_window is null || position < _windowStart || position + destination.Length > _windowStart + _windowLength)
-            {
-                _window ??= new byte[WindowSize];
-                int length = (int)Math.Min(WindowSize, Length - position);
-
-                // Invalidate first: a refill that fails part-way must not be served again.
-                _windowLength = 0;
-                ReadFromStream(position, _window.AsSpan(0, length));
-                _windowStart = position;
-                _windowLength = length;
-            }
-
-            _window.AsSpan((int)(position - _windowStart), destination.Length).CopyTo(destination);
+            _source.EnsureReadable(this);
+            _source.Read(position, destination, this);
         }
     }
 
-    private void ReadFromStream(long position, Span<byte> destination)
+    /// <summary>
+    /// Has the window cover a range inside the file that is smaller than the window, for the <see cref="Read"/> calls
+    /// that follow. Does nothing when the whole file is in memory.
+    /// </summary>
+    /// <exception cref="PdfParseException">The stream ended early.</exception>
+    /// <exception cref="ObjectDisposedException">The backend or the caller's stream is closed.</exception>
+    public void Prefetch(long position, int length)
     {
-        try
+        lock (_sync)
         {
-            Stream stream = _stream!;
-            stream.Position = _origin + position;
-            stream.ReadExactly(destination);
-        }
-        catch (EndOfStreamException ex)
-        {
-            throw new PdfParseException($"PDF: the input ended before offset {position + destination.Length}", ex);
+            _source.EnsureReadable(this);
+            _source.Prefetch(position, length, this);
         }
     }
 
@@ -668,21 +530,7 @@ internal sealed class PdfStreamBackend : IDisposable
     {
         lock (_sync)
         {
-            if (_disposed)
-            {
-                return;
-            }
-
-            _disposed = true;
-            _window = null;
-            _windowLength = 0;
-            InMemory = default;
-            Stream? stream = _stream;
-            _stream = null;
-            if (OwnsStream)
-            {
-                stream?.Dispose();
-            }
+            _source.Dispose();
         }
     }
 }

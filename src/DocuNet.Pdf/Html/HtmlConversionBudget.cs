@@ -3,13 +3,14 @@ using System.Globalization;
 namespace DocuNet.Pdf.Html;
 
 /// <summary>
-/// The conversion-wide work budgets of one HTML conversion (CSS work and decoded image memory) and its cancellation
-/// token. One instance is shared by every stage of a conversion.
+/// The conversion-wide work budgets of one HTML conversion (CSS work and decoded image memory), its cancellation token
+/// and the sibling walks that selector matching remembers to save work. One instance is shared by every stage of a conversion.
 /// </summary>
 internal sealed class HtmlConversionBudget(HtmlToPdfOptions options, CancellationToken cancellationToken = default)
 {
     private long _cssWork;
     private long _imageBytes;
+    private Dictionary<(CssSelector Selector, int Index), SiblingWalk>? _siblingWalks;
 
     public HtmlToPdfOptions Options { get; } = options;
 
@@ -17,6 +18,9 @@ internal sealed class HtmlConversionBudget(HtmlToPdfOptions options, Cancellatio
 
     /// <summary>The CSS work charged so far.</summary>
     public long CssWork => _cssWork;
+
+    /// <summary>The last long sibling walk of each <c>~</c>, by selector and combinator position (see <see cref="CssSelector"/>).</summary>
+    public Dictionary<(CssSelector Selector, int Index), SiblingWalk> SiblingWalks => _siblingWalks ??= [];
 
     /// <summary>Throws <see cref="OperationCanceledException"/> if the conversion was cancelled.</summary>
     public void ThrowIfCancellationRequested() => CancellationToken.ThrowIfCancellationRequested();

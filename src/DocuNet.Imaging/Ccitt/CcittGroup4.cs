@@ -60,12 +60,13 @@ public static class CcittGroup4
 
     /// <summary>
     /// <see cref="DecodeRows(ReadOnlySpan{byte}, Span{byte}, int, int, CcittGroup4Options?)"/> with reusable
-    /// change-position buffers (null allocates fresh ones).
+    /// change-position buffers (null allocates fresh ones), checking for cancellation before every row.
     /// </summary>
     internal static CcittGroup4DecodeResult DecodeRows(
-        ReadOnlySpan<byte> input, Span<byte> output, int width, int rows, CcittGroup4Options? options, CcittCoding.LineBuffers? scratch)
+        ReadOnlySpan<byte> input, Span<byte> output, int width, int rows, CcittGroup4Options? options, CcittCoding.LineBuffers? scratch,
+        CancellationToken cancellationToken = default)
     {
-        int rowBytes = CcittCoding.CheckDecodeArguments(output.Length, width, rows, nameof(output));
+        int rowBytes = CcittCoding.CheckBufferArguments(output.Length, width, rows, nameof(output));
         options ??= CcittGroup4Options.Default;
         if (rows == 0)
         {
@@ -84,6 +85,7 @@ public static class CcittGroup4
         int decoded = 0;
         while (decoded < rows)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (CheckEnd(ref reader, options.EncodedByteAlign) is { } stop)
             {
                 return new CcittGroup4DecodeResult(decoded, stop);
@@ -113,9 +115,6 @@ public static class CcittGroup4
         return new CcittGroup4DecodeResult(decoded, CcittGroup4StopReason.RowCount);
     }
 
-    /// <summary>The bytes of the two change-position buffers that decoding or encoding a row of <paramref name="width"/> pixels needs.</summary>
-    internal static long ScratchBytes(int width) => CcittCoding.ScratchBytes(width);
-
     /// <summary>
     /// Decodes a Group 4 stream into a <c>Mono1</c> image (1 = white), checking <paramref name="limits"/> before
     /// allocating. Rows missing at the end of the data are left white.
@@ -130,16 +129,7 @@ public static class CcittGroup4
     public static RasterImage DecodeImage(
         ReadOnlySpan<byte> input, int width, int height, CcittGroup4Options? options = null, ImageDecodeLimits? limits = null)
     {
-        limits ??= ImageDecodeLimits.Default;
-        if (input.Length > limits.MaxInputBytes)
-        {
-            throw ImageCodecException.LimitExceeded($"{Fmt}: the {input.Length} byte stream exceeds the {limits.MaxInputBytes} byte input limit");
-        }
-
-        ImageIO.CheckDimensions(width, height, limits, Fmt);
-        int pixelBytes = ImageIO.CheckPixelBuffer(width, height, PixelFormat.Mono1, limits, Fmt);
-        ImageIO.CheckBuffer(ScratchBytes(width), limits, Fmt, "change-position buffers");
-        byte[] pixels = new byte[pixelBytes];
+        byte[] pixels = CcittCoding.AllocateDecodeImageBuffer(input.Length, width, height, limits, Fmt);
         Decode(input, pixels, width, height, (options ?? CcittGroup4Options.Default) with { BlackIs1 = false });
         return new RasterImage(width, height, PixelFormat.Mono1, pixels);
     }
@@ -149,15 +139,31 @@ public static class CcittGroup4
     /// <see cref="CcittGroup4Options.BlackIs1"/>) as a Group 4 stream.
     /// </summary>
     /// <exception cref="ArgumentException"><paramref name="input"/> is smaller than <c>rows × ceil(width / 8)</c>.</exception>
-    public static byte[] Encode(ReadOnlySpan<byte> input, int width, int rows, CcittGroup4Options? options = null)
+    public static byte[] Encode(ReadOnlySpan<byte> input, int width, int rows, CcittGroup4Options? options = null) =>
+        EncodeRows(input, width, rows, options, CancellationToken.None);
+
+    /// <summary>Encodes an image (converted to <c>Mono1</c> first if needed, transparency over white) as a Group 4 stream.</summary>
+    /// <param name="image">The image to encode.</param>
+    /// <param name="options">Bit order, row alignment and EOFB; <see cref="CcittGroup4Options.BlackIs1"/> is ignored
+    /// because the image's own polarity is used.</param>
+    public static byte[] Encode(RasterImage image, CcittGroup4Options? options = null)
     {
-        int stride = CcittCoding.CheckEncodeArguments(input.Length, width, rows, nameof(input));
+        ArgumentNullException.ThrowIfNull(image);
+        RasterImage mono = CcittCoding.ToBilevel(image);
+        return Encode(mono.ReadOnlyData, mono.Width, mono.Height, (options ?? CcittGroup4Options.Default) with { BlackIs1 = false });
+    }
+
+    /// <summary><see cref="Encode(ReadOnlySpan{byte}, int, int, CcittGroup4Options?)"/>, checking for cancellation before every row.</summary>
+    internal static byte[] EncodeRows(ReadOnlySpan<byte> input, int width, int rows, CcittGroup4Options? options, CancellationToken cancellationToken)
+    {
+        int stride = CcittCoding.CheckBufferArguments(input.Length, width, rows, nameof(input));
         options ??= CcittGroup4Options.Default;
         var writer = new CcittCoding.BitWriter((int)Math.Clamp((long)stride * rows / 8, 64, 1 << 20));
         var lines = new CcittCoding.LineBuffers();
         lines.Prepare(width);
         for (int y = 0; y < rows; y++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (options.EncodedByteAlign)
             {
                 writer.AlignToByte();
@@ -175,17 +181,6 @@ public static class CcittGroup4
         }
 
         return writer.ToArray(options.ReverseBitOrder);
-    }
-
-    /// <summary>Encodes an image (converted to <c>Mono1</c> first if needed) as a Group 4 stream.</summary>
-    /// <param name="image">The image to encode.</param>
-    /// <param name="options">Bit order, row alignment and EOFB; <see cref="CcittGroup4Options.BlackIs1"/> is ignored
-    /// because the image's own polarity is used.</param>
-    public static byte[] Encode(RasterImage image, CcittGroup4Options? options = null)
-    {
-        ArgumentNullException.ThrowIfNull(image);
-        RasterImage mono = image.Format == PixelFormat.Mono1 ? image : image.ConvertTo(PixelFormat.Mono1);
-        return Encode(mono.ReadOnlyData, mono.Width, mono.Height, (options ?? CcittGroup4Options.Default) with { BlackIs1 = false });
     }
 
     // ---------------------------------------------------------------------------------------------------------

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using DocuNet.Core.Imaging;
 using DocuNet.Pdf.Html;
 using DocuNet.Pdf.Writing;
@@ -9,6 +10,12 @@ namespace DocuNet.Pdf.Tests;
 /// <summary>Tests for CSS value parsing, selectors and the cascade.</summary>
 public sealed class HtmlCssTests
 {
+    /// <summary>
+    /// A hang guard for parsing steps that no work budget covers, so only elapsed time can reveal quadratic behavior. They take
+    /// milliseconds; the limit is deliberately far above that.
+    /// </summary>
+    private static readonly TimeSpan Fast = TimeSpan.FromSeconds(10);
+
     [Theory]
     [InlineData("12pt", 12)]
     [InlineData("16px", 12)]
@@ -159,6 +166,13 @@ public sealed class HtmlCssTests
     }
 
     [Fact]
+    public void The_Strongest_Matching_Selector_Of_A_List_Decides_Its_Cascade_Position()
+    {
+        ComputedStyle style = StyleOf("<style>#t, p { color: red } p { color: blue }</style><p id=t>x", "t");
+        Assert.Equal(new RgbaColor(255, 0, 0), style.Color);
+    }
+
+    [Fact]
     public void Inline_Style_Beats_Author_Rules_And_Important_Beats_Inline()
     {
         Assert.Equal(new RgbaColor(0, 128, 0), StyleOf("<style>#t { color: red }</style><p id=t style='color: green'>x", "t").Color);
@@ -284,6 +298,17 @@ public sealed class HtmlCssTests
     }
 
     [Fact]
+    public void CurrentColor_Uses_The_Elements_Own_Color_Whatever_The_Declaration_Order()
+    {
+        var red = new RgbaColor(255, 0, 0);
+        Assert.Equal(red, StyleOf("<p id=t style='color:red;background-color:currentColor'>x", "t").BackgroundColor);
+        Assert.Equal(red, StyleOf("<p id=t style='background-color:currentColor;color:red'>x", "t").BackgroundColor);
+        Assert.Equal(red, StyleOf("<style>p{background-color:currentcolor}</style><p id=t style='color:red'>x", "t").BackgroundColor);
+        ComputedStyle bordered = StyleOf("<p id=t style='border:1px solid currentColor;color:red'>x", "t");
+        Assert.Equal(red, bordered.BorderColor(0));
+    }
+
+    [Fact]
     public void Comments_Unknown_At_Rules_And_Screen_Media_Are_Ignored_But_Print_Media_Applies()
     {
         const string Css = """
@@ -304,11 +329,22 @@ public sealed class HtmlCssTests
     }
 
     [Fact]
+    public void A_Semicolon_Or_Braces_Inside_An_Unquoted_Import_Url_Do_Not_End_The_At_Rule()
+    {
+        ComputedStyle style = StyleOf("<style>@import url(data:text/css;charset=utf-8,body{}); p { color: red; }</style><p id=t>x", "t");
+        Assert.Equal(new RgbaColor(255, 0, 0), style.Color);
+
+        ComputedStyle quoted = StyleOf("<style>@import url(\"a;b.css\"); @charset \"utf-8\"; p { color: blue; }</style><p id=t>x", "t");
+        Assert.Equal(new RgbaColor(0, 0, 255), quoted.Color);
+    }
+
+    [Fact]
     public void Broken_Css_Does_Not_Throw_And_Valid_Rules_Still_Apply()
     {
-        ComputedStyle style = StyleOf("<style>p { color: ; } }}} { ;; #t { color: blue } p[ { x } #t { font-size: 18pt </style><p id=t>x", "t");
-        Assert.NotNull(style);
-        Assert.NotNull(HtmlToPdfConverter.Convert("<style>@media { { { p { color: red </style><p>x"));
+        ComputedStyle style = StyleOf("<style>p { color: ; } }}} { ;; } #t { color: blue } p[ { x } #t { font-size: 18pt </style><p id=t>x", "t");
+        Assert.Equal(new RgbaColor(0, 0, 255), style.Color);
+        Assert.Equal(18, style.FontSize, 4);
+        Assert.NotEmpty(HtmlToPdfConverter.Convert("<style>@media { { { p { color: red </style><p>x"));
     }
 
     [Fact]
@@ -317,7 +353,24 @@ public sealed class HtmlCssTests
         Assert.Equal(new RgbaColor(255, 0, 0), StyleOf("<font id=t color=red>x</font>", "t").Color);
         Assert.Equal(TextAlignKind.Center, StyleOf("<p id=t align=center>x", "t").TextAlign);
         Assert.Equal(75, StyleOf("<table id=t width=100><tr><td>x</table>", "t").Width.Value, 6);
-        Assert.Equal(new RgbaColor(0, 0, 255), StyleOf("<style>p { color: blue }</style><p><font id=t color=red style='color: blue'>x", "t").Color);
+        Assert.Equal(new RgbaColor(0, 0, 255), StyleOf("<style>font { color: blue }</style><p><font id=t color=red>x", "t").Color);
+    }
+
+    /// <summary><c>&lt;font size="+2147483647"&gt;</c> wrapped around in <c>3 + size</c> and became the smallest size instead of the largest.</summary>
+    [Theory]
+    [InlineData("+2147483647", "xxx-large")]
+    [InlineData("-2147483648", "x-small")]
+    [InlineData("2147483647", "xxx-large")]
+    [InlineData("+1", "large")]
+    [InlineData("-9", "x-small")]
+    public void Font_Size_Attribute_Clamps_Without_Overflow(string size, string expected)
+    {
+        var font = new HtmlElement("font");
+        font.SetAttributeIfAbsent("size", size);
+
+        CssDeclaration hint = Assert.Single(PresentationalHints.Collect(font), d => d.Property == "font-size");
+
+        Assert.Equal(expected, hint.Value);
     }
 
     [Fact]
@@ -335,5 +388,261 @@ public sealed class HtmlCssTests
         Assert.Equal(200, custom.Pages[0].MediaBox.Width, 1);
         Assert.Equal(300, custom.Pages[0].MediaBox.Height, 1);
         Assert.Equal(0, Run(custom.Pages[0], "x").X, 1);
+    }
+
+    [Fact]
+    public void Important_Page_Declarations_Win_Over_Later_Normal_Ones()
+    {
+        using (PdfDocument document = Open("<style>@page { size: A4 !important } @page { size: letter }</style><p>x"))
+        {
+            PdfPage page = document.Pages[0];
+            Assert.Equal((595.0, 842.0), (Math.Round(page.MediaBox.Width), Math.Round(page.MediaBox.Height)));
+        }
+
+        using (PdfDocument document = Open("<style>@page { size: 200pt 300pt; margin: 10pt !important } @page { margin: 50pt }</style><p style='margin:0'>x"))
+        {
+            TextRun run = Run(document.Pages[0], "x");
+            Assert.Equal(10, run.X, 3);
+        }
+    }
+
+    [Fact]
+    public void An_Important_Auto_Page_Size_Resolves_Against_The_Options_Not_An_Overridden_Size()
+    {
+        var options = new HtmlToPdfOptions { PageSize = PdfPageSize.Letter };
+        using (PdfDocument document = Open("<style>@page { size: A4; } @page { size: auto !important; }</style><p>x", options))
+        {
+            PdfPage page = document.Pages[0];
+            Assert.Equal((612.0, 792.0), (Math.Round(page.MediaBox.Width), Math.Round(page.MediaBox.Height)));
+        }
+
+        using (PdfDocument document = Open("<style>@page { size: A4; } @page { size: landscape !important; }</style><p>x", options))
+        {
+            PdfPage page = document.Pages[0];
+            Assert.Equal((792.0, 612.0), (Math.Round(page.MediaBox.Width), Math.Round(page.MediaBox.Height)));
+        }
+    }
+
+    // ---- CSS work limits ----
+
+    [Trait("Category", "Timing")] // GC- or scheduling-sensitive; filter with --filter "Category!=Timing" on noisy machines
+    [Fact]
+    public void Statement_At_Rules_Are_Parsed_In_Linear_Time()
+    {
+        string imports = string.Concat(Enumerable.Repeat("@import \"x.css\";", 60_000));
+        var watch = Stopwatch.StartNew();
+        ComputedStyle style = StyleOf("<style>" + imports + "#t{color:red}</style><p id=t>x", "t");
+        watch.Stop();
+
+        Assert.Equal(new RgbaColor(255, 0, 0), style.Color);
+        Assert.True(watch.Elapsed < Fast, $"took {watch.Elapsed}");
+    }
+
+    [Fact]
+    public void Too_Many_Accepted_Rules_Exceed_MaxCssWork()
+    {
+        string css = string.Concat(Enumerable.Repeat(".a{color:red}", 2_000));
+        var options = new HtmlToPdfOptions { MaxCssWork = 1_000 };
+        HtmlToPdfException ex = Assert.Throws<HtmlToPdfException>(() => HtmlToPdfConverter.Convert("<style>" + css + "</style><p>x", options));
+        Assert.Contains("MaxCssWork", ex.Message, StringComparison.Ordinal);
+
+        options.MaxCssWork = 100_000;
+        HtmlToPdfConverter.Convert("<style>" + css + "</style><p>x", options);
+    }
+
+    [Fact]
+    public void Rules_Matching_Every_Element_Exceed_MaxCssWork()
+    {
+        // Few rules (cheap to parse) times many elements: the selector matching and cascade work is what is bounded.
+        string css = string.Concat(Enumerable.Repeat("*{color:red}", 50));
+        string body = string.Concat(Enumerable.Repeat("<span>x</span>", 2_000));
+        var options = new HtmlToPdfOptions { MaxCssWork = 50_000 };
+        HtmlToPdfException ex = Assert.Throws<HtmlToPdfException>(() => HtmlToPdfConverter.Convert("<style>" + css + "</style>" + body, options));
+        Assert.Contains("MaxCssWork", ex.Message, StringComparison.Ordinal);
+
+        options.MaxCssWork = 1_000_000;
+        HtmlToPdfConverter.Convert("<style>" + css + "</style>" + body, options);
+    }
+
+    [Fact]
+    public void A_Declaration_Block_Is_Cascaded_Once_When_Several_Selectors_Of_Its_List_Match()
+    {
+        const int Count = 500;
+        long WorkFor(string selectorList)
+        {
+            var options = new HtmlToPdfOptions();
+            var budget = new HtmlConversionBudget(options);
+            HtmlDocument document = Parse("<style>" + selectorList + "{color:red;margin:0}</style><p id=t>x");
+            var resolver = new StyleResolver(document, options, budget);
+            ComputedStyle style = resolver.Compute(ById(document, "t"), resolver.RootParent);
+
+            Assert.Equal(new RgbaColor(255, 0, 0), style.Color);
+            Assert.Equal(0, style.Margin.Top.Value);
+            return budget.CssWork;
+        }
+
+        long single = WorkFor("p");
+        long many = WorkFor(string.Join(",", Enumerable.Repeat("p", Count)));
+
+        // Each extra selector costs one unit to accept and one matching step; its 5 declarations are not cascaded again.
+        Assert.Equal(single + (2L * (Count - 1)), many);
+    }
+
+    [Fact]
+    public void MaxCssWork_Stops_Promptly_On_An_Element_With_Many_Classes()
+    {
+        const int Count = 5_000;
+        string classes = string.Join(' ', Enumerable.Range(0, Count).Select(i => "c" + i));
+        string css = string.Concat(Enumerable.Range(0, Count).Select(i => $".c{i}{{color:red}}"));
+        var options = new HtmlToPdfOptions { MaxCssWork = 200_000 };
+
+        long work = ComputeUntilBudgetExceeded($"<style>{css}</style><p id=t class='{classes}'>x", options);
+
+        // Each class test is charged (a search of the class list) as it runs, so the budget trips within one test of the limit.
+        Assert.InRange(work, options.MaxCssWork + 1, options.MaxCssWork + Count + 1);
+    }
+
+    [Fact]
+    public void MaxCssWork_Stops_Promptly_On_An_Element_Matching_Many_Rules()
+    {
+        string css = string.Concat(Enumerable.Repeat(".a{color:red}", 100_000)); // 200 000 units to parse
+        var options = new HtmlToPdfOptions { MaxCssWork = 300_000 };
+
+        long work = ComputeUntilBudgetExceeded($"<style>{css}</style><p id=t class=a>x", options);
+
+        // Before, matching ran over every rule and the whole element was charged afterwards (far past the limit).
+        Assert.InRange(work, options.MaxCssWork + 1, options.MaxCssWork + 10);
+    }
+
+    [Fact]
+    public void StripComments_Respects_Escaped_Quotes_Inside_Strings()
+    {
+        string stripped = CssParser.StripComments("p { content: \"a\\\" /* keep */\"; } /* drop */");
+        Assert.Contains("/* keep */", stripped, StringComparison.Ordinal);
+        Assert.DoesNotContain("/* drop */", stripped, StringComparison.Ordinal);
+
+        string escapedBackslash = CssParser.StripComments("p { content: \"a\\\\\"; /* drop */ color: red; }");
+        Assert.DoesNotContain("/* drop */", escapedBackslash, StringComparison.Ordinal);
+        Assert.Contains("color: red;", escapedBackslash, StringComparison.Ordinal);
+
+        ComputedStyle style = StyleOf("<style>a { content: \"x\\\" /* keep */\"; } #t { color: #ff0000; }</style><p id=t>x</p>", "t");
+        Assert.Equal(new RgbaColor(255, 0, 0), style.Color);
+    }
+
+    [Fact]
+    public void Only_Child_Has_Single_Pseudo_Class_Specificity()
+    {
+        CssSelector onlyChild = Assert.Single(CssSelector.ParseList(":only-child")!);
+        CssSelector doubleOnlyChild = Assert.Single(CssSelector.ParseList(":only-child:only-child")!);
+        CssSelector singleClass = Assert.Single(CssSelector.ParseList(".foo")!);
+        CssSelector firstAndLast = Assert.Single(CssSelector.ParseList(":first-child:last-child")!);
+
+        Assert.Equal(singleClass.Specificity, onlyChild.Specificity);
+        Assert.Equal(firstAndLast.Specificity, doubleOnlyChild.Specificity);
+        Assert.True(firstAndLast.Specificity > onlyChild.Specificity);
+
+        // Same specificity: later .foo must beat earlier :only-child.
+        ComputedStyle winsByOrder = StyleOf(
+            "<style>:only-child { color: #ff0000 } .foo { color: #0000ff }</style><div><p id=t class=foo>x</p></div>",
+            "t");
+        Assert.Equal(new RgbaColor(0, 0, 255), winsByOrder.Color);
+
+        // Matching behavior: matches only when there are no element siblings.
+        ComputedStyle matched = StyleOf("<style>p:only-child { color: #ff0000 }</style><div><p id=t>x</p></div>", "t");
+        ComputedStyle notMatched = StyleOf("<style>p:only-child { color: #ff0000 }</style><div><p id=t>x</p><p>y</p></div>", "t");
+        Assert.Equal(new RgbaColor(255, 0, 0), matched.Color);
+        Assert.Equal(RgbaColor.Black, notMatched.Color);
+    }
+
+    [Fact]
+    public void Attribute_Selector_Allows_Brackets_And_Escaped_Quotes_Inside_Quoted_Value()
+    {
+        ComputedStyle style = StyleOf(
+            "<style>[name=\"items[0]\"] { color: #ff0000 } [data-x='a]b'] { font-weight: bold }</style>"
+            + "<p id=t name=\"items[0]\" data-x=\"a]b\">x</p>",
+            "t");
+        Assert.Equal(new RgbaColor(255, 0, 0), style.Color);
+        Assert.True(style.Bold);
+
+        ComputedStyle escapedMatch = StyleOf(
+            "<style>[data-q=\"a\\\"b]c\"] { color: #00ff00 }</style><p id=t data-q='a\"b]c'>x</p>",
+            "t");
+        Assert.Equal(new RgbaColor(0, 255, 0), escapedMatch.Color);
+    }
+
+    [Fact]
+    public void Root_Element_Rem_Lengths_Use_Its_Own_Computed_Font_Size()
+    {
+        HtmlDocument document = Parse("<style>html { font-size: 20pt; padding-top: 1rem; margin-left: 2rem; }</style><p>x</p>");
+        var options = new HtmlToPdfOptions();
+        var resolver = new StyleResolver(document, options, new HtmlConversionBudget(options));
+        ComputedStyle rootStyle = resolver.Compute(document.Root, resolver.RootParent);
+
+        Assert.Equal(20, rootStyle.FontSize, 6);
+        Assert.Equal(20, rootStyle.Padding.Top.Value, 6);
+        Assert.Equal(40, rootStyle.Margin.Left.Value, 6);
+    }
+
+    private const string DefaultsHtml =
+        "<style>#t{font-size:medium;line-height:normal;text-indent:2em}#u{font-size:initial;line-height:initial;color:initial;font-family:initial}</style><p id=t>x</p><p id=u>y</p>";
+
+    [Fact]
+    public void Changed_Default_Options_Apply_To_The_Next_Resolver()
+    {
+        var options = new HtmlToPdfOptions();
+        Assert.Equal(12, StyleOf(DefaultsHtml, "t", options).FontSize, 6);
+
+        ChangeDefaults(options);
+
+        ComputedStyle keywords = StyleOf(DefaultsHtml, "t", options);
+        Assert.Equal(20, keywords.FontSize, 6);
+        Assert.Equal(40, keywords.TextIndent.Value, 6);
+        Assert.Equal(2.0, keywords.LineHeightMultiplier);
+        ComputedStyle initial = StyleOf(DefaultsHtml, "u", options);
+        Assert.Equal(20, initial.FontSize, 6);
+        Assert.Equal(2.0, initial.LineHeightMultiplier);
+        Assert.Equal(new RgbaColor(1, 2, 3), initial.Color);
+        Assert.Equal(FontFamilyKind.Serif, initial.FontFamily);
+    }
+
+    [Fact]
+    public void Changing_Default_Options_Does_Not_Mix_Defaults_Within_One_Resolver()
+    {
+        HtmlDocument document = Parse(DefaultsHtml);
+        var options = new HtmlToPdfOptions();
+        var resolver = new StyleResolver(document, options);
+
+        ChangeDefaults(options);
+
+        // Keywords and 'initial' take the defaults by different paths; both keep those of the construction.
+        foreach (string id in (string[])["t", "u"])
+        {
+            ComputedStyle style = resolver.Compute(ById(document, id), resolver.RootParent);
+            Assert.Equal(12, style.FontSize, 6);
+            Assert.Equal(1.3, style.LineHeightMultiplier);
+            Assert.Equal(RgbaColor.Black, style.Color);
+            Assert.Equal(FontFamilyKind.Sans, style.FontFamily);
+        }
+    }
+
+    private static void ChangeDefaults(HtmlToPdfOptions options)
+    {
+        options.DefaultFontSize = 20;
+        options.DefaultLineHeight = 2;
+        options.DefaultTextColor = new RgbaColor(1, 2, 3);
+        options.DefaultFont = PdfStandardFont.TimesRoman;
+    }
+
+    /// <summary>Computes the style of the element <c>t</c>, which must exceed the CSS budget; returns the work charged by then.</summary>
+    private static long ComputeUntilBudgetExceeded(string html, HtmlToPdfOptions options)
+    {
+        HtmlDocument document = Parse(html);
+        var budget = new HtmlConversionBudget(options);
+        var resolver = new StyleResolver(document, options, budget);
+        HtmlElement target = ById(document, "t");
+
+        HtmlToPdfException ex = Assert.Throws<HtmlToPdfException>(() => resolver.Compute(target, resolver.RootParent));
+        Assert.Contains("MaxCssWork", ex.Message, StringComparison.Ordinal);
+        return budget.CssWork;
     }
 }

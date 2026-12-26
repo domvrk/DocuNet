@@ -47,9 +47,6 @@ internal sealed class PdfObjectParser
     {
     }
 
-    /// <summary>The underlying lexer (its <see cref="PdfLexer.Position"/> may be moved freely between calls).</summary>
-    public PdfLexer Lexer => _lexer;
-
     /// <summary>Parses the next direct object (or indirect reference).</summary>
     /// <exception cref="PdfParseException">The input is malformed or ends prematurely.</exception>
     public PdfObject ParseObject() => ParseObject(_lexer.NextToken(), depth: 0);
@@ -244,6 +241,8 @@ internal sealed class PdfObjectParser
 
         int dataStart = pos;
         bool declared = TryGetDeclaredLength(dictionary, out int length);
+        long declaredStreamEnd = (long)dataStart + length;
+        bool trustDeclared = declared && declaredStreamEnd != _lexer.RejectedDeclaredStreamEnd;
         bool truncated = _lexer.IsTruncated;
 
         // A window that ends before the stream's data is complete (see PdfByteSource.Parse): ask for one covering the
@@ -256,13 +255,13 @@ internal sealed class PdfObjectParser
                 throw new PdfWindowExhaustedException();
             }
 
-            if (declared && (long)dataStart + length + KeywordSlack > data.Length)
+            if (trustDeclared && declaredStreamEnd + KeywordSlack > data.Length)
             {
-                throw new PdfWindowExhaustedException((long)dataStart + length + KeywordSlack, endStreamSearchFrom: dataStart, declaredStreamEnd: (long)dataStart + length);
+                throw new PdfWindowExhaustedException(declaredStreamEnd + KeywordSlack, endStreamSearchFrom: dataStart, declaredStreamEnd: declaredStreamEnd);
             }
 
             // Whitespace runs to the end of the window: the keyword (if any) lies beyond it.
-            if (declared && SkipWhitespace(data, dataStart + length) + "endstream"u8.Length + 1 > data.Length)
+            if (trustDeclared && SkipWhitespace(data, dataStart + length) + "endstream"u8.Length + 1 > data.Length)
             {
                 throw new PdfWindowExhaustedException((long)data.Length * 4);
             }
@@ -281,7 +280,7 @@ internal sealed class PdfObjectParser
         // Slow path: /Length is missing or wrong, so search for the 'endstream' keyword instead. In a truncated window
         // the search may need bytes beyond it; the window is then extended just far enough (PdfByteSource scans ahead
         // in chunks rather than growing the window towards the end of the file).
-        int keyword = FindEndStream(data, dataStart, truncated, out bool settled);
+        int keyword = FindEndStream(data, dataStart, truncated, _lexer.ScanBudget, out bool settled);
         if (!settled)
         {
             throw new PdfWindowExhaustedException(endStreamSearchFrom: dataStart);
@@ -318,11 +317,12 @@ internal sealed class PdfObjectParser
     /// <param name="data">The bytes searched.</param>
     /// <param name="start">Where the stream data starts.</param>
     /// <param name="truncated">True when the file continues past <paramref name="data"/>.</param>
+    /// <param name="budget">Counts the bytes searched, if set.</param>
     /// <param name="settled">
     /// False when <paramref name="truncated"/> and the answer could change with more bytes (the search ran out of
     /// candidates, or ranking one looked at the end of the data).
     /// </param>
-    private static int FindEndStream(ReadOnlySpan<byte> data, int start, bool truncated, out bool settled)
+    private static int FindEndStream(ReadOnlySpan<byte> data, int start, bool truncated, PdfScanBudget? budget, out bool settled)
     {
         var search = new PdfEndStreamSearch();
         long needed = 0;
@@ -331,6 +331,7 @@ internal sealed class PdfObjectParser
         while (pos < data.Length)
         {
             int relative = data[pos..].IndexOf("endstream"u8);
+            budget?.Charge(relative < 0 ? data.Length - pos : relative);
             if (relative < 0)
             {
                 break;
@@ -339,6 +340,7 @@ internal sealed class PdfObjectParser
             int candidate = pos + relative;
             pos = candidate + 1;
             int score = RankEndStreamCandidate(data, candidate, candidate == start, out int candidateNeeds);
+            budget?.Charge(candidateNeeds - candidate); // ranking skips whitespace and comments after the keyword
             needed = Math.Max(needed, candidateNeeds);
             if (search.Offer(candidate, score))
             {

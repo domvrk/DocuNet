@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Numerics;
+using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
 using DocuNet.Imaging.Internal;
 
@@ -24,6 +25,9 @@ internal static class BmpDecoder
     private const int CoreHeaderSize = 12;
     private const int InfoHeaderSize = 40;
 
+    /// <summary>The largest DIB header read while identifying a file (the largest one defined has 124 bytes).</summary>
+    private const int MaxIdentifiedHeaderSize = 4096;
+
     // Compression values (biCompression).
     private const uint BiRgb = 0;
     private const uint BiRle8 = 1;
@@ -33,7 +37,8 @@ internal static class BmpDecoder
 
     private const double MetresPerInch = 0.0254;
 
-    public static RasterImage Decode(byte[] data, ImageDecodeLimits limits)
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public static RasterImage Decode(byte[] data, ImageDecodeLimits limits, CancellationToken cancellationToken = default)
     {
         if (data.Length < 2 || data[0] != 'B' || data[1] != 'M')
         {
@@ -58,30 +63,75 @@ internal static class BmpDecoder
         }
 
         return header.BitsPerPixel <= 8
-            ? DecodePalette(data, header, (int)stride, limits)
-            : DecodeDirect(data, header, (int)stride, limits);
+            ? DecodePalette(data, header, (int)stride, limits, cancellationToken)
+            : DecodeDirect(data, header, (int)stride, limits, cancellationToken);
     }
 
-    private static RasterImage DecodePalette(byte[] data, Header header, int stride, ImageDecodeLimits limits)
+    /// <summary>
+    /// Reads the file and DIB headers and, where they decide the decoded pixel format, the channel masks and color table.
+    /// The pixel array is not read, nor is its presence checked.
+    /// </summary>
+    /// <exception cref="ImageCodecException">The headers are malformed, truncated, unsupported or over the limits.</exception>
+    public static async ValueTask<DocumentInfo> IdentifyAsync(HeaderReader reader, ImageDecodeLimits limits)
     {
-        RgbaColor[] palette = ReadPalette(data, header);
-        bool blackAndWhite = header.BitsPerPixel == 1 && palette.All(c => c == RgbaColor.Black || c == RgbaColor.White);
-        bool gray = palette.All(c => c.R == c.G && c.G == c.B);
-        PixelFormat format = PixelFormat.Rgb24;
-        if (blackAndWhite)
+        byte[] start = new byte[FileHeaderSize + 4];
+        if (!await reader.TryReadAsync(start.AsMemory(0, 2)).ConfigureAwait(false) || start[0] != 'B' || start[1] != 'M')
         {
-            format = PixelFormat.Mono1;
-        }
-        else if (gray)
-        {
-            format = PixelFormat.Gray8;
+            throw new ImageCodecException("BMP: missing 'BM' signature");
         }
 
+        if (!await reader.TryReadAsync(start.AsMemory(2)).ConfigureAwait(false))
+        {
+            throw new ImageCodecException("BMP: the file header is truncated");
+        }
+
+        uint size = ReadU32(start, FileHeaderSize);
+        if (size is < CoreHeaderSize or > MaxIdentifiedHeaderSize)
+        {
+            throw new ImageCodecException($"BMP: unsupported DIB header size {size}");
+        }
+
+        byte[] data = [.. start, .. await reader.ReadAsync((int)size - 4).ConfigureAwait(false)];
+        Header header = Header.Read(data);
+        ImageIO.CheckDimensions(header.Width, header.Height, limits, Fmt);
+
+        // Everything up to the end of the color table: masks following a 40-byte header, then the palette entries.
+        int metadataEnd = (int)header.PaletteOffset + (header.PaletteEntries * header.PaletteEntrySize);
+        if (metadataEnd > data.Length)
+        {
+            data = [.. data, .. await reader.ReadAsync(metadataEnd - data.Length).ConfigureAwait(false)];
+        }
+
+        PixelFormat format = header.BitsPerPixel <= 8
+            ? ChoosePaletteFormat(header, ReadPalette(data, header))
+            : ChooseDirectFormat(ReadMasks(data, header));
+        return new DocumentInfo(DocumentFormat.Bmp, header.Width, header.Height, header.DpiX, header.DpiY, pageCount: 1, format);
+    }
+
+    /// <summary>Black and white 1-bit palettes decode to <c>Mono1</c>, gray ones to <c>Gray8</c>, others to <c>Rgb24</c>.</summary>
+    private static PixelFormat ChoosePaletteFormat(Header header, RgbaColor[] palette)
+    {
+        if (header.BitsPerPixel == 1 && palette.All(c => c == RgbaColor.Black || c == RgbaColor.White))
+        {
+            return PixelFormat.Mono1;
+        }
+
+        return palette.All(c => c.R == c.G && c.G == c.B) ? PixelFormat.Gray8 : PixelFormat.Rgb24;
+    }
+
+    private static PixelFormat ChooseDirectFormat(ChannelMasks masks) =>
+        masks.Alpha.Mask != 0 ? PixelFormat.Rgba32 : PixelFormat.Rgb24;
+
+    private static RasterImage DecodePalette(byte[] data, Header header, int stride, ImageDecodeLimits limits, CancellationToken cancellationToken)
+    {
+        RgbaColor[] palette = ReadPalette(data, header);
+        PixelFormat format = ChoosePaletteFormat(header, palette);
         RasterImage image = CreateImage(header, format, limits);
         int bits = header.BitsPerPixel;
         int mask = (1 << bits) - 1;
         for (int y = 0; y < header.Height; y++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             ReadOnlySpan<byte> source = SourceRow(data, header, stride, y);
             Span<byte> target = image.GetRowSpan(y);
             for (int x = 0; x < header.Width; x++)
@@ -136,16 +186,17 @@ internal static class BmpDecoder
         return palette;
     }
 
-    private static RasterImage DecodeDirect(byte[] data, Header header, int stride, ImageDecodeLimits limits)
+    private static RasterImage DecodeDirect(byte[] data, Header header, int stride, ImageDecodeLimits limits, CancellationToken cancellationToken)
     {
         ChannelMasks masks = ReadMasks(data, header);
         bool hasAlpha = masks.Alpha.Mask != 0;
-        RasterImage image = CreateImage(header, hasAlpha ? PixelFormat.Rgba32 : PixelFormat.Rgb24, limits);
+        RasterImage image = CreateImage(header, ChooseDirectFormat(masks), limits);
         int bytesPerPixel = header.BitsPerPixel / 8;
         int outputBytes = hasAlpha ? 4 : 3;
 
         for (int y = 0; y < header.Height; y++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             ReadOnlySpan<byte> source = SourceRow(data, header, stride, y);
             Span<byte> target = image.GetRowSpan(y);
             for (int x = 0; x < header.Width; x++)
@@ -291,12 +342,12 @@ internal static class BmpDecoder
                 throw new ImageCodecException($"BMP: unsupported DIB header size {size}");
             }
 
-            if (FileHeaderSize + (long)size > data.Length || (size == CoreHeaderSize && data.Length < FileHeaderSize + CoreHeaderSize))
+            if (FileHeaderSize + (long)size > data.Length)
             {
                 throw new ImageCodecException("BMP: the DIB header is truncated");
             }
 
-            long width;
+            int width;
             long height;
             int bitsPerPixel;
             int planes;
@@ -364,7 +415,7 @@ internal static class BmpDecoder
             return new Header
             {
                 Size = size,
-                Width = (int)Math.Clamp(width, int.MinValue, int.MaxValue),
+                Width = width,
                 Height = (int)Math.Clamp(Math.Abs(height), 0, int.MaxValue),
                 TopDown = height < 0,
                 BitsPerPixel = bitsPerPixel,

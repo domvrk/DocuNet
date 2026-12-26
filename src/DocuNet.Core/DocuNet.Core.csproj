@@ -12,6 +12,7 @@
     <InternalsVisibleTo Include="DocuNet.Imaging" />
     <InternalsVisibleTo Include="DocuNet.Pdf" />
     <InternalsVisibleTo Include="DocuNet.Core.Tests" />
+    <InternalsVisibleTo Include="DocuNet.Pdf.Tests" />
   </ItemGroup>
 
 </Project>

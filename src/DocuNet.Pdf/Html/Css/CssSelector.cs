@@ -63,6 +63,8 @@ internal sealed class CssCompound
 
     public bool LastChild { get; set; }
 
+    public bool OnlyChild { get; set; }
+
     public bool Root { get; set; }
 
     public bool Link { get; set; }
@@ -72,14 +74,14 @@ internal sealed class CssCompound
     /// <summary>True when the compound was written with <c>*</c>.</summary>
     public bool Universal { get; set; }
 
-    public bool IsEmpty => !Universal && Tag is null && Ids.Count == 0 && Classes.Count == 0 && Attributes.Count == 0 && !FirstChild && !LastChild && !Root && !Link && !Empty;
+    public bool IsEmpty => !Universal && Tag is null && Ids.Count == 0 && Classes.Count == 0 && Attributes.Count == 0 && !FirstChild && !LastChild && !OnlyChild && !Root && !Link && !Empty;
+
+    public int PseudoCount { get; set; }
 
     public int Specificity =>
         (Math.Min(Ids.Count, 255) << 16)
         + (Math.Min(Classes.Count + Attributes.Count + PseudoCount, 255) << 8)
         + (Tag is null ? 0 : 1);
-
-    private int PseudoCount => (FirstChild ? 1 : 0) + (LastChild ? 1 : 0) + (Root ? 1 : 0) + (Link ? 1 : 0) + (Empty ? 1 : 0);
 
     /// <summary>
     /// Whether the compound matches <paramref name="element"/>. Class and attribute tests are charged to
@@ -106,7 +108,7 @@ internal sealed class CssCompound
             string[] classes = element.Classes;
             foreach (string name in Classes)
             {
-                budget?.ChargeCss(1 + classes.Length); // a linear search of the element's class list
+                budget?.ChargeCss(ClassTestWork(element));
                 if (Array.IndexOf(classes, name) < 0)
                 {
                     return false;
@@ -125,14 +127,20 @@ internal sealed class CssCompound
         return MatchesPseudoClasses(element);
     }
 
+    /// <summary>True for a lone tag, id or class, or <c>*</c>.</summary>
+    public bool IsSingleName => Ids.Count + Classes.Count + (Tag is null ? 0 : 1) <= 1 && Attributes.Count == 0 && PseudoCount == 0;
+
+    /// <summary>The CSS work of testing one class on <paramref name="element"/>: a linear search of its class list.</summary>
+    public static int ClassTestWork(HtmlElement element) => 1 + element.Classes.Length;
+
     private bool MatchesPseudoClasses(HtmlElement element)
     {
-        if (FirstChild && (element.Parent is null || element.PreviousElementSibling is not null))
+        if ((FirstChild || OnlyChild) && (element.Parent is null || element.PreviousElementSibling is not null))
         {
             return false;
         }
 
-        if (LastChild && (element.Parent is null || element.NextElementSibling is not null))
+        if ((LastChild || OnlyChild) && (element.Parent is null || element.NextElementSibling is not null))
         {
             return false;
         }
@@ -152,6 +160,13 @@ internal sealed class CssCompound
 }
 
 /// <summary>
+/// The outcome of a walk over earlier siblings for a <c>~</c>: those from <see cref="First"/> back to, but not including,
+/// <see cref="Next"/> do not match, and finding that out takes <see cref="Steps"/> matching steps. <see cref="Next"/> is
+/// null when no siblings are left.
+/// </summary>
+internal readonly record struct SiblingWalk(HtmlElement? First, int Steps, HtmlElement? Next);
+
+/// <summary>
 /// A complex selector stored right to left: <see cref="Compounds"/>[0] is the subject and
 /// <see cref="Combinators"/>[i] relates compound i to compound i + 1 (to its left in the source).
 /// </summary>
@@ -162,6 +177,9 @@ internal sealed class CssSelector
 
     /// <summary>Bounds the backtracking work of one match so adversarial selectors cannot be exponential.</summary>
     private const int MatchBudget = 4096;
+
+    /// <summary>How many siblings a <c>~</c> tests before it looks up the last walk; short lists never need the lookup.</summary>
+    private const int NearSiblings = 16;
 
     public CssSelector(List<CssCompound> compounds, List<CssCombinator> combinators)
     {
@@ -178,18 +196,12 @@ internal sealed class CssSelector
 
     public CssCompound Subject => Compounds[0];
 
-    public bool Matches(HtmlElement element)
-    {
-        int budget = MatchBudget;
-        return MatchFrom(0, element, ref budget);
-    }
-
     /// <summary>
     /// Whether the selector matches <paramref name="element"/>; each matching step (and the class and attribute tests
     /// within it) is charged to <paramref name="cssBudget"/> as it is taken.
     /// </summary>
     /// <exception cref="HtmlToPdfException">The CSS work exceeds <see cref="HtmlToPdfOptions.MaxCssWork"/>.</exception>
-    public bool Matches(HtmlElement element, HtmlConversionBudget cssBudget)
+    public bool Matches(HtmlElement element, HtmlConversionBudget? cssBudget = null)
     {
         int budget = MatchBudget;
         return MatchFrom(0, element, ref budget, cssBudget);
@@ -220,15 +232,7 @@ internal sealed class CssSelector
             case CssCombinator.Adjacent:
                 return element.PreviousElementSibling is { } previous && MatchFrom(index + 1, previous, ref budget, cssBudget);
             case CssCombinator.Sibling:
-                for (HtmlElement? sibling = element.PreviousElementSibling; sibling is not null && budget > 0; sibling = sibling.PreviousElementSibling)
-                {
-                    if (MatchFrom(index + 1, sibling, ref budget, cssBudget))
-                    {
-                        return true;
-                    }
-                }
-
-                return false;
+                return MatchEarlierSibling(index, element, ref budget, cssBudget);
             default:
                 for (HtmlElement? ancestor = element.Parent; ancestor is not null && budget > 0; ancestor = ancestor.Parent)
                 {
@@ -240,6 +244,67 @@ internal sealed class CssSelector
 
                 return false;
         }
+    }
+
+    /// <summary>Whether some earlier sibling of <paramref name="element"/>, nearest first, matches from compound <paramref name="index"/> + 1 on.</summary>
+    private bool MatchEarlierSibling(int index, HtmlElement element, ref int budget, HtmlConversionBudget? cssBudget)
+    {
+        HtmlElement? sibling = element.PreviousElementSibling;
+        int tested = 0;
+        while (sibling is not null && budget > 0)
+        {
+            if (tested++ == NearSiblings && cssBudget is not null)
+            {
+                return MatchFarSibling(index, sibling, ref budget, cssBudget);
+            }
+
+            if (MatchFrom(index + 1, sibling, ref budget, cssBudget))
+            {
+                return true;
+            }
+
+            sibling = sibling.PreviousElementSibling;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Continues <see cref="MatchEarlierSibling"/> at <paramref name="first"/>. Once the walk meets the siblings that the
+    /// last such walk found not to match, it skips them: it takes the steps they cost from <paramref name="budget"/>, so
+    /// the result is that of the full walk, but only the steps really taken are charged to <paramref name="cssBudget"/>.
+    /// </summary>
+    private bool MatchFarSibling(int index, HtmlElement first, ref int budget, HtmlConversionBudget cssBudget)
+    {
+        cssBudget.SiblingWalks.TryGetValue((this, index), out SiblingWalk known);
+        HtmlElement? sibling = first;
+        int steps = 0;
+        bool matches = false;
+        while (sibling is not null && budget > 0)
+        {
+            if (ReferenceEquals(sibling, known.First))
+            {
+                steps += known.Steps;
+                budget -= known.Steps;
+                sibling = known.Next;
+                known = default;
+                continue;
+            }
+
+            int before = budget;
+            matches = MatchFrom(index + 1, sibling, ref budget, cssBudget);
+            if (matches || budget <= 0)
+            {
+                break; // Without budget left the test may have been cut short, so it does not show that the sibling fails.
+            }
+
+            steps += before - budget;
+            sibling = sibling.PreviousElementSibling;
+        }
+
+        // No match has more than MatchBudget steps to spend, so a larger count need not be kept.
+        cssBudget.SiblingWalks[(this, index)] = new SiblingWalk(first, Math.Min(steps, MatchBudget), sibling);
+        return matches;
     }
 
     /// <summary>Parses a comma-separated selector list; null if any selector is invalid or unsupported (the rule is dropped, as in CSS).</summary>
@@ -359,11 +424,6 @@ internal sealed class CssSelector
             }
         }
 
-        if (combinators.Count != compounds.Count - 1)
-        {
-            return null;
-        }
-
         compounds.Reverse();
         combinators.Reverse();
         return new CssSelector(compounds, combinators);
@@ -452,31 +512,33 @@ internal sealed class CssSelector
             {
                 case "first-child":
                     compound.FirstChild = true;
-                    return true;
+                    break;
                 case "last-child":
                     compound.LastChild = true;
-                    return true;
+                    break;
                 case "only-child":
-                    compound.FirstChild = true;
-                    compound.LastChild = true;
-                    return true;
+                    compound.OnlyChild = true;
+                    break;
                 case "root":
                     compound.Root = true;
-                    return true;
+                    break;
                 case "link" or "any-link":
                     compound.Link = true;
-                    return true;
+                    break;
                 case "empty":
                     compound.Empty = true;
-                    return true;
+                    break;
                 default:
                     return false;
             }
+
+            compound.PseudoCount++;
+            return true;
         }
 
         private bool ReadAttribute(CssCompound compound)
         {
-            int close = text.IndexOf(']', _position);
+            int close = FindAttributeClose();
             if (close < 0)
             {
                 return false;
@@ -526,11 +588,72 @@ internal sealed class CssSelector
 
             if (value.Length >= 2 && (value[0] is '"' or '\'') && value[^1] == value[0])
             {
-                value = value[1..^1];
+                value = UnescapeQuotedValue(value[1..^1]);
             }
 
             compound.Attributes.Add(new CssAttributeSelector(name, op, value, ignoreCase));
             return name.Length > 0;
+        }
+
+        private static string UnescapeQuotedValue(string raw)
+        {
+            if (!raw.Contains('\\'))
+            {
+                return raw;
+            }
+
+            var sb = new System.Text.StringBuilder(raw.Length);
+            int i = 0;
+            while (i < raw.Length)
+            {
+                if (raw[i] == '\\' && i + 1 < raw.Length)
+                {
+                    sb.Append(raw[i + 1]);
+                    i += 2;
+                }
+                else
+                {
+                    sb.Append(raw[i]);
+                    i++;
+                }
+            }
+
+            return sb.ToString();
+        }
+
+        private int FindAttributeClose()
+        {
+            char quote = '\0';
+            int i = _position + 1;
+            while (i < text.Length)
+            {
+                char c = text[i];
+                if (quote != '\0')
+                {
+                    if (c == '\\')
+                    {
+                        i += 2;
+                        continue;
+                    }
+
+                    if (c == quote)
+                    {
+                        quote = '\0';
+                    }
+                }
+                else if (c is '"' or '\'')
+                {
+                    quote = c;
+                }
+                else if (c == ']')
+                {
+                    return i;
+                }
+
+                i++;
+            }
+
+            return -1;
         }
 
         private string ReadIdentifier()

@@ -11,41 +11,72 @@ using static DocuNet.Pdf.Tests.PdfImageTestHelpers;
 namespace DocuNet.Pdf.Tests;
 
 /// <summary>
-/// The in-memory open paths enforce an input limit, encrypted files are rejected clearly in every mode, the PDF codec
+/// Every way to open a PDF enforces the input limit, encrypted files are rejected clearly in every mode, the PDF codec
 /// honours its configured JPEG quality, and the renderer's probe pass still finds full-page images.
 /// </summary>
 public sealed class PdfOpenLimitsAndEncryptionTests
 {
     private static readonly byte[] Fixture = File.ReadAllBytes(TestHelpers.FixturePath("07-xref-stream-pdf15.pdf"));
+    private static readonly byte[] CorruptFixture = File.ReadAllBytes(
+        Path.Combine(Path.GetDirectoryName(TestHelpers.FixturePath("07-xref-stream-pdf15.pdf"))!, "..", "pdfs-corrupt", "corrupt-02-garbage-prefix-and-suffix.pdf"));
 
     // ---- MaxInputBytes on Open(Stream) / OpenFile -----------------------------------------------------------------
 
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void Open_Stream_Enforces_MaxInputBytes(bool seekable)
+    private static readonly string[] EntryPoints =
+    [
+        "PdfDocument.Open",
+        "PdfDocument.Open, strict",
+        "PdfDocument.Open, lenient",
+        "PdfDocument.OpenStreaming",
+        "PdfDocument.OpenStreamingAsync",
+        "PdfCodec.Decode",
+        "PdfCodec.Decode, lenient",
+        "PdfCodec.DecodeAsync",
+        "PdfCodec.Identify",
+        "PdfCodec.IdentifyAsync",
+        "CodecRegistry.Decode",
+        "CodecRegistry.DecodeAsync",
+        "PdfMerger.Merge",
+        "PdfMerger.MergeAsync",
+    ];
+
+    public static TheoryData<string, bool> EntryPointsAndStreams()
     {
-        long exact = Fixture.Length;
-
-        using (PdfDocument ok = PdfDocument.Open(Input(seekable, out _), maxInputBytes: exact))
+        var data = new TheoryData<string, bool>();
+        foreach (string entryPoint in EntryPoints)
         {
-            Assert.True(ok.PageCount > 0);
+            data.Add(entryPoint, true);
+            data.Add(entryPoint, false);
         }
 
-        using (PdfDocument ok = PdfDocument.Open(Input(seekable, out _), PdfOpenOptions.LenientMode, exact))
+        return data;
+    }
+
+    /// <summary>
+    /// Every way to read a PDF from a stream accepts an input of exactly the limit, and rejects a longer one without
+    /// reading much: nothing of a seekable input, at most one byte past the limit of any other.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(EntryPointsAndStreams))]
+    public async Task Every_Stream_Entry_Point_Enforces_MaxInputBytes(string entryPoint, bool seekable)
+    {
+        byte[] sample = entryPoint.EndsWith(", lenient", StringComparison.Ordinal) ? CorruptFixture : Fixture;
+        Assert.Equal(1, await CountPages(entryPoint, Input(entryPoint, sample, seekable), sample.Length));
+
+        byte[] oversized = new byte[300_000];
+        "%PDF-1.4\n"u8.CopyTo(oversized);
+        foreach ((byte[] data, long limit) in new[] { (sample, sample.Length - 1L), (sample, 100L), (oversized, 1_000L) })
         {
-            Assert.True(ok.PageCount > 0);
+            Stream input = Input(entryPoint, data, seekable);
+            ImageCodecException ex = await Assert.ThrowsAsync<ImageCodecException>(() => CountPages(entryPoint, input, limit));
+            Assert.True(ex.IsLimitExceeded);
+
+            // The registry also reads up to 1 KiB to detect the format before it picks the codec that has the limit.
+            long sniffed = entryPoint.StartsWith("CodecRegistry", StringComparison.Ordinal) ? 1024 : 0;
+            long allowed = Math.Max(seekable ? 0 : limit + 1, sniffed);
+            long read = input is AsyncOnlyStream asyncOnly ? asyncOnly.Transferred : ((CountingStream)input).BytesRead;
+            Assert.True(read <= allowed, $"read {read} bytes for a {limit} byte limit");
         }
-
-        Stream input = Input(seekable, out CountingStream counting);
-        ImageCodecException ex = Assert.Throws<ImageCodecException>(() => PdfDocument.Open(input, maxInputBytes: exact - 1));
-        Assert.True(ex.IsLimitExceeded);
-        AssertBoundedRead(seekable, counting, exact - 1);
-
-        input = Input(seekable, out counting);
-        ex = Assert.Throws<ImageCodecException>(() => PdfDocument.Open(input, PdfOpenOptions.Strict, exact - 1));
-        Assert.True(ex.IsLimitExceeded);
-        AssertBoundedRead(seekable, counting, exact - 1);
     }
 
     [Fact]
@@ -277,21 +308,92 @@ public sealed class PdfOpenLimitsAndEncryptionTests
         return output.ToArray();
     }
 
-    private static Stream Input(bool seekable, out CountingStream counting)
+    private static bool IsAsync(string entryPoint) => entryPoint.EndsWith("Async", StringComparison.Ordinal);
+
+    /// <summary>An input that counts the bytes read; the asynchronous entry points get one that refuses synchronous reads.</summary>
+    private static Stream Input(string entryPoint, byte[] data, bool seekable) => (IsAsync(entryPoint), seekable) switch
     {
-        counting = new CountingStream(Fixture, seekable);
-        return counting;
+        (false, _) => new CountingStream(data, seekable),
+        (true, true) => AsyncOnlyStream.ForSeekableReading(data),
+        (true, false) => AsyncOnlyStream.ForReading(data),
+    };
+
+    private static async Task<int> CountPages(string entryPoint, Stream input, long limit)
+    {
+        var limits = new ImageDecodeLimits { MaxInputBytes = limit };
+        var merge = new PdfMergeOptions { MaxInputBytes = limit };
+        switch (entryPoint)
+        {
+            case "PdfDocument.OpenStreamingAsync":
+            {
+                using PdfDocument document = await PdfDocument.OpenStreamingAsync(input, maxInputBytes: limit);
+                return document.PageCount;
+            }
+
+            case "PdfCodec.DecodeAsync":
+            {
+                using Document document = await new PdfCodec(limits).DecodeAsync(input);
+                return document.PageCount;
+            }
+
+            case "PdfCodec.IdentifyAsync":
+                return (await new PdfCodec(limits).IdentifyAsync(input)).PageCount;
+            case "CodecRegistry.DecodeAsync":
+            {
+                using Document document = await new CodecRegistry().RegisterPdfCodec(limits).DecodeAsync(input);
+                return document.PageCount;
+            }
+
+            case "PdfMerger.MergeAsync":
+            {
+                await using AsyncOnlyStream output = AsyncOnlyStream.ForWriting();
+                await PdfMerger.MergeAsync([input], output, merge);
+                return PdfDocument.Open(output.ToArray()).PageCount;
+            }
+
+            default:
+                return CountPagesSynchronously(entryPoint, input, limits, merge);
+        }
     }
 
-    private static void AssertBoundedRead(bool seekable, CountingStream counting, long limit)
+    private static int CountPagesSynchronously(string entryPoint, Stream input, ImageDecodeLimits limits, PdfMergeOptions merge)
     {
-        if (seekable)
+        long limit = limits.MaxInputBytes;
+        switch (entryPoint)
         {
-            Assert.Equal(0, counting.BytesRead); // rejected from its length, before anything is read
+            case "PdfDocument.Open":
+                return Count(PdfDocument.Open(input, maxInputBytes: limit));
+            case "PdfDocument.Open, strict":
+                return Count(PdfDocument.Open(input, PdfOpenOptions.Strict, limit));
+            case "PdfDocument.Open, lenient":
+                return Count(PdfDocument.Open(input, PdfOpenOptions.LenientMode, limit));
+            case "PdfDocument.OpenStreaming":
+                return Count(PdfDocument.OpenStreaming(input, maxInputBytes: limit));
+            case "PdfCodec.Decode":
+                return Count(new PdfCodec(limits).Decode(input));
+            case "PdfCodec.Decode, lenient":
+                return Count(new PdfCodec(lenient: true, limits).Decode(input));
+            case "PdfCodec.Identify":
+                return new PdfCodec(limits).Identify(input).PageCount;
+            case "CodecRegistry.Decode":
+                return Count(new CodecRegistry().RegisterPdfCodec(limits).Decode(input));
+            case "PdfMerger.Merge":
+            {
+                using var output = new MemoryStream();
+                PdfMerger.Merge([input], output, merge);
+                return Count(PdfDocument.Open(output.ToArray()));
+            }
+
+            default:
+                throw new ArgumentOutOfRangeException(nameof(entryPoint), entryPoint, "Unknown entry point.");
         }
-        else
+
+        static int Count(IDisposable document)
         {
-            Assert.True(counting.BytesRead <= limit + 1, $"read {counting.BytesRead} bytes for a {limit} byte limit");
+            using (document)
+            {
+                return document is PdfDocument pdf ? pdf.PageCount : ((Document)document).PageCount;
+            }
         }
     }
 

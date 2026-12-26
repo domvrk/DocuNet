@@ -118,19 +118,26 @@ internal sealed class StyleResolver
     };
 
     private readonly CssStyleSheet _author = new();
-    private readonly HtmlToPdfOptions _options;
+
+    /// <summary>
+    /// The initial values, with the options' font, size, color and line height as they were on construction. The options
+    /// are mutable (an <see cref="HtmlToPdfOptions.ImageResolver"/> can change them midway), so they are not read again:
+    /// all styles of one resolver use the same defaults.
+    /// </summary>
     private readonly ComputedStyle _initial;
+
     private readonly List<CssRule> _matches = [];
     private readonly List<Entry> _entries = [];
     private readonly HashSet<string> _applied = new(StringComparer.Ordinal);
     private readonly Dictionary<IReadOnlyList<CssDeclaration>, CssRule> _ruleBlocks = new(ReferenceEqualityComparer.Instance);
     private readonly HtmlConversionBudget _budget;
+    private readonly RuleMatcher _userAgentMatcher = new(UserAgentSheet.Value);
+    private readonly RuleMatcher _authorMatcher;
     private double _rootFontSize;
 
     /// <exception cref="HtmlToPdfException">The style sheets exceed <see cref="HtmlToPdfOptions.MaxCssWork"/>.</exception>
     public StyleResolver(HtmlDocument document, HtmlToPdfOptions options, HtmlConversionBudget? budget = null)
     {
-        _options = options;
         _budget = budget ?? new HtmlConversionBudget(options);
         int order = 0;
         foreach (string css in document.StyleSheets)
@@ -138,8 +145,9 @@ internal sealed class StyleResolver
             CssParser.ParseStyleSheet(css, _author, ref order, _budget);
         }
 
-        _rootFontSize = options.DefaultFontSize;
+        _authorMatcher = new RuleMatcher(_author);
         _initial = CreateInitial(options);
+        _rootFontSize = _initial.FontSize;
         RootParent = _initial.Clone();
         RootParent.Display = DisplayKind.Block;
     }
@@ -162,6 +170,11 @@ internal sealed class StyleResolver
         // font-size first: em lengths of every other property depend on it; then color, which currentColor in
         // background-color and the border colors refers to.
         ApplyFirst(style, parent, FontSizeProperty);
+        if (element.Parent is null)
+        {
+            _rootFontSize = style.FontSize;
+        }
+
         ApplyFirst(style, parent, ColorProperty);
         for (int i = _entries.Count - 1; i >= 0; i--)
         {
@@ -175,11 +188,6 @@ internal sealed class StyleResolver
         // Text decorations propagate to descendants and cannot be removed by them.
         style.Underline |= parent.Underline;
         style.LineThrough |= parent.LineThrough;
-        if (element.Parent is null)
-        {
-            _rootFontSize = style.FontSize;
-        }
-
         return style;
     }
 
@@ -210,10 +218,10 @@ internal sealed class StyleResolver
     {
         _entries.Clear();
         _matches.Clear();
-        UserAgentSheet.Value.CollectMatches(element, _matches, _budget);
+        _userAgentMatcher.CollectMatches(element, _matches, _budget);
         AddRuleEntries(TierUserAgent, TierUserAgent);
         _matches.Clear();
-        _author.CollectMatches(element, _matches, _budget);
+        _authorMatcher.CollectMatches(element, _matches, _budget);
         AddRuleEntries(TierAuthor, TierAuthorImportant);
 
         AddEntries(PresentationalHints.Collect(element), TierHints, TierHints, specificity: 0, order: 0);
@@ -285,11 +293,12 @@ internal sealed class StyleResolver
         switch (value)
         {
             case Inherit:
-                return CopyProperty(name, parent, style);
+                return CopyProperty(name, parent, style, inherit: true);
             case Initial:
-                return CopyProperty(name, _initial, style);
+                return CopyProperty(name, _initial, style, inherit: false);
             case Unset:
-                return CopyProperty(name, InheritedProperties.Contains(name) ? parent : _initial, style);
+                bool inherited = InheritedProperties.Contains(name);
+                return CopyProperty(name, inherited ? parent : _initial, style, inherited);
         }
 
         return name switch
@@ -361,8 +370,7 @@ internal sealed class StyleResolver
 
                 return width is not null;
             case "style":
-                style.BorderVisible = style.BorderVisible.With(side, value is not (None or "hidden"));
-                return true;
+                return ApplyKeyword(value, ParseBorderStyle, visible => style.BorderVisible = style.BorderVisible.With(side, visible));
             case "color":
                 if (value == "currentcolor")
                 {
@@ -385,7 +393,14 @@ internal sealed class StyleResolver
         _ => null,
     };
 
-    private static double? ParseBorderWidth(ComputedStyle style, string value)
+    private static bool? ParseBorderStyle(string value) => value switch
+    {
+        None or "hidden" => false,
+        "dotted" or "dashed" or "solid" or "double" or "groove" or "ridge" or "inset" or "outset" => true,
+        _ => null,
+    };
+
+    private double? ParseBorderWidth(ComputedStyle style, string value)
     {
         switch (value)
         {
@@ -397,7 +412,7 @@ internal sealed class StyleResolver
                 return 3.75;
         }
 
-        return CssValues.TryParseLength(value, style.FontSize, style.FontSize, out CssLength length)
+        return CssValues.TryParseLength(value, style.FontSize, _rootFontSize, out CssLength length)
             && length.Kind == CssLengthKind.Points && length.Value >= 0
             ? length.Value
             : null;
@@ -503,7 +518,7 @@ internal sealed class StyleResolver
 
     private bool ApplyFontSize(ComputedStyle style, ComputedStyle parent, string value)
     {
-        double medium = _options.DefaultFontSize;
+        double medium = _initial.FontSize;
         double? size = value switch
         {
             "xx-small" => medium * 3 / 5,
@@ -557,7 +572,7 @@ internal sealed class StyleResolver
     {
         if (value == Normal)
         {
-            style.LineHeightMultiplier = _options.DefaultLineHeight;
+            style.LineHeightMultiplier = _initial.LineHeightMultiplier;
             return true;
         }
 
@@ -635,6 +650,13 @@ internal sealed class StyleResolver
             return false;
         }
 
+        if (tokens.Count == 2
+            && (!CssValues.TryParseLength(tokens[1], style.FontSize, _rootFontSize, out CssLength vertical)
+                || vertical.Kind != CssLengthKind.Points || vertical.Value < 0))
+        {
+            return false;
+        }
+
         style.BorderSpacing = length.Value;
         return true;
     }
@@ -691,7 +713,7 @@ internal sealed class StyleResolver
     };
 
     /// <summary>Copies the computed value of <paramref name="name"/> (for <c>inherit</c>, <c>initial</c> and <c>unset</c>).</summary>
-    private static bool CopyProperty(string name, ComputedStyle from, ComputedStyle to)
+    private static bool CopyProperty(string name, ComputedStyle from, ComputedStyle to, bool inherit)
     {
         switch (name)
         {
@@ -729,13 +751,13 @@ internal sealed class StyleResolver
             case "border-collapse": to.BorderCollapse = from.BorderCollapse; break;
             case "border-spacing": to.BorderSpacing = from.BorderSpacing; break;
             case "box-sizing": to.BorderBox = from.BorderBox; break;
-            default: return CopyBoxProperty(name, from, to);
+            default: return CopyBoxProperty(name, from, to, inherit);
         }
 
         return true;
     }
 
-    private static bool CopyBoxProperty(string name, ComputedStyle from, ComputedStyle to)
+    private static bool CopyBoxProperty(string name, ComputedStyle from, ComputedStyle to, bool inherit)
     {
         string[] parts = name.Split('-');
         if (parts.Length < 2 || SideIndex(parts[1]) is not { } side)
@@ -752,8 +774,29 @@ internal sealed class StyleResolver
                 to.Padding = to.Padding.With(side, from.Padding[side]);
                 return true;
             case "border" when parts.Length == 3:
-                to.DeclaredBorderWidth = to.DeclaredBorderWidth.With(side, from.DeclaredBorderWidth[side]);
+                return CopyBorderProperty(parts[2], side, from, to, inherit);
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>
+    /// Copies only the named longhand of one border side: <c>border-color: inherit</c> must not touch the width and style
+    /// declared next to it. An undeclared color stays <c>currentcolor</c>, resolved against the element's own color.
+    /// <c>border-width: inherit</c> takes the parent's computed width, which is 0 when its style is <c>none</c> or
+    /// <c>hidden</c>; the initial width is <c>medium</c>, whatever the (initial) style.
+    /// </summary>
+    private static bool CopyBorderProperty(string property, int side, ComputedStyle from, ComputedStyle to, bool inherit)
+    {
+        switch (property)
+        {
+            case "width":
+                to.DeclaredBorderWidth = to.DeclaredBorderWidth.With(side, inherit ? from.BorderWidth(side) : from.DeclaredBorderWidth[side]);
+                return true;
+            case "style":
                 to.BorderVisible = to.BorderVisible.With(side, from.BorderVisible[side]);
+                return true;
+            case ColorProperty:
                 to.BorderColorDeclared = to.BorderColorDeclared.With(side, from.BorderColorDeclared[side]);
                 return true;
             default:

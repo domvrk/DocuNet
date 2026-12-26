@@ -1,3 +1,4 @@
+using DocuNet.Core.Documents;
 using DocuNet.Core.Internal;
 
 namespace DocuNet.Core.Imaging;
@@ -126,24 +127,28 @@ public sealed partial class RasterImage
         _pixels = pixelBuffer;
     }
 
+    /// <summary>For a caller that drops this image, and that shares its buffer with nothing else: see <see cref="PageBuffers.Release"/>.</summary>
+    internal void ReleaseBuffer() => PageBuffers.Release(_pixels);
+
     /// <summary>
     /// Returns an image with this image's pixels and a different resolution, without copying: the result shares this
     /// image's buffer. For callers that own a freshly decoded image and discard it afterwards.
     /// </summary>
     internal RasterImage WithResolutionSharingBuffer(double dpiX, double dpiY) =>
-        new(Width, Height, Format, _pixels, dpiX, dpiY) { IccProfileData = IccProfileData };
+        new(Width, Height, Format, _pixels, dpiX, dpiY) { IccProfileData = IccProfileData, ExifProfileData = ExifProfileData, XmpProfileData = XmpProfileData };
 
     /// <summary>
     /// Returns a copy of this image (pixels included) that carries <paramref name="iccProfile"/> as its ICC profile.
     /// The bytes are copied, so later changes to the caller's buffer do not affect the image. An empty span returns a
     /// copy without a profile. The profile is stored as given: callers should only attach a profile whose color space
-    /// matches the pixel format (RGB for <c>Rgb24</c>/<c>Rgba32</c>, gray for <c>Gray8</c>/<c>Mono1</c>).
+    /// matches the pixel format (RGB for <c>Rgb24</c>/<c>Rgba32</c>/<c>Bgr24</c>/<c>Bgra32</c>/<c>Rgb48</c>/<c>Rgba64</c>,
+    /// gray for <c>Gray8</c>/<c>Mono1</c>/<c>GrayAlpha16</c>/<c>Gray16</c>; see <see cref="PixelFormatExtensions.IsGrayFamily"/>).
     /// </summary>
     public RasterImage WithIccProfile(ReadOnlySpan<byte> iccProfile) =>
-        new(Width, Height, Format, CopyPixels(), DpiX, DpiY) { IccProfileData = iccProfile.IsEmpty ? null : iccProfile.ToArray() };
+        CopyWithMetadata(iccProfile.IsEmpty ? null : iccProfile.ToArray(), ExifProfileData, XmpProfileData);
 
-    /// <summary>Returns a copy of this image (pixels included) without an ICC profile.</summary>
-    public RasterImage WithoutIccProfile() => new(Width, Height, Format, CopyPixels(), DpiX, DpiY);
+    /// <summary>Returns a copy of this image (pixels included) without an ICC profile; the EXIF and XMP profiles are kept.</summary>
+    public RasterImage WithoutIccProfile() => CopyWithMetadata(icc: null, ExifProfileData, XmpProfileData);
 
     /// <summary>
     /// Returns an image sharing this image's pixel buffer that carries <paramref name="iccProfile"/>, taking ownership
@@ -151,7 +156,12 @@ public sealed partial class RasterImage
     /// own a freshly decoded image.
     /// </summary>
     internal RasterImage WithIccProfileSharingBuffer(byte[]? iccProfile) =>
-        new(Width, Height, Format, _pixels, DpiX, DpiY) { IccProfileData = iccProfile is { Length: > 0 } ? iccProfile : null };
+        new(Width, Height, Format, _pixels, DpiX, DpiY)
+        {
+            IccProfileData = iccProfile is { Length: > 0 } ? iccProfile : null,
+            ExifProfileData = ExifProfileData,
+            XmpProfileData = XmpProfileData,
+        };
 
     /// <summary>
     /// Returns <paramref name="target"/> carrying this image's ICC profile when the profile is valid there (same color
@@ -163,12 +173,11 @@ public sealed partial class RasterImage
             : target;
 
     /// <summary>
-    /// True when both formats belong to the same color family, RGB (<c>Rgb24</c>, <c>Rgba32</c>) or gray
-    /// (<c>Gray8</c>, <c>Mono1</c>), so that a color profile valid for one is valid for the other.
+    /// True when both formats belong to the same color family, RGB (<c>Rgb24</c>, <c>Rgba32</c>, <c>Bgr24</c>,
+    /// <c>Bgra32</c>, <c>Rgb48</c>, <c>Rgba64</c>) or gray (<c>Gray8</c>, <c>Mono1</c>, <c>GrayAlpha16</c>, <c>Gray16</c>),
+    /// so that a color profile valid for one is valid for the other.
     /// </summary>
-    internal static bool IsSameColorFamily(PixelFormat a, PixelFormat b) => IsGrayFamily(a) == IsGrayFamily(b);
-
-    private static bool IsGrayFamily(PixelFormat format) => format is PixelFormat.Gray8 or PixelFormat.Mono1;
+    internal static bool IsSameColorFamily(PixelFormat a, PixelFormat b) => a.IsGrayFamily() == b.IsGrayFamily();
 
     private byte[] CopyPixels()
     {
@@ -194,66 +203,52 @@ public sealed partial class RasterImage
     }
 
     /// <summary>Reads a single pixel at (x, y) as an <see cref="RgbaColor"/> regardless of underlying format.</summary>
+    /// <remarks>
+    /// 16-bit channels are rounded to 8 bits (<c>(v + 128) / 257</c>); use <see cref="GetPixel64"/> to read them at full
+    /// precision. Formats without alpha read as opaque.
+    /// </remarks>
     public RgbaColor GetPixel(int x, int y)
     {
         ValidateCoordinates(x, y);
-        ReadOnlySpan<byte> row = GetReadOnlyRowSpan(y);
+        return PixelAccess.Read(GetReadOnlyRowSpan(y), Format, x);
+    }
 
-        return Format switch
-        {
-            PixelFormat.Rgba32 => new RgbaColor(row[x * 4], row[(x * 4) + 1], row[(x * 4) + 2], row[(x * 4) + 3]),
-            PixelFormat.Rgb24 => new RgbaColor(row[x * 3], row[(x * 3) + 1], row[(x * 3) + 2], 255),
-            PixelFormat.Gray8 => new RgbaColor(row[x], row[x], row[x], 255),
-            PixelFormat.Mono1 => ((row[x >> 3] >> (7 - (x & 7))) & 1) != 0 ? RgbaColor.White : RgbaColor.Black,
-            _ => throw new InvalidOperationException($"Unsupported pixel format: {Format}")
-        };
+    /// <summary>
+    /// Reads a single pixel at (x, y) as a 16-bit <see cref="Rgba64Color"/> regardless of underlying format: 16-bit
+    /// formats are read exactly, 8-bit channels are widened exactly (<c>v × 257</c>).
+    /// </summary>
+    /// <param name="x">The column, from 0 to <see cref="Width"/> − 1.</param>
+    /// <param name="y">The row, from 0 to <see cref="Height"/> − 1.</param>
+    /// <returns>The pixel's color; formats without alpha read as opaque.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">The coordinates are outside the image.</exception>
+    public Rgba64Color GetPixel64(int x, int y)
+    {
+        ValidateCoordinates(x, y);
+        return PixelAccess.Read64(GetReadOnlyRowSpan(y), Format, x);
+    }
+
+    /// <summary>
+    /// Writes a single pixel at (x, y) from a 16-bit <see cref="Rgba64Color"/>: stored exactly in 16-bit formats and
+    /// rounded to the nearest 8-bit value (<c>(v + 128) / 257</c>) in 8-bit formats. Gray formats store the BT.601 luma
+    /// (<see cref="Rgba64Color.ToGray16"/>), formats without alpha drop it, and <see cref="PixelFormat.Mono1"/> stores
+    /// white when the 8-bit gray level is at least 128.
+    /// </summary>
+    /// <param name="x">The column, from 0 to <see cref="Width"/> − 1.</param>
+    /// <param name="y">The row, from 0 to <see cref="Height"/> − 1.</param>
+    /// <param name="color">The color.</param>
+    /// <exception cref="ArgumentOutOfRangeException">The coordinates are outside the image.</exception>
+    public void SetPixel64(int x, int y, Rgba64Color color)
+    {
+        ValidateCoordinates(x, y);
+        PixelAccess.Write64(GetRowSpan(y), Format, x, color);
     }
 
     /// <summary>Writes a single pixel at (x, y), converting from <see cref="RgbaColor"/> to the image's native format.</summary>
+    /// <remarks>16-bit formats store each channel widened exactly (<c>v × 257</c>).</remarks>
     public void SetPixel(int x, int y, RgbaColor color)
     {
         ValidateCoordinates(x, y);
-        Span<byte> row = GetRowSpan(y);
-
-        switch (Format)
-        {
-            case PixelFormat.Rgba32:
-            {
-                int i = x * 4;
-                row[i] = color.R;
-                row[i + 1] = color.G;
-                row[i + 2] = color.B;
-                row[i + 3] = color.A;
-                break;
-            }
-            case PixelFormat.Rgb24:
-            {
-                int i = x * 3;
-                row[i] = color.R;
-                row[i + 1] = color.G;
-                row[i + 2] = color.B;
-                break;
-            }
-            case PixelFormat.Gray8:
-                row[x] = color.ToGray8();
-                break;
-            case PixelFormat.Mono1:
-            {
-                int byteIndex = x >> 3;
-                byte mask = (byte)(1 << (7 - (x & 7)));
-                if (color.ToGray8() >= 128)
-                {
-                    row[byteIndex] |= mask;
-                }
-                else
-                {
-                    row[byteIndex] &= (byte)~mask;
-                }
-                break;
-            }
-            default:
-                throw new InvalidOperationException($"Unsupported pixel format: {Format}");
-        }
+        PixelAccess.Write(GetRowSpan(y), Format, x, color);
     }
 
     /// <summary>
@@ -261,28 +256,45 @@ public sealed partial class RasterImage
     /// Returns a fresh copy if the format already matches so callers own the returned buffer.
     /// </summary>
     /// <remarks>
-    /// The ICC profile is kept when the target stays in the same color family (<c>Rgba32</c> ↔ <c>Rgb24</c>,
-    /// <c>Gray8</c> ↔ <c>Mono1</c>) and dropped when the conversion crosses families (RGB ↔ gray), because an RGB
-    /// profile cannot describe gray pixels and vice versa. The conversion itself is not color managed.
+    /// <para>
+    /// The EXIF and XMP profiles are always kept. The ICC profile is kept when the target stays in the same color family
+    /// (RGB: <c>Rgba32</c>, <c>Rgb24</c>, <c>Bgra32</c>, <c>Bgr24</c>, <c>Rgb48</c>, <c>Rgba64</c>; gray: <c>Gray8</c>,
+    /// <c>Mono1</c>, <c>GrayAlpha16</c>, <c>Gray16</c>) and dropped when the conversion crosses families (RGB ↔ gray),
+    /// because an RGB profile cannot describe gray pixels and vice versa. The conversion itself is not color managed.
+    /// </para>
+    /// <para>
+    /// Channel precision converts exactly: 8-bit values widen to 16 bits as <c>v × 257</c> (0 → 0, 255 → 65535) and
+    /// 16-bit values narrow to the nearest 8-bit value, <c>(v + 128) / 257</c>, so 8 → 16 → 8 is lossless. BGR formats
+    /// swap the channel order. Gray targets store the BT.601 luma (<see cref="RgbaColor.ToGray8"/>, or
+    /// <see cref="Rgba64Color.ToGray16"/> when either side is 16-bit). Alpha is kept between formats that have it, is
+    /// dropped (not composited) when the target has none, and is opaque when the source has none.
+    /// <see cref="PixelFormat.Mono1"/> targets are white where the 8-bit gray level is at least
+    /// <paramref name="monoThreshold"/>.
+    /// </para>
     /// </remarks>
     public RasterImage ConvertTo(PixelFormat targetFormat, byte monoThreshold = 128)
     {
         if (Format == targetFormat)
         {
-            return new RasterImage(Width, Height, Format, CopyPixels(), DpiX, DpiY) { IccProfileData = IccProfileData };
+            return CopyImageWithZeroPadding(); // Mono1 padding bits are cleared, as for every other conversion
         }
 
         var result = new RasterImage(Width, Height, targetFormat, DpiX, DpiY)
         {
             IccProfileData = IsSameColorFamily(Format, targetFormat) ? IccProfileData : null,
+            ExifProfileData = ExifProfileData,
+            XmpProfileData = XmpProfileData,
         };
 
-        for (int y = 0; y < Height; y++)
+        ParallelRows.ForRange(Width, Height, (startY, endY) =>
         {
-            ReadOnlySpan<byte> srcRow = GetReadOnlyRowSpan(y);
-            Span<byte> dstRow = result.GetRowSpan(y);
-            ConvertScanline(srcRow, Format, dstRow, targetFormat, Width, monoThreshold);
-        }
+            for (int y = startY; y < endY; y++)
+            {
+                ReadOnlySpan<byte> srcRow = GetReadOnlyRowSpan(y);
+                Span<byte> dstRow = result.GetRowSpan(y);
+                ConvertScanline(srcRow, Format, dstRow, targetFormat, Width, monoThreshold);
+            }
+        });
 
         return result;
     }
@@ -296,44 +308,27 @@ public sealed partial class RasterImage
         byte monoThreshold)
     {
         // Fast paths for the most common pairs; fallback handles every remaining pair cleanly.
+        if (dstFormat == PixelFormat.Mono1)
+        {
+            RasterGray.ToMono1(src, srcFormat, dst, width, monoThreshold);
+            return;
+        }
+
         if (srcFormat == PixelFormat.Rgb24 && dstFormat == PixelFormat.Rgba32)
         {
-            for (int x = 0; x < width; x++)
-            {
-                int s = x * 3;
-                int d = x * 4;
-                dst[d] = src[s];
-                dst[d + 1] = src[s + 1];
-                dst[d + 2] = src[s + 2];
-                dst[d + 3] = 255;
-            }
+            RasterSimd.Rgb24ToRgba32(src, dst, width);
             return;
         }
 
         if (srcFormat == PixelFormat.Rgba32 && dstFormat == PixelFormat.Rgb24)
         {
-            for (int x = 0; x < width; x++)
-            {
-                int s = x * 4;
-                int d = x * 3;
-                dst[d] = src[s];
-                dst[d + 1] = src[s + 1];
-                dst[d + 2] = src[s + 2];
-            }
+            RasterSimd.Rgba32ToRgb24(src, dst, width);
             return;
         }
 
         if (srcFormat == PixelFormat.Gray8 && dstFormat == PixelFormat.Rgba32)
         {
-            for (int x = 0; x < width; x++)
-            {
-                byte g = src[x];
-                int d = x * 4;
-                dst[d] = g;
-                dst[d + 1] = g;
-                dst[d + 2] = g;
-                dst[d + 3] = 255;
-            }
+            RasterSimd.Gray8ToRgba32(src, dst, width);
             return;
         }
 
@@ -344,6 +339,12 @@ public sealed partial class RasterImage
                 bool isWhite = ((src[x >> 3] >> (7 - (x & 7))) & 1) != 0;
                 dst[x] = isWhite ? (byte)255 : (byte)0;
             }
+            return;
+        }
+
+        if (srcFormat.IsExtended() || dstFormat.IsExtended())
+        {
+            ConvertExtendedScanline(src, srcFormat, dst, dstFormat, width);
             return;
         }
 
@@ -375,15 +376,61 @@ public sealed partial class RasterImage
                 case PixelFormat.Gray8:
                     dst[x] = pixel.ToGray8();
                     break;
-                case PixelFormat.Mono1:
-                    if (pixel.ToGray8() >= monoThreshold)
-                    {
-                        dst[x >> 3] |= (byte)(1 << (7 - (x & 7)));
-                    }
-                    break;
                 default:
                     throw new InvalidOperationException($"Unsupported destination format: {dstFormat}");
             }
+        }
+    }
+
+    /// <summary>
+    /// Converts one scanline where either side is one of the formats added after <see cref="PixelFormat.Mono1"/>
+    /// (into a zeroed destination). Channel swaps and 8 ↔ 16-bit widening of the same layout have fast paths; the rest
+    /// go pixel by pixel through <see cref="Rgba64Color"/> when either side is 16-bit, and <see cref="RgbaColor"/> otherwise.
+    /// </summary>
+    private static void ConvertExtendedScanline(
+        ReadOnlySpan<byte> src, PixelFormat srcFormat, Span<byte> dst, PixelFormat dstFormat, int width)
+    {
+        switch ((srcFormat, dstFormat))
+        {
+            case (PixelFormat.Rgba32, PixelFormat.Bgra32):
+            case (PixelFormat.Bgra32, PixelFormat.Rgba32):
+                RasterSimd.SwapRedBlue32(src, dst, width);
+                return;
+            case (PixelFormat.Rgb24, PixelFormat.Bgr24):
+            case (PixelFormat.Bgr24, PixelFormat.Rgb24):
+                for (int i = 0; i < width * 3; i += 3)
+                {
+                    dst[i] = src[i + 2];
+                    dst[i + 1] = src[i + 1];
+                    dst[i + 2] = src[i];
+                }
+
+                return;
+            case (PixelFormat.Rgba32, PixelFormat.Rgba64):
+            case (PixelFormat.Rgb24, PixelFormat.Rgb48):
+            case (PixelFormat.Gray8, PixelFormat.Gray16):
+                RasterSimd.Widen8To16(src, dst, width * dstFormat.GetChannelCount());
+                return;
+            case (PixelFormat.Rgba64, PixelFormat.Rgba32):
+            case (PixelFormat.Rgb48, PixelFormat.Rgb24):
+            case (PixelFormat.Gray16, PixelFormat.Gray8):
+                RasterSimd.Narrow16To8(src, dst, width * dstFormat.GetChannelCount());
+                return;
+        }
+
+        if (srcFormat.Is16Bit() || dstFormat.Is16Bit())
+        {
+            for (int x = 0; x < width; x++)
+            {
+                PixelAccess.Write64(dst, dstFormat, x, PixelAccess.Read64(src, srcFormat, x));
+            }
+
+            return;
+        }
+
+        for (int x = 0; x < width; x++)
+        {
+            PixelAccess.Write(dst, dstFormat, x, PixelAccess.Read(src, srcFormat, x));
         }
     }
 
@@ -392,7 +439,10 @@ public sealed partial class RasterImage
     /// result always has a newly allocated pixel buffer (also for <see cref="RotationAngle.None"/>), so callers own it.
     /// </summary>
     /// <remarks>
-    /// The pixel format and ICC profile are kept. For <see cref="RotationAngle.Clockwise90"/> and
+    /// The pixel format and the ICC, EXIF and XMP profiles are kept, except that for a rotation other than
+    /// <see cref="RotationAngle.None"/> an EXIF <c>Orientation</c> other than <see cref="ExifOrientation.TopLeft"/> is reset
+    /// to it and any <c>tiff:Orientation</c> property is removed from the XMP packet: the stored pixels are physically reoriented, so a viewer must not apply the old orientation on top (call
+    /// <see cref="AutoOrient"/> first to rotate the image as it is displayed). For <see cref="RotationAngle.Clockwise90"/> and
     /// <see cref="RotationAngle.Clockwise270"/> the width and height swap, and so do <see cref="DpiX"/> and
     /// <see cref="DpiY"/>, so the physical size in points is rotated too. A pixel at (x, y) moves to
     /// (<c>Height - 1 - y</c>, x) for 90°, (<c>Width - 1 - x</c>, <c>Height - 1 - y</c>) for 180° and
@@ -415,9 +465,17 @@ public sealed partial class RasterImage
             swap ? DpiX : DpiY)
         {
             IccProfileData = IccProfileData,
+            ExifProfileData = angle == RotationAngle.None ? ExifProfileData : ReorientedExifProfile(),
+            XmpProfileData = angle == RotationAngle.None ? XmpProfileData : ReorientedXmpProfile(),
         };
 
-        if (Format == PixelFormat.Mono1)
+        if (angle is RotationAngle.Clockwise90 or RotationAngle.Clockwise270)
+        {
+            // 90°: destination row dy is source column dy read bottom-up; 270°: column Width - 1 - dy read top-down.
+            bool clockwise90 = angle == RotationAngle.Clockwise90;
+            GatherColumns(result, fromRight: !clockwise90, bottomUp: clockwise90);
+        }
+        else if (Format == PixelFormat.Mono1)
         {
             RotateMono1(angle, result);
         }
@@ -429,7 +487,10 @@ public sealed partial class RasterImage
         return result;
     }
 
-    /// <summary>Rotates a whole-byte-per-pixel image into <paramref name="result"/>, one destination row at a time.</summary>
+    /// <summary>
+    /// Rotates a whole-byte-per-pixel image by <see cref="RotationAngle.None"/> or <see cref="RotationAngle.Clockwise180"/>
+    /// into <paramref name="result"/> (quarter turns go through <see cref="GatherColumns"/>).
+    /// </summary>
     private void RotateBytes(RotationAngle angle, RasterImage result, int bytesPerPixel)
     {
         ReadOnlySpan<byte> src = _pixels.AsSpan(0, Format.CalculateBufferSize(Width, Height));
@@ -439,129 +500,52 @@ public sealed partial class RasterImage
             return;
         }
 
-        int dstWidth = result.Width;
-        for (int dy = 0; dy < result.Height; dy++)
+        for (int dy = 0; dy < Height; dy++)
         {
-            // Each destination row is a straight run through the source: a column read bottom-up (90°), a row read
-            // right-to-left (180°) or a column read top-down (270°). Start at its first pixel and step per pixel.
-            (int start, int step) = angle switch
-            {
-                RotationAngle.Clockwise90 => (((Height - 1) * Stride) + (dy * bytesPerPixel), -Stride),
-                RotationAngle.Clockwise180 => (((Height - 1 - dy) * Stride) + ((Width - 1) * bytesPerPixel), -bytesPerPixel),
-                _ => ((Width - 1 - dy) * bytesPerPixel, Stride),
-            };
-
-            Span<byte> dstRow = result._pixels.AsSpan(dy * result.Stride, result.Stride);
-            int s = start;
-            switch (bytesPerPixel)
-            {
-                case 1:
-                    for (int dx = 0; dx < dstWidth; dx++, s += step)
-                    {
-                        dstRow[dx] = src[s];
-                    }
-                    break;
-                case 3:
-                    for (int d = 0; d < dstRow.Length; d += 3, s += step)
-                    {
-                        dstRow[d] = src[s];
-                        dstRow[d + 1] = src[s + 1];
-                        dstRow[d + 2] = src[s + 2];
-                    }
-                    break;
-                case 4:
-                    for (int d = 0; d < dstRow.Length; d += 4, s += step)
-                    {
-                        dstRow[d] = src[s];
-                        dstRow[d + 1] = src[s + 1];
-                        dstRow[d + 2] = src[s + 2];
-                        dstRow[d + 3] = src[s + 3];
-                    }
-                    break;
-                default:
-                    for (int d = 0; d < dstRow.Length; d += bytesPerPixel, s += step)
-                    {
-                        src.Slice(s, bytesPerPixel).CopyTo(dstRow.Slice(d, bytesPerPixel));
-                    }
-                    break;
-            }
+            // Each destination row is a source row read right-to-left.
+            MirrorByteRow(src.Slice((Height - 1 - dy) * Stride, Stride), result._pixels.AsSpan(dy * Stride, Stride), bytesPerPixel, Width);
         }
     }
 
-    /// <summary>Rotates a <see cref="PixelFormat.Mono1"/> image into <paramref name="result"/> (whose buffer is zeroed).</summary>
+    /// <summary>
+    /// Fills <paramref name="result"/>, of this image's size with width and height swapped, so that each destination
+    /// row dy is one source column: column dy, or column <c>Width - 1 - dy</c> when <paramref name="fromRight"/> is set,
+    /// read top-down, or bottom-up when <paramref name="bottomUp"/> is set. This is a 90° rotation (left, bottom-up), a
+    /// 270° rotation (right, top-down), a transpose (left, top-down) or a transverse (right, bottom-up), in one pass.
+    /// For <see cref="PixelFormat.Mono1"/> the padding bits at the end of each destination row are zero.
+    /// </summary>
+    private void GatherColumns(RasterImage result, bool fromRight, bool bottomUp) =>
+        RasterTranspose.Transpose(_pixels, result._pixels, Width, Height, Format.GetBitsPerPixel(), fromRight, bottomUp);
+
+    /// <summary>
+    /// Rotates a <see cref="PixelFormat.Mono1"/> image by <see cref="RotationAngle.None"/> or
+    /// <see cref="RotationAngle.Clockwise180"/> into <paramref name="result"/> (quarter turns go through <see cref="GatherColumns"/>).
+    /// </summary>
     private void RotateMono1(RotationAngle angle, RasterImage result)
     {
         ReadOnlySpan<byte> src = _pixels;
         Span<byte> dst = result._pixels;
-        int padBits = (Stride * 8) - Width;
-        byte lastByteMask = (byte)(0xFF << padBits);
-
         if (angle == RotationAngle.None)
         {
             src[..dst.Length].CopyTo(dst);
-            if (padBits != 0)
-            {
-                for (int y = 0; y < Height; y++)
-                {
-                    dst[((y + 1) * Stride) - 1] &= lastByteMask;
-                }
-            }
+            ZeroMono1Padding(result);
             return;
         }
 
-        if (angle == RotationAngle.Clockwise180)
+        int padBits = (Stride * 8) - Width;
+        for (int dy = 0; dy < Height; dy++)
         {
-            // Mirroring a row = reversing its bytes and the bits within each byte; that puts the source padding bits
-            // first, so the reversed row is then shifted left by the padding width (shifting zeros in at the end).
-            for (int dy = 0; dy < Height; dy++)
-            {
-                ReadOnlySpan<byte> srcRow = src.Slice((Height - 1 - dy) * Stride, Stride);
-                Span<byte> dstRow = dst.Slice(dy * Stride, Stride);
-                for (int i = 0; i < Stride; i++)
-                {
-                    int current = ReverseBits(srcRow[Stride - 1 - i]);
-                    int next = i + 1 < Stride ? ReverseBits(srcRow[Stride - 2 - i]) : 0;
-                    dstRow[i] = (byte)((current << padBits) | (next >> (8 - padBits)));
-                }
-            }
-            return;
-        }
-
-        // Quarter turns: each destination row is one source column (bottom-up for 90°, top-down for 270°), so the
-        // source bit position is fixed per row; gather 8 bits at a time into whole destination bytes.
-        int dstWidth = result.Width;
-        int dstStride = result.Stride;
-        for (int dy = 0; dy < result.Height; dy++)
-        {
-            int sx = angle == RotationAngle.Clockwise90 ? dy : Width - 1 - dy;
-            int s = angle == RotationAngle.Clockwise90 ? ((Height - 1) * Stride) + (sx >> 3) : sx >> 3;
-            int step = angle == RotationAngle.Clockwise90 ? -Stride : Stride;
-            int shift = 7 - (sx & 7);
-            Span<byte> dstRow = dst.Slice(dy * dstStride, dstStride);
-
-            int dx = 0;
-            for (int d = 0; d < dstStride; d++)
-            {
-                int count = Math.Min(8, dstWidth - dx);
-                int packed = 0;
-                for (int bit = 0; bit < count; bit++, s += step)
-                {
-                    packed |= ((src[s] >> shift) & 1) << (7 - bit);
-                }
-
-                dstRow[d] = (byte)packed;
-                dx += count;
-            }
+            MirrorMono1Row(src.Slice((Height - 1 - dy) * Stride, Stride), dst.Slice(dy * Stride, Stride), padBits);
         }
     }
 
-    /// <summary>Reverses the bit order of a byte (bit 7 becomes bit 0).</summary>
-    private static int ReverseBits(byte value)
+    /// <summary>Reverses the bit order within each byte (bit 7 becomes bit 0).</summary>
+    private static ulong ReverseBits(ulong bytes)
     {
-        int v = value;
-        v = ((v & 0xF0) >> 4) | ((v & 0x0F) << 4);
-        v = ((v & 0xCC) >> 2) | ((v & 0x33) << 2);
-        v = ((v & 0xAA) >> 1) | ((v & 0x55) << 1);
+        ulong v = bytes;
+        v = ((v & 0xF0F0F0F0F0F0F0F0) >> 4) | ((v & 0x0F0F0F0F0F0F0F0F) << 4);
+        v = ((v & 0xCCCCCCCCCCCCCCCC) >> 2) | ((v & 0x3333333333333333) << 2);
+        v = ((v & 0xAAAAAAAAAAAAAAAA) >> 1) | ((v & 0x5555555555555555) << 1);
         return v;
     }
 

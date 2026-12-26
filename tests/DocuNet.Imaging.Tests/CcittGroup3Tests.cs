@@ -442,10 +442,17 @@ public sealed class CcittGroup3Tests
         // Without required EOL codes the budget does not apply (ISO 32000-1 Table 11).
         Assert.Throws<ImageCodecException>(() => CcittGroup3.Decode(data, new byte[4], 8, 4, OneD with { EndOfLine = false, DamagedRowsBeforeError = 5 }));
 
-        // A damaged last row without a following EOL ends the data.
+        // A damaged last row without a following EOL ends the data when more rows were requested.
         Assert.Equal(
             new CcittGroup3DecodeResult(2, CcittGroup3StopReason.EndOfData, 1),
             CcittGroup3.DecodeRows(Bits(Eol + "10011" + Eol + "11011"), new byte[4], 8, 4, OneD with { DamagedRowsBeforeError = 5 }));
+
+        // When the damaged row without a trailing EOL is the final requested row, decoding stops with RowCount.
+        byte[] finalDamaged = new byte[2];
+        Assert.Equal(
+            new CcittGroup3DecodeResult(2, CcittGroup3StopReason.RowCount, 1),
+            CcittGroup3.DecodeRows(Bits(Eol + "00110101" + "000101" + Eol + "11011"), finalDamaged, 8, 2, OneD with { DamagedRowsBeforeError = 1 }));
+        Assert.Equal(new byte[] { 0x00, 0x00 }, finalDamaged);
     }
 
     [Fact]
@@ -554,11 +561,10 @@ public sealed class CcittGroup3Tests
         byte[] out1792 = new byte[stride1792 * 2];
         CcittGroup3Options opt = OneD with { EncodedByteAlign = true, EndOfLine = false };
         CcittGroup3DecodeResult res1 = CcittGroup3.DecodeRows(unframed, out1792, 1792, 2, opt);
-        Assert.Equal(2, res1.Rows);
+        Assert.Equal(new CcittGroup3DecodeResult(2, CcittGroup3StopReason.RowCount), res1);
         Assert.True(out1792.AsSpan().IndexOfAnyExcept((byte)0xFF) < 0);
 
         // Case 2: a 10-bit row (ending at bit 2 of byte 1) followed immediately by a mid-byte EOL + second row.
-        // Row 0 (width 4): white 2 (0111) + black 2 (11) -> 6 bits, or white 0 (00110101, 8 bits) + black 2 (11, 2 bits) = 10 bits.
         string row10Bits = WhiteCode(0) + "11"; // 8 + 2 = 10 bits (width 2: all black)
         string row2 = WhiteCode(2); // 4 bits (width 2: all white)
         byte[] midByteEol = Bits(Eol + row10Bits + Eol + row2);
@@ -660,14 +666,6 @@ public sealed class CcittGroup3Tests
             Assert.Equal(0x9F, output[stride]);
             Assert.True(image.ReadOnlyData.SequenceEqual(output), $"row 0 black run {row0BlackRun}: pixels differ");
         }
-
-        // Unframed byte-aligned 1792-pixel rows still decode.
-        byte[] unframed = [0x01, 0x06, 0xA0, 0x01, 0x06, 0xA0];
-        byte[] out1792 = new byte[(1792 / 8) * 2];
-        Assert.Equal(
-            new CcittGroup3DecodeResult(2, CcittGroup3StopReason.RowCount),
-            CcittGroup3.DecodeRows(unframed, out1792, 1792, 2, OneD with { EncodedByteAlign = true, EndOfLine = false }));
-        Assert.True(out1792.AsSpan().IndexOfAnyExcept((byte)0xFF) < 0);
     }
 
     [Fact]
@@ -771,7 +769,7 @@ public sealed class CcittGroup3Tests
         yield return ("first column black", (x, _) => x != 0);
     }
 
-    private static bool TextLike(int x, int y)
+    internal static bool TextLike(int x, int y)
     {
         int line = y % 12;
         int column = x % 9;

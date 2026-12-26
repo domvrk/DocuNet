@@ -9,6 +9,16 @@ namespace DocuNet.Core.Imaging;
 /// </content>
 public sealed partial class RasterImage
 {
+    /// <summary>The pixels from which <see cref="Trim"/> skips blocks (256 × 256): for less, compiling that code takes longer than it saves.</summary>
+    private const int MinTrimSkipPixels = 1 << 16;
+
+    /// <summary>
+    /// The fewest and most pixels that <see cref="Trim"/> tests one by one before it tries to skip blocks again. The number
+    /// doubles each time none can be skipped, so a noisy border costs no more than testing every pixel.
+    /// </summary>
+    private const int MinTrimRun = 16;
+    private const int MaxTrimRun = 1024;
+
     /// <summary>
     /// Returns this image resampled to exactly <paramref name="width"/> x <paramref name="height"/> pixels (the aspect
     /// ratio is not preserved; see <see cref="ResizeToFit"/> for that).
@@ -26,7 +36,7 @@ public sealed partial class RasterImage
     /// bits); the padding bits at the end of each row of the result are zero.
     /// </para>
     /// <para>
-    /// The result keeps <see cref="Format"/>, <see cref="DpiX"/>, <see cref="DpiY"/> and the ICC profile, so its
+    /// The result keeps <see cref="Format"/>, <see cref="DpiX"/>, <see cref="DpiY"/> and the ICC, EXIF and XMP profiles, so its
     /// physical size in points changes with its pixel size (use <see cref="Resample(double, double, ResizeFilter)"/>
     /// to keep the physical size, up to pixel rounding, and change the resolution instead).
     /// </para>
@@ -43,11 +53,11 @@ public sealed partial class RasterImage
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(height);
-        ThrowIfUndefined(filter, nameof(filter));
+        Guard.ThrowIfUndefined(filter, nameof(filter));
         ThrowIfBufferTooLarge(width, height, Format, nameof(width));
 
         byte[] pixels = RasterResizer.Resize(this, width, height, filter);
-        return new RasterImage(width, height, Format, pixels, DpiX, DpiY) { IccProfileData = IccProfileData };
+        return new RasterImage(width, height, Format, pixels, DpiX, DpiY) { IccProfileData = IccProfileData, ExifProfileData = ExifProfileData, XmpProfileData = XmpProfileData };
     }
 
     /// <summary>
@@ -66,7 +76,7 @@ public sealed partial class RasterImage
     public RasterImage Resize(double scale, ResizeFilter filter = ResizeFilter.Lanczos3)
     {
         Guard.ThrowIfNotFinitePositive(scale);
-        ThrowIfUndefined(filter, nameof(filter));
+        Guard.ThrowIfUndefined(filter, nameof(filter));
         return Resize(ScaleDimension(Width, scale, nameof(scale)), ScaleDimension(Height, scale, nameof(scale)), filter);
     }
 
@@ -78,7 +88,7 @@ public sealed partial class RasterImage
     /// The limiting side becomes exactly its maximum and the other side is rounded (at least 1 pixel). When
     /// <paramref name="allowUpscale"/> is false and the image already fits, a copy of it is returned unchanged (pixels
     /// copied, with the padding bits at the end of each <see cref="PixelFormat.Mono1"/> row zeroed; format, resolution
-    /// and ICC profile kept). Otherwise this works as
+    /// and ICC, EXIF and XMP profiles kept). Otherwise this works as
     /// <see cref="Resize(int, int, ResizeFilter)"/>.
     /// </remarks>
     /// <param name="maxWidth">The largest allowed width in pixels (greater than zero).</param>
@@ -94,7 +104,7 @@ public sealed partial class RasterImage
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxWidth);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxHeight);
-        ThrowIfUndefined(filter, nameof(filter));
+        Guard.ThrowIfUndefined(filter, nameof(filter));
 
         if (!allowUpscale && Width <= maxWidth && Height <= maxHeight)
         {
@@ -123,7 +133,7 @@ public sealed partial class RasterImage
     /// (<paramref name="x"/>, <paramref name="y"/>), in a newly allocated image.
     /// </summary>
     /// <remarks>
-    /// The result keeps <see cref="Format"/>, <see cref="DpiX"/>, <see cref="DpiY"/> and the ICC profile. For
+    /// The result keeps <see cref="Format"/>, <see cref="DpiX"/>, <see cref="DpiY"/> and the ICC, EXIF and XMP profiles. For
     /// <see cref="PixelFormat.Mono1"/>, any <paramref name="x"/> works (not just multiples of 8), and the padding bits
     /// at the end of each row of the result are zero.
     /// </remarks>
@@ -144,7 +154,7 @@ public sealed partial class RasterImage
         ArgumentOutOfRangeException.ThrowIfGreaterThan(width, Width - x);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(height, Height - y);
 
-        var result = new RasterImage(width, height, Format, DpiX, DpiY) { IccProfileData = IccProfileData };
+        var result = new RasterImage(width, height, Format, DpiX, DpiY) { IccProfileData = IccProfileData, ExifProfileData = ExifProfileData, XmpProfileData = XmpProfileData };
         if (Format == PixelFormat.Mono1)
         {
             CropMono1(x, y, result);
@@ -203,12 +213,15 @@ public sealed partial class RasterImage
     /// <c>sqrt((dR² + dG² + dB²) / (3 × 255²))</c> for <c>Rgb24</c>, and <c>|dGray| / 255</c> for <c>Gray8</c> and
     /// <c>Mono1</c>, where each d is the difference of 8-bit channel values. For <c>Rgba32</c>, any two fully
     /// transparent pixels (<c>A == 0</c>) always match regardless of their hidden RGB values. With a fuzz of 0 only
-    /// exact matches (and fully transparent pairs) count.
+    /// exact matches (and fully transparent pairs) count. The other formats follow the same rule with their own channels:
+    /// <c>Bgra32</c>/<c>Bgr24</c> as <c>Rgba32</c>/<c>Rgb24</c>, <c>GrayAlpha16</c> over gray and alpha, and the 16-bit
+    /// formats with 16-bit differences over <c>65535²</c> (the default background is then read at full precision with
+    /// <see cref="GetPixel64"/>, and a given 8-bit color is widened by × 257).
     /// </para>
     /// <para>
     /// When every pixel matches (a uniform image), a copy of the whole image is returned rather than an empty one
     /// (with the padding bits at the end of each <see cref="PixelFormat.Mono1"/> row zeroed, as in a cropped result).
-    /// The result keeps <see cref="Format"/>, <see cref="DpiX"/>, <see cref="DpiY"/> and the ICC profile.
+    /// The result keeps <see cref="Format"/>, <see cref="DpiX"/>, <see cref="DpiY"/> and the ICC, EXIF and XMP profiles.
     /// </para>
     /// </remarks>
     /// <param name="fuzzPercent">The color tolerance, from 0 (exact) to 100 (anything matches).</param>
@@ -222,10 +235,11 @@ public sealed partial class RasterImage
             throw new ArgumentOutOfRangeException(nameof(fuzzPercent), fuzzPercent, "The fuzz must be a finite percentage from 0 to 100.");
         }
 
-        var matcher = new TrimMatcher(Format, backgroundColor ?? GetPixel(0, 0), fuzzPercent);
+        var matcher = new TrimMatcher(Format, backgroundColor is { } color ? Rgba64Color.FromRgbaColor(color) : GetPixel64(0, 0), fuzzPercent);
+        TrimBlockSkipper skipper = (long)Width * Height >= MinTrimSkipPixels ? matcher.CreateBlockSkipper() : default;
 
         int top = 0;
-        while (top < Height && RowMatches(matcher, top))
+        while (top < Height && RowMatches(matcher, skipper, top))
         {
             top++;
         }
@@ -236,66 +250,49 @@ public sealed partial class RasterImage
         }
 
         int bottom = Height - 1;
-        while (RowMatches(matcher, bottom))
+        while (RowMatches(matcher, skipper, bottom))
         {
             bottom--;
         }
 
-        (int left, int right) = FindContentColumns(matcher, top, bottom);
+        (int left, int right) = FindContentColumns(matcher, skipper, top, bottom);
         return Crop(left, top, right - left + 1, bottom - top + 1);
     }
 
-    private bool RowMatches(in TrimMatcher matcher, int y)
-    {
-        ReadOnlySpan<byte> row = GetReadOnlyRowSpan(y);
-        for (int x = 0; x < Width; x++)
-        {
-            if (!matcher.Matches(row, x))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
+    private bool RowMatches(in TrimMatcher matcher, in TrimBlockSkipper skipper, int y) =>
+        FirstMismatch(matcher, skipper, GetReadOnlyRowSpan(y), Width) == Width;
 
     /// <summary>The leftmost and rightmost columns holding a non-matching pixel within rows <paramref name="top"/>..<paramref name="bottom"/>.</summary>
-    private (int Left, int Right) FindContentColumns(in TrimMatcher matcher, int top, int bottom)
+    private (int Left, int Right) FindContentColumns(in TrimMatcher matcher, in TrimBlockSkipper skipper, int top, int bottom)
     {
         int left = Width;
         int right = -1;
         for (int y = top; y <= bottom; y++)
         {
             ReadOnlySpan<byte> row = GetReadOnlyRowSpan(y);
-            left = FirstMismatch(matcher, row, left);
-            right = LastMismatch(matcher, row, right);
+            left = FirstMismatch(matcher, skipper, row, left);
+            right = LastMismatch(matcher, skipper, row, right);
         }
 
         return (left, right);
     }
 
     /// <summary>The first non-matching column before <paramref name="limit"/>, or <paramref name="limit"/>.</summary>
-    private static int FirstMismatch(in TrimMatcher matcher, ReadOnlySpan<byte> row, int limit)
+    private static int FirstMismatch(in TrimMatcher matcher, in TrimBlockSkipper skipper, ReadOnlySpan<byte> row, int limit)
     {
-        for (int x = 0; x < limit; x++)
+        int x = 0;
+        int run = MinTrimRun;
+        while (x < limit)
         {
-            if (!matcher.Matches(row, x))
+            int next = skipper.SkipForward(row, x, limit);
+            run = next == x ? Math.Min(run * 2, MaxTrimRun) : MinTrimRun;
+            x = next;
+            for (int end = TrimRunEnd(x, run, limit); x < end; x++)
             {
-                return x;
-            }
-        }
-
-        return limit;
-    }
-
-    /// <summary>The last non-matching column after <paramref name="limit"/>, or <paramref name="limit"/>.</summary>
-    private int LastMismatch(in TrimMatcher matcher, ReadOnlySpan<byte> row, int limit)
-    {
-        for (int x = Width - 1; x > limit; x--)
-        {
-            if (!matcher.Matches(row, x))
-            {
-                return x;
+                if (!matcher.Matches(row, x))
+                {
+                    return x;
+                }
             }
         }
 
@@ -303,7 +300,35 @@ public sealed partial class RasterImage
     }
 
     /// <summary>
-    /// Returns a copy of this image (pixels and ICC profile included) with its resolution metadata set to
+    /// The column <paramref name="run"/> after <paramref name="x"/>, at most <paramref name="limit"/> (which is not before
+    /// <paramref name="x"/>). A 1-bit row can be <see cref="int.MaxValue"/> wide, where <c>x + run</c> would overflow.
+    /// </summary>
+    internal static int TrimRunEnd(int x, int run, int limit) => x + Math.Min(run, limit - x);
+
+    /// <summary>The last non-matching column after <paramref name="limit"/>, or <paramref name="limit"/>.</summary>
+    private int LastMismatch(in TrimMatcher matcher, in TrimBlockSkipper skipper, ReadOnlySpan<byte> row, int limit)
+    {
+        int x = Width - 1;
+        int run = MinTrimRun;
+        while (x > limit)
+        {
+            int next = skipper.SkipBackward(row, x, limit);
+            run = next == x ? Math.Min(run * 2, MaxTrimRun) : MinTrimRun;
+            x = next;
+            for (int end = Math.Max(x - run, limit); x > end; x--)
+            {
+                if (!matcher.Matches(row, x))
+                {
+                    return x;
+                }
+            }
+        }
+
+        return limit;
+    }
+
+    /// <summary>
+    /// Returns a copy of this image (pixels and the ICC, EXIF and XMP profiles included) with its resolution metadata set to
     /// <paramref name="dpiX"/> x <paramref name="dpiY"/>, without changing any pixel. The physical size in points
     /// changes accordingly.
     /// </summary>
@@ -315,7 +340,7 @@ public sealed partial class RasterImage
     {
         Guard.ThrowIfNotFinitePositive(dpiX);
         Guard.ThrowIfNotFinitePositive(dpiY);
-        return new RasterImage(Width, Height, Format, CopyPixels(), dpiX, dpiY) { IccProfileData = IccProfileData };
+        return new RasterImage(Width, Height, Format, CopyPixels(), dpiX, dpiY) { IccProfileData = IccProfileData, ExifProfileData = ExifProfileData, XmpProfileData = XmpProfileData };
     }
 
     /// <summary>
@@ -337,7 +362,7 @@ public sealed partial class RasterImage
     /// the width is scaled by <c>dpiX / DpiX</c> and the height by <c>dpiY / DpiY</c> (rounded, at least 1 pixel),
     /// the pixels are resized with <paramref name="filter"/> as in
     /// <see cref="Resize(int, int, ResizeFilter)"/>, and the result's resolution is <paramref name="dpiX"/> x
-    /// <paramref name="dpiY"/>. The format and ICC profile are kept.
+    /// <paramref name="dpiY"/>. The format and the ICC, EXIF and XMP profiles are kept.
     /// </summary>
     /// <param name="dpiX">The new horizontal resolution (finite, greater than zero).</param>
     /// <param name="dpiY">The new vertical resolution (finite, greater than zero).</param>
@@ -355,7 +380,7 @@ public sealed partial class RasterImage
     {
         Guard.ThrowIfNotFinitePositive(dpiX);
         Guard.ThrowIfNotFinitePositive(dpiY);
-        ThrowIfUndefined(filter, nameof(filter));
+        Guard.ThrowIfUndefined(filter, nameof(filter));
 
         int width = ScaleDimension(Width, dpiX / DpiX, nameof(dpiX));
         int height = ScaleDimension(Height, dpiY / DpiY, nameof(dpiY));
@@ -382,29 +407,43 @@ public sealed partial class RasterImage
     }
 
     /// <summary>
-    /// Returns a copy of this image without embedded metadata or profiles. The only
-    /// such data a <see cref="RasterImage"/> carries is its ICC profile, so this currently equals
-    /// <see cref="WithoutIccProfile"/>; pixels, format and resolution are kept.
+    /// Returns a copy of this image without embedded metadata or profiles: the ICC, EXIF and XMP profiles are all
+    /// dropped (so <see cref="Orientation"/> becomes null); pixels, format and resolution are kept.
     /// </summary>
     /// <returns>The stripped copy.</returns>
-    public RasterImage Strip() => WithoutIccProfile();
+    public RasterImage Strip() => CopyWithMetadata(icc: null, exif: null, xmp: null);
 
     /// <summary>
     /// Converts this image to <paramref name="targetFormat"/>, optionally dithering when the target is
     /// <see cref="PixelFormat.Mono1"/>.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// With <see cref="DitherMode.None"/>, a target other than <see cref="PixelFormat.Mono1"/>, or a source that is
-    /// already <see cref="PixelFormat.Mono1"/>, this is exactly <see cref="ConvertTo(PixelFormat, byte)"/>. With
-    /// <see cref="DitherMode.FloydSteinberg"/> to <see cref="PixelFormat.Mono1"/>, each row is reduced to BT.601 gray
-    /// luminance (alpha is ignored, as in <see cref="ConvertTo(PixelFormat, byte)"/>) and the thresholding error of each
-    /// pixel is diffused to its neighbors with the Floyd–Steinberg weights 7/16 (right), 3/16 (below left), 5/16
-    /// (below) and 1/16 (below right), scanning each row left to right. A pixel becomes white when its gray value plus
-    /// the error it received is at least <paramref name="monoThreshold"/>. Solid white stays exact for every threshold,
-    /// and solid black stays exact for any positive threshold (<c>monoThreshold &gt; 0</c>); at
-    /// <c>monoThreshold == 0</c> a luminance of 0 already meets <c>&gt;= 0</c>, so black pixels that have not received
-    /// negative error (such as the top-left one) threshold to white. The
-    /// padding bits at the end of each row are zero, and the ICC profile is kept only for a gray source.
+    /// already <see cref="PixelFormat.Mono1"/>, this is exactly <see cref="ConvertTo(PixelFormat, byte)"/>. Otherwise each
+    /// row is reduced to BT.601 gray luminance (alpha is ignored, as in <see cref="ConvertTo(PixelFormat, byte)"/>) and:
+    /// </para>
+    /// <list type="bullet">
+    /// <item><description>
+    /// The error-diffusion modes (<see cref="DitherMode.FloydSteinberg"/>, <see cref="DitherMode.Atkinson"/>,
+    /// <see cref="DitherMode.JarvisJudiceNinke"/>, <see cref="DitherMode.Stucki"/>) scan each row left to right; a pixel
+    /// becomes white when its gray value plus the error it received is at least <paramref name="monoThreshold"/>, and its
+    /// thresholding error is spread to unprocessed neighbors with the mode's weights (Floyd–Steinberg: 7/16 right, 3/16
+    /// below left, 5/16 below and 1/16 below right).
+    /// </description></item>
+    /// <item><description>
+    /// The ordered modes (<see cref="DitherMode.Bayer4x4"/>, <see cref="DitherMode.Bayer8x8"/>) compare each pixel with
+    /// the cell of the n × n Bayer matrix at <c>(x mod n, y mod n)</c>: cell k (of n²) sits at
+    /// <c>u = (k + 0.5) / n²</c>, and its threshold rises linearly from 0 at u = 0 to <paramref name="monoThreshold"/> at
+    /// u = ½ and on to 255 at u = 1; a pixel is white when its gray value is at least its cell's threshold.
+    /// </description></item>
+    /// </list>
+    /// <para>
+    /// For every mode, solid white stays exact for every threshold, and solid black stays exact for any positive threshold
+    /// (<c>monoThreshold &gt; 0</c>); at <c>monoThreshold == 0</c> a luminance of 0 already meets <c>&gt;= 0</c>, so
+    /// black pixels that have not received negative error (such as the top-left one) threshold to white. The
+    /// padding bits at the end of each row are zero, the ICC profile is kept only for a gray source, and the EXIF and XMP profiles are kept.
+    /// </para>
     /// </remarks>
     /// <param name="targetFormat">The pixel format to convert to.</param>
     /// <param name="dither">The dithering mode (used only for a <see cref="PixelFormat.Mono1"/> target).</param>
@@ -416,38 +455,36 @@ public sealed partial class RasterImage
     /// </exception>
     public RasterImage ConvertTo(PixelFormat targetFormat, DitherMode dither, byte monoThreshold = 128)
     {
-        ThrowIfUndefined(targetFormat, nameof(targetFormat));
-        ThrowIfUndefined(dither, nameof(dither));
+        Guard.ThrowIfUndefined(targetFormat, nameof(targetFormat));
+        Guard.ThrowIfUndefined(dither, nameof(dither));
 
         if (dither == DitherMode.None || targetFormat != PixelFormat.Mono1 || Format == PixelFormat.Mono1)
         {
             return ConvertTo(targetFormat, monoThreshold);
         }
 
-        return new RasterImage(Width, Height, PixelFormat.Mono1, RasterDither.FloydSteinberg(this, monoThreshold), DpiX, DpiY)
+        return new RasterImage(Width, Height, PixelFormat.Mono1, RasterDither.Dither(this, dither, monoThreshold), DpiX, DpiY)
         {
             IccProfileData = IsSameColorFamily(Format, PixelFormat.Mono1) ? IccProfileData : null,
+            ExifProfileData = ExifProfileData,
+            XmpProfileData = XmpProfileData,
         };
     }
 
     /// <summary>
-    /// A copy of this image (pixels copied; format, resolution and ICC profile kept) whose <see cref="PixelFormat.Mono1"/>
+    /// A copy of this image (pixels copied; format, resolution and ICC, EXIF and XMP profiles kept) whose <see cref="PixelFormat.Mono1"/>
     /// row padding bits are zero, like every other transform result. This image's buffer is not modified.
     /// </summary>
     private RasterImage CopyImageWithZeroPadding()
     {
-        byte[] pixels = CopyPixels();
-        int padBits = (Stride * 8) - Width;
-        if (Format == PixelFormat.Mono1 && padBits > 0)
+        var copy = new RasterImage(Width, Height, Format, CopyPixels(), DpiX, DpiY)
         {
-            byte lastByteMask = (byte)(0xFF << padBits);
-            for (int y = 0; y < Height; y++)
-            {
-                pixels[(y * Stride) + (Stride - 1)] &= lastByteMask;
-            }
-        }
-
-        return new RasterImage(Width, Height, Format, pixels, DpiX, DpiY) { IccProfileData = IccProfileData };
+            IccProfileData = IccProfileData,
+            ExifProfileData = ExifProfileData,
+            XmpProfileData = XmpProfileData,
+        };
+        ZeroMono1Padding(copy);
+        return copy;
     }
 
     /// <summary><c>Max(1, Round(size * factor))</c> (halves away from zero), rejecting results beyond <see cref="int.MaxValue"/>.</summary>
@@ -477,54 +514,63 @@ public sealed partial class RasterImage
         }
     }
 
-    private static void ThrowIfUndefined<TEnum>(TEnum value, string paramName)
-        where TEnum : struct, Enum
-    {
-        if (!Enum.IsDefined(value))
-        {
-            throw new ArgumentOutOfRangeException(paramName, value, $"The value is not a defined {typeof(TEnum).Name}.");
-        }
-    }
-
-    /// <summary>Compares pixels in an image's native format with a background color, within a fuzz tolerance.</summary>
+    /// <summary>
+    /// Compares pixels in an image's native format with a background color, within a fuzz tolerance measured on the
+    /// format's own channel scale (8 or 16 bits); gray formats compare the gray level (and alpha), and any two fully
+    /// transparent pixels match.
+    /// </summary>
     private readonly struct TrimMatcher
     {
         private readonly PixelFormat _format;
-        private readonly byte _r;
-        private readonly byte _g;
-        private readonly byte _b;
-        private readonly byte _a;
+        private readonly int _r;
+        private readonly int _g;
+        private readonly int _b;
+        private readonly int _a;
 
-        /// <summary>The largest matching sum of squared 8-bit channel differences.</summary>
+        /// <summary>The largest matching sum of squared channel differences.</summary>
         private readonly double _limit;
 
-        public TrimMatcher(PixelFormat format, RgbaColor background, double fuzzPercent)
+        public TrimMatcher(PixelFormat format, Rgba64Color background, double fuzzPercent)
         {
             _format = format;
-            _r = background.R;
-            _g = background.G;
-            _b = background.B;
-            _a = background.A;
-            int channels = 4;
-            switch (format)
+            bool wide = format.Is16Bit();
+            RgbaColor narrow = background.ToRgbaColor();
+            _r = wide ? background.R : narrow.R;
+            _g = wide ? background.G : narrow.G;
+            _b = wide ? background.B : narrow.B;
+            _a = wide ? background.A : narrow.A;
+            if (format.IsGrayFamily())
             {
-                case PixelFormat.Rgb24:
-                    channels = 3;
-                    break;
-                case PixelFormat.Gray8:
-                    channels = 1;
-                    _g = background.ToGray8();
-                    break;
-                case PixelFormat.Mono1:
-                    channels = 1;
-                    _g = background.ToGray8() >= 128 ? (byte)255 : (byte)0;
-                    break;
+                _r = _b = _g = format switch
+                {
+                    PixelFormat.Mono1 => narrow.ToGray8() >= 128 ? 255 : 0,
+                    PixelFormat.Gray16 => background.ToGray16(),
+                    _ => narrow.ToGray8(),
+                };
             }
 
-            // fuzz/100 >= sqrt(sum / (channels * 255²))  <=>  sum <= (fuzz/100)² * channels * 255². A relative slack
+            // fuzz/100 >= sqrt(sum / (channels * max²))  <=>  sum <= (fuzz/100)² * channels * max². A relative slack
             // absorbs the rounding of fuzz/100, so a tolerance that is exactly met still matches.
+            double max = wide ? 65535.0 : 255.0;
             double fraction = fuzzPercent / 100.0;
-            _limit = fraction * fraction * channels * 255.0 * 255.0 * (1 + 1e-12);
+            _limit = fraction * fraction * format.GetChannelCount() * max * max * (1 + 1e-12);
+        }
+
+        /// <summary>Creates the quick test for blocks whose every pixel <see cref="Matches"/> accepts.</summary>
+        public TrimBlockSkipper CreateBlockSkipper()
+        {
+            // The largest difference that still matches when every channel has it.
+            int channels = _format.GetChannelCount();
+            int max = _format.Is16Bit() ? 65535 : 255;
+            int tolerance = (int)Math.Min(Math.Sqrt(_limit / channels) + 1, max);
+            while ((double)channels * tolerance * tolerance > _limit)
+            {
+                tolerance--;
+            }
+
+            int scale = 65535 / max;
+            var background = new Rgba64Color((ushort)(_r * scale), (ushort)(_g * scale), (ushort)(_b * scale), (ushort)(_a * scale));
+            return new TrimBlockSkipper(_format, background, (ushort)(tolerance * scale));
         }
 
         public bool Matches(ReadOnlySpan<byte> row, int x)
@@ -552,9 +598,48 @@ public sealed partial class RasterImage
                 case PixelFormat.Gray8:
                     sum = Square(row[x] - _g);
                     break;
-                default:
+                case PixelFormat.Mono1:
                     sum = Square((((row[x >> 3] >> (7 - (x & 7))) & 1) != 0 ? 255 : 0) - _g);
                     break;
+                case PixelFormat.Gray16:
+                    sum = Square(PixelAccess.ReadU16(row, x * 2) - _g);
+                    break;
+                case PixelFormat.GrayAlpha16:
+                {
+                    int gray = row[x * 2];
+                    int alpha = row[(x * 2) + 1];
+                    if (_a == 0 && alpha == 0)
+                    {
+                        return true;
+                    }
+
+                    sum = Square(gray - _g) + Square(alpha - _a);
+                    break;
+                }
+                case PixelFormat.Rgb48:
+                case PixelFormat.Rgba64:
+                {
+                    Rgba64Color c = PixelAccess.Read64(row, _format, x);
+                    if (_format == PixelFormat.Rgba64 && _a == 0 && c.A == 0)
+                    {
+                        return true;
+                    }
+
+                    sum = Square(c.R - _r) + Square(c.G - _g) + Square(c.B - _b) + (_format == PixelFormat.Rgba64 ? Square(c.A - _a) : 0);
+                    break;
+                }
+                default:
+                {
+                    // Bgra32, Bgr24: compared in R, G, B, A order.
+                    RgbaColor c = PixelAccess.Read(row, _format, x);
+                    if (_format == PixelFormat.Bgra32 && _a == 0 && c.A == 0)
+                    {
+                        return true;
+                    }
+
+                    sum = Square(c.R - _r) + Square(c.G - _g) + Square(c.B - _b) + (_format == PixelFormat.Bgra32 ? Square(c.A - _a) : 0);
+                    break;
+                }
             }
 
             return sum <= _limit;

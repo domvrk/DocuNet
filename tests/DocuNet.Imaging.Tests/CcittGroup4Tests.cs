@@ -1,6 +1,7 @@
 using DocuNet.Core.Imaging;
 using DocuNet.Imaging.Ccitt;
 using Xunit;
+using static DocuNet.Imaging.Tests.CcittGroup3Tests;
 
 namespace DocuNet.Imaging.Tests;
 
@@ -322,33 +323,6 @@ public sealed class CcittGroup4Tests
         yield return ("first column black", (x, _) => x != 0);
     }
 
-    /// <summary>Glyph-like blobs: short strokes, serifs and gaps, as on a scanned text page.</summary>
-    private static bool TextLike(int x, int y)
-    {
-        int line = y % 12;
-        int column = x % 9;
-        bool glyph = line is >= 2 and <= 9 && column is >= 1 and <= 6;
-        bool stroke = column == 1 || column == 6 || line == 2 || (line == 6 && ((x / 9) % 3 != 0));
-        return !(glyph && stroke && ((x / 9) + (y / 12)) % 5 != 0);
-    }
-
-    private static RasterImage Build(int width, int height, Func<int, int, bool> isWhite)
-    {
-        var image = new RasterImage(width, height, PixelFormat.Mono1, 200, 200);
-        for (int y = 0; y < height; y++)
-        {
-            for (int x = 0; x < width; x++)
-            {
-                if (isWhite(x, y))
-                {
-                    image.SetPixel(x, y, RgbaColor.White);
-                }
-            }
-        }
-
-        return image;
-    }
-
     private static void AssertSamePixels(RasterImage expected, RasterImage actual, string context)
     {
         Assert.Equal((expected.Width, expected.Height), (actual.Width, actual.Height));
@@ -368,20 +342,5 @@ public sealed class CcittGroup4Tests
     {
         var ex = Assert.Throws<ImageCodecException>(() => CcittGroup4.Decode(data, new byte[((width + 7) / 8) * 8], width, 8));
         Assert.Contains(messagePart, ex.Message, StringComparison.OrdinalIgnoreCase);
-    }
-
-    /// <summary>Packs a string of '0'/'1' into bytes, MSB first, zero-padded to a whole byte.</summary>
-    private static byte[] Bits(string bits)
-    {
-        byte[] bytes = new byte[(bits.Length + 7) / 8];
-        for (int i = 0; i < bits.Length; i++)
-        {
-            if (bits[i] == '1')
-            {
-                bytes[i >> 3] |= (byte)(0x80 >> (i & 7));
-            }
-        }
-
-        return bytes;
     }
 }

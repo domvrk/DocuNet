@@ -10,7 +10,7 @@ using static DocuNet.Imaging.Tests.TestImages;
 namespace DocuNet.Imaging.Tests;
 
 /// <summary>
-/// Deterministic, seed-reproducible mutation and random-input fuzzing of the three decoders. Every input must
+/// Deterministic, seed-reproducible mutation and random-input fuzzing of the decoders. Every input must
 /// either decode or fail with <see cref="ImageCodecException"/>; any other exception (IndexOutOfRange,
 /// NullReference, Overflow, OutOfMemory, InvalidData ...) fails the test with the seed and iteration.
 /// </summary>
@@ -30,6 +30,8 @@ public sealed class ImagingFuzzTests
     private static readonly IFormatCodec Jpeg = new JpegCodec(FuzzLimits);
     private static readonly IFormatCodec Tiff = new TiffCodec(FuzzLimits);
     private static readonly IFormatCodec Bmp = new Bmp.BmpCodec(FuzzLimits);
+    private static readonly IFormatCodec Gif = new Gif.GifCodec(FuzzLimits);
+    private static readonly IFormatCodec Webp = new Webp.WebpCodec(FuzzLimits);
 
     [Fact]
     public void Fuzz_Mutated_Png_Files()
@@ -69,7 +71,11 @@ public sealed class ImagingFuzzTests
             Encode(new JpegCodec(), Smooth(37, 29, PixelFormat.Rgb24)),
             Encode(new JpegCodec(encoderOptions: new JpegEncoderOptions { ChromaSubsampling = JpegChromaSubsampling.Yuv444, RestartInterval = 3 }), Pattern(24, 16, PixelFormat.Rgb24)),
             Encode(new JpegCodec(), Smooth(17, 13, PixelFormat.Gray8)),
-            File.ReadAllBytes(TestDataPath("pdfs", "05-embedded-images.pdf")) is { } pdf ? ExtractJpeg(pdf) : [],
+            ExtractJpeg(File.ReadAllBytes(TestDataPath("pdfs", "05-embedded-images.pdf"))),
+            Encode(new JpegCodec(encoderOptions: new JpegEncoderOptions { Progressive = true }), Smooth(37, 29, PixelFormat.Rgb24)),
+            Encode(new JpegCodec(encoderOptions: new JpegEncoderOptions { Progressive = true, RestartInterval = 3 }), Pattern(24, 16, PixelFormat.Gray8)),
+            JpegTestWriter.Merge(JpegTestWriter.SmoothPlanes(20, 17), progressive: false, extraSegments: JpegTestWriter.Adobe(0)),
+            JpegTestWriter.Merge(JpegTestWriter.SmoothPlanes(20, 17), progressive: true, extraSegments: JpegTestWriter.Adobe(2)),
         ];
 
         int iteration = 0;
@@ -159,6 +165,66 @@ public sealed class ImagingFuzzTests
     }
 
     [Fact]
+    public void Fuzz_Mutated_Gif_Files()
+    {
+        var rng = new Random(Seed + 5);
+        byte[] noise = new byte[40 * 30];
+        rng.NextBytes(noise);
+        var animation = new GifTestWriter(12, 9, GifTestWriter.Palette4).Loop(2);
+        for (int i = 0; i < 6; i++)
+        {
+            animation.Control(i, i % 4, transparent: 0)
+                .Image(i, i % 3, 6, 5, [.. Enumerable.Range(0, 30).Select(p => (byte)((p + i) % 4))], i % 2 == 0 ? null : GifTestWriter.Palette4, interlaced: i % 3 == 0);
+        }
+
+        byte[][] seeds =
+        [
+            Encode(new Gif.GifCodec(), Pattern(23, 17, PixelFormat.Rgba32)),
+            Encode(new Gif.GifCodec(), Pattern(31, 9, PixelFormat.Mono1)),
+            new GifTestWriter(40, 30, new byte[768], "GIF87a").Image(0, 0, 40, 30, noise, minCodeSize: 8).ToArray(),
+            animation.Raw(0x21, 0xFE, 4, 1, 2, 3, 4, 0).ToArray(),
+        ];
+
+        int iteration = 0;
+        foreach (byte[] seed in seeds)
+        {
+            Assert.NotEmpty(Decode(Gif, seed).Pages);
+            for (int i = 0; i < 1500; i++, iteration++)
+            {
+                Exercise(Gif, Mutate(seed, rng), $"gif #{iteration}");
+            }
+        }
+    }
+
+    [Fact]
+    public void Fuzz_Mutated_Webp_Files()
+    {
+        var rng = new Random(Seed + 6);
+        RasterImage smooth = Smooth(40, 30, PixelFormat.Rgba32);
+        using var animation = new Document([DocumentPage.FromRaster(Pattern(9, 7, PixelFormat.Rgba32)), DocumentPage.FromRaster(Pattern(9, 7, PixelFormat.Rgb24))]);
+        byte[][] seeds =
+        [
+            Encode(new Webp.WebpCodec(), Pattern(23, 17, PixelFormat.Rgba32)),
+            Encode(new Webp.WebpCodec(), Pattern(31, 9, PixelFormat.Mono1)),
+            Encode(new Webp.WebpCodec(), smooth),
+            Encode(new Webp.WebpCodec(), animation),
+            File.ReadAllBytes(TestDataPath("webp", "lossy.webp")),
+            File.ReadAllBytes(TestDataPath("webp", "lossy-alpha.webp")),
+            File.ReadAllBytes(TestDataPath("webp", "lossless-palette.webp")),
+        ];
+
+        int iteration = 0;
+        foreach (byte[] seed in seeds)
+        {
+            Assert.NotEmpty(Decode(Webp, seed).Pages);
+            for (int i = 0; i < 600; i++, iteration++)
+            {
+                Exercise(Webp, Mutate(seed, rng), $"webp #{iteration}");
+            }
+        }
+    }
+
+    [Fact]
     public void Fuzz_Random_Bytes_With_And_Without_Valid_Signatures()
     {
         var rng = new Random(Seed + 3);
@@ -173,6 +239,11 @@ public sealed class ImagingFuzzTests
             "BM"u8.ToArray(),
             [.. "BM"u8, 0, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0],
             [.. "II*\0"u8, 8, 0, 0, 0],
+            "GIF89a"u8.ToArray(),
+            new GifTestWriter(20, 20, GifTestWriter.Palette4).Raw(0x2C, 0, 0, 0, 0, 20, 0, 20, 0, 0, 2).WithoutTrailer(),
+            [.. "RIFF"u8, 0xF0, 0x01, 0, 0, .. "WEBPVP8L"u8, 0xE0, 0x01, 0, 0, 0x2F],
+            [.. "RIFF"u8, 0xF0, 0x01, 0, 0, .. "WEBPVP8 "u8, 0xE0, 0x01, 0, 0],
+            [.. "RIFF"u8, 0xF0, 0x01, 0, 0, .. "WEBPVP8X"u8, 10, 0, 0, 0, 0x10, 0, 0, 0, 9, 0, 0, 9, 0, 0],
         ];
 
         for (int i = 0; i < 1500; i++)
@@ -186,18 +257,42 @@ public sealed class ImagingFuzzTests
             Exercise(Jpeg, data, $"random jpeg #{i}");
             Exercise(Tiff, data, $"random tiff #{i}");
             Exercise(Bmp, data, $"random bmp #{i}");
+            Exercise(Gif, data, $"random gif #{i}");
+            Exercise(Webp, data, $"random webp #{i}");
         }
     }
 
     private static void Exercise(IFormatCodec codec, byte[] data, string label)
     {
+        DocumentInfo? info = null;
+        try
+        {
+            using var header = new MemoryStream(data);
+            info = codec.Identify(header);
+        }
+        catch (ImageCodecException)
+        {
+            // Expected outcome for corrupt headers.
+        }
+        catch (Exception ex)
+        {
+            Assert.Fail($"{label}: Identify: unexpected {ex.GetType().Name}: {ex.Message}\n{ex.StackTrace}");
+        }
+
         try
         {
             using var input = new MemoryStream(data);
             using Document document = codec.Decode(input);
-            foreach (DocumentPage page in document.Pages)
+            Assert.True(info is not null, "a file that decodes was not identified");
+            Assert.Equal(document.PageCount, info.PageCount);
+            for (int p = 0; p < document.PageCount; p++)
             {
-                RasterImage image = page.RenderToRaster();
+                RasterImage image = document.Pages[p].RenderToRaster();
+                if (p == 0)
+                {
+                    Assert.Equal((image.Width, image.Height), (info.Width, info.Height));
+                }
+
                 Assert.True(image.Width > 0 && image.Height > 0);
                 Assert.True(image.DpiX > 0 && image.DpiY > 0);
             }

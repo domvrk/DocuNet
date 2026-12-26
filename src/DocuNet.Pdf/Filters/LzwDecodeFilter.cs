@@ -51,7 +51,7 @@ public sealed class LzwDecodeFilter : IPdfStreamFilter
             length[i] = 1;
         }
 
-        var output = new PdfOutputBuffer(context, FilterName, input.Length * 3L);
+        using var output = new PdfOutputBuffer(context, FilterName, input.Length * 3L);
         var scratch = new byte[MaxCodes];
         int nextCode = 258;
         int codeWidth = 9;

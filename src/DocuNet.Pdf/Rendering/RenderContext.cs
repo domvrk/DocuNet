@@ -12,9 +12,14 @@ internal sealed class RenderCache(PdfDocument document, PdfWarnings warnings, Do
 {
     private const int MaxFontsPerPage = 256;
 
+    /// <summary>The most named color spaces remembered; further ones are resolved (and charged) every time.</summary>
+    private const int MaxColorSpaces = 4096;
+
     private readonly Dictionary<PdfDictionary, PdfFont> _fonts = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<PdfStream, byte[]?> _formContents = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<PdfStream, IccTransform?> _iccTransforms = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<PdfDictionary, Dictionary<string, PdfColorSpace?>> _colorSpaces = new(ReferenceEqualityComparer.Instance);
+    private int _colorSpaceCount;
     private long _formBytes;
 
     public PdfDocument Document { get; } = document;
@@ -45,6 +50,34 @@ internal sealed class RenderCache(PdfDocument document, PdfWarnings warnings, Do
         return font;
     }
 
+    /// <summary>
+    /// The color space <paramref name="name"/> means with <paramref name="resources"/> (null when unknown or malformed),
+    /// resolved once per resource dictionary and render; resolving it is charged to <paramref name="budget"/>.
+    /// </summary>
+    public PdfColorSpace? GetColorSpace(string name, PdfDictionary resources, RenderBudget budget)
+    {
+        if (!_colorSpaces.TryGetValue(resources, out Dictionary<string, PdfColorSpace?>? spaces))
+        {
+            spaces = new Dictionary<string, PdfColorSpace?>(StringComparer.Ordinal);
+            if (_colorSpaceCount < MaxColorSpaces)
+            {
+                _colorSpaces[resources] = spaces;
+            }
+        }
+
+        if (!spaces.TryGetValue(name, out PdfColorSpace? space))
+        {
+            space = PdfColorSpace.Resolve(new PdfName(name), resources, Document, GetIccTransform, budget);
+            if (_colorSpaceCount < MaxColorSpaces)
+            {
+                spaces[name] = space;
+                _colorSpaceCount++;
+            }
+        }
+
+        return space;
+    }
+
     /// <summary>The decoded content of a form XObject, decoded once per render; null when it cannot be decoded.</summary>
     /// <exception cref="DocuNet.Imaging.ImageCodecException">
     /// The distinct forms of the page together exceed the document's per-stream decode budget (a limit violation).
@@ -65,7 +98,7 @@ internal sealed class RenderCache(PdfDocument document, PdfWarnings warnings, Do
 
         try
         {
-            content = Document.DecodeStreamDetailed(form, (int)Math.Min(remaining, int.MaxValue)).Data;
+            content = Document.DecodeStreamDetailed(form, (int)Math.Min(remaining, int.MaxValue), Warnings.CancellationToken).Data;
             _formBytes += content.Length;
         }
         catch (PdfFilterException ex) when (ex.IsLimitExceeded)
@@ -124,6 +157,9 @@ internal sealed class RenderContext(RenderCache cache, IRenderDevice device, Ren
 
     /// <summary>The font for a font dictionary, read once per render.</summary>
     public PdfFont GetFont(PdfDictionary dictionary) => cache.GetFont(dictionary);
+
+    /// <summary>The color space a name selects (see <see cref="RenderCache.GetColorSpace"/>).</summary>
+    public PdfColorSpace? GetColorSpace(string name, PdfDictionary resources) => cache.GetColorSpace(name, resources, Budget);
 
     /// <summary>The decoded content of a form XObject (see <see cref="RenderCache.GetFormContent"/>).</summary>
     public byte[]? GetFormContent(PdfStream form) => cache.GetFormContent(form);

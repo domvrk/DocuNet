@@ -22,7 +22,7 @@ namespace DocuNet.Pdf.Html;
 ///   <c>max-width</c>/<c>height</c>, <c>box-sizing</c> and <c>margin: auto</c> centring; inline layout with mixed fonts,
 ///   word wrapping, <c>text-align</c> (including <c>justify</c>), <c>white-space</c>, decorations, sub/superscripts and
 ///   inline images and inline-blocks; lists; tables with <c>colspan</c>/<c>rowspan</c>, automatic column widths and
-///   repeated header rows; <c>data:</c> URI images (PNG, JPEG, BMP, TIFF).</item>
+///   repeated header rows; <c>data:</c> URI images (PNG, JPEG, BMP, TIFF, GIF).</item>
 ///   <item>Pagination with automatic breaks between lines, rows and images, and <c>page-break-before</c>/<c>-after</c>/
 ///   <c>-inside</c> (and <c>break-*</c>).</item>
 /// </list>
@@ -37,6 +37,11 @@ namespace DocuNet.Pdf.Html;
 /// <see cref="HtmlToPdfOptions.MaxCssWork"/> and <see cref="HtmlToPdfOptions.ImageDecodeLimits"/> (whose
 /// <c>MaxTotalPixelBytes</c> bounds all decoded <c>data:</c> URI images together); no file or network access happens unless an
 /// <see cref="HtmlToPdfOptions.ImageResolver"/> is supplied.
+/// </para>
+/// <para>
+/// The overloads taking an output stream lay out the whole document before writing any of it, then collect small writes
+/// into blocks of about 64 KB. A conversion that fails or is cancelled while writing leaves an incomplete PDF (or
+/// nothing yet) on the output.
 /// </para>
 /// </remarks>
 /// <example>

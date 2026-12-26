@@ -1,7 +1,7 @@
 namespace DocuNet.Pdf;
 
 /// <summary>
-/// The recovery mode and the bounded, de-duplicated warning list of one operation (a page render or image
+/// The recovery mode, cancellation and the bounded, de-duplicated warning list of one operation (a page render or image
 /// extraction). A null <see cref="PdfWarnings"/> or one with <see cref="Lenient"/> false means strict behaviour.
 /// </summary>
 internal sealed class PdfWarnings(bool lenient, int maxWarnings)
@@ -14,6 +14,9 @@ internal sealed class PdfWarnings(bool lenient, int maxWarnings)
 
     /// <summary>True to recover from corrupt data (never from a limit violation).</summary>
     public bool Lenient { get; } = lenient;
+
+    /// <summary>Cancels the operation; checked by its long-running steps.</summary>
+    public CancellationToken CancellationToken { get; init; }
 
     /// <summary>The recorded warnings, in the order they occurred.</summary>
     public IReadOnlyList<string> Messages => _messages;

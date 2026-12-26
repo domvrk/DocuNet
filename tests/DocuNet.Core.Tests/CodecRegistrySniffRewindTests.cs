@@ -1,5 +1,6 @@
 using DocuNet.Core.Codecs;
 using DocuNet.Core.Documents;
+using DocuNet.Core.Imaging;
 using Xunit;
 
 namespace DocuNet.Core.Tests;
@@ -57,6 +58,62 @@ public sealed class CodecRegistrySniffRewindTests
 
         await Assert.ThrowsAsync<NotSupportedException>(() => new CodecRegistry().DecodeAsync(input));
         Assert.Equal(5, input.Position);
+    }
+
+    /// <summary>The synchronous counterpart of the replay and rewind tests in <see cref="CodecRegistryAsyncTests"/>.</summary>
+    [Theory]
+    [InlineData(5)] // shorter than, equal to and longer than the 16-byte and 1,024-byte sniff windows
+    [InlineData(16)]
+    [InlineData(17)]
+    [InlineData(1_024)]
+    [InlineData(1_025)]
+    [InlineData(5_000)]
+    public void Sync_Decode_Gives_The_Codec_The_Whole_Input_After_Sniffing(int length)
+    {
+        byte[] payload = [.. "ECHO"u8, .. Enumerable.Range(0, length - 4).Select(i => (byte)(i * 7))];
+        var codec = new EchoCodec();
+        CodecRegistry registry = new CodecRegistry().Register(codec);
+
+        using var nonSeekable = new NonSeekableStream(payload);
+        registry.Decode(nonSeekable).Dispose();
+        Assert.Equal(payload, codec.LastInput);
+
+        using var offset = new MemoryStream([.. "junk"u8, .. payload]) { Position = 4 };
+        registry.Decode(offset).Dispose();
+        Assert.Equal(payload, codec.LastInput);
+    }
+
+    [Fact]
+    public void Unrecognised_Non_Seekable_Input_Shorter_Than_A_Header_Is_Not_Supported() =>
+        Assert.Throws<NotSupportedException>(() => new CodecRegistry().Register(new EchoCodec()).Decode(new NonSeekableStream([1, 2, 3])));
+
+    private sealed class NonSeekableStream(byte[] data) : MemoryStream(data, writable: false)
+    {
+        public override bool CanSeek => false;
+    }
+
+    /// <summary>A codec that remembers the bytes it was given to decode.</summary>
+    private sealed class EchoCodec : IFormatCodec
+    {
+        public byte[]? LastInput { get; private set; }
+
+        public DocumentFormat Format => DocumentFormat.Png;
+
+        public IReadOnlyList<string> FileExtensions { get; } = [".echo"];
+
+        public bool CanEncode => false;
+
+        public bool CanDecode(ReadOnlySpan<byte> header) => header.StartsWith("ECHO"u8);
+
+        public Document Decode(Stream input, DecodeOptions? options = null)
+        {
+            using var copy = new MemoryStream();
+            input.CopyTo(copy);
+            LastInput = copy.ToArray();
+            return Document.FromRaster(new RasterImage(1, 1, PixelFormat.Gray8), Format);
+        }
+
+        public void Encode(Document document, Stream output, EncodeOptions? options = null) => throw new NotSupportedException();
     }
 
     /// <summary>

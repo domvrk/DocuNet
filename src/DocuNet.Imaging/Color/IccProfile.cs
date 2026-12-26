@@ -330,12 +330,8 @@ public sealed class IccProfile
         return null;
     }
 
-    private static bool Matches(IccColorSpace colorSpace, PixelFormat format) => format switch
-    {
-        PixelFormat.Rgb24 or PixelFormat.Rgba32 => colorSpace == IccColorSpace.Rgb,
-        PixelFormat.Gray8 or PixelFormat.Mono1 => colorSpace == IccColorSpace.Gray,
-        _ => false,
-    };
+    private static bool Matches(IccColorSpace colorSpace, PixelFormat format) =>
+        Enum.IsDefined(format) && colorSpace == (format.IsGrayFamily() ? IccColorSpace.Gray : IccColorSpace.Rgb);
 
     /// <summary>Reads an s15Fixed16Number (signed 16.16 fixed point).</summary>
     internal static double ReadS15Fixed16(ReadOnlySpan<byte> data) => BinaryPrimitives.ReadInt32BigEndian(data) / 65536.0;
@@ -356,7 +352,7 @@ public sealed class IccProfile
             uint signature = BinaryPrimitives.ReadUInt32BigEndian(entry);
             int offset = (int)BinaryPrimitives.ReadUInt32BigEndian(entry[4..]);
             int size = (int)BinaryPrimitives.ReadUInt32BigEndian(entry[8..]);
-            tags.TryAdd(signature, (offset, size)); // the first entry of a duplicated signature wins
+            tags.TryAdd(signature, (offset, size));
         }
 
         return tags;

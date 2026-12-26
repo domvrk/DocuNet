@@ -191,7 +191,7 @@ public sealed class DocumentTransformTests
     [Fact]
     public void Transformed_Documents_Do_Not_Own_The_Source_Backing_Resource()
     {
-        var resource = new TrackingResource();
+        var resource = new DocumentRotationTests.TrackingResource();
         RasterImage image = RasterImageRotationTests.CreateRandom(6, 4, PixelFormat.Gray8, seed: 8);
         DocumentPage lazy = DocumentPage.FromVector(6, 4, _ =>
         {
@@ -215,14 +215,5 @@ public sealed class DocumentTransformTests
         Assert.Equal(1, resource.DisposeCount);
         Assert.Throws<ObjectDisposedException>(() => transformed[1].RenderToRaster());
         Assert.Throws<ObjectDisposedException>(() => single[1].RenderToRaster());
-    }
-
-    private sealed class TrackingResource : IDisposable
-    {
-        public int DisposeCount { get; private set; }
-
-        public bool Disposed => DisposeCount > 0;
-
-        public void Dispose() => DisposeCount++;
     }
 }

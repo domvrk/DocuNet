@@ -1,5 +1,6 @@
 using DocuNet.Core.Imaging;
 using Xunit;
+using static DocuNet.Core.Tests.RasterImageLayoutTests;
 
 namespace DocuNet.Core.Tests;
 
@@ -171,15 +172,30 @@ public sealed class RasterImageTransformTests
         source.Data[1] = 200;
 
         RasterImage resized = source.Resize(8, 1, filter);
+        ReadOnlySpan<byte> pixels = resized.ReadOnlyData;
 
-        // Monotonic (no ringing past the end values) from dark to bright.
-        Assert.True(resized.ReadOnlyData[0] < 100);
-        Assert.True(resized.ReadOnlyData[7] > 100);
-        if (filter is ResizeFilter.Bilinear or ResizeFilter.Box)
+        // Transitions smoothly from dark on the left to bright on the right.
+        Assert.True(pixels[0] < 50);
+        Assert.True(pixels[7] > 150);
+        if (filter == ResizeFilter.Box)
         {
-            for (int i = 1; i < 8; i++)
+            // A radius-0.5 box kernel at an integer 4x upscale replicates each source pixel exactly.
+            Assert.Equal(new byte[] { 0, 0, 0, 0, 200, 200, 200, 200 }, pixels.ToArray());
+        }
+        else
+        {
+            // Interpolating filters must produce genuinely blended intermediate values between 0 and 200.
+            Assert.InRange(pixels[3], 1, 199);
+            Assert.InRange(pixels[4], 1, 199);
+            Assert.True(pixels[4] > pixels[3]);
+            if (filter == ResizeFilter.Bilinear)
             {
-                Assert.True(resized.ReadOnlyData[i] >= resized.ReadOnlyData[i - 1]);
+                for (int i = 1; i < 8; i++)
+                {
+                    Assert.True(pixels[i] >= pixels[i - 1]);
+                }
+
+                Assert.True(pixels[2] > 0 && pixels[5] < 200);
             }
         }
     }
@@ -738,9 +754,9 @@ public sealed class RasterImageTransformTests
     {
         var image = new RasterImage(2, 2, PixelFormat.Gray8);
 
-        Assert.Equal("dither", Assert.Throws<ArgumentOutOfRangeException>(() => image.ConvertTo(PixelFormat.Mono1, (DitherMode)5)).ParamName);
+        Assert.Equal("dither", Assert.Throws<ArgumentOutOfRangeException>(() => image.ConvertTo(PixelFormat.Mono1, (DitherMode)99)).ParamName);
         Assert.Equal("targetFormat", Assert.Throws<ArgumentOutOfRangeException>(
-            () => image.ConvertTo((PixelFormat)9, DitherMode.FloydSteinberg)).ParamName);
+            () => image.ConvertTo((PixelFormat)99, DitherMode.FloydSteinberg)).ParamName);
     }
 
     // ---------------------------------------------------------------- Review regressions
@@ -966,20 +982,6 @@ public sealed class RasterImageTransformTests
 
     // ---------------------------------------------------------------- Helpers
 
-    private static RasterImage Solid(int width, int height, PixelFormat format, RgbaColor color, double dpiX = 72, double dpiY = 72)
-    {
-        var image = new RasterImage(width, height, format, dpiX, dpiY);
-        for (int y = 0; y < height; y++)
-        {
-            for (int x = 0; x < width; x++)
-            {
-                image.SetPixel(x, y, color);
-            }
-        }
-
-        return image;
-    }
-
     private static int CountWhite(RasterImage mono)
     {
         int count = 0;
@@ -992,25 +994,5 @@ public sealed class RasterImageTransformTests
         }
 
         return count;
-    }
-
-    private static void AssertMono1PaddingIsZero(RasterImage image)
-    {
-        if (image.Format != PixelFormat.Mono1)
-        {
-            return;
-        }
-
-        int padBits = (image.Stride * 8) - image.Width;
-        if (padBits == 0)
-        {
-            return;
-        }
-
-        byte mask = (byte)((1 << padBits) - 1);
-        for (int y = 0; y < image.Height; y++)
-        {
-            Assert.Equal(0, image.GetReadOnlyRowSpan(y)[^1] & mask);
-        }
     }
 }

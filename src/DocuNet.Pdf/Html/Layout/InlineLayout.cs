@@ -248,11 +248,11 @@ internal sealed class InlineLayout(LayoutContext context, LayoutEngine engine)
             };
         }
 
-        (double blockWidth, double blockHeight, List<DisplayItem> items) = engine.LayoutInlineBlock((BlockBox)box, width);
+        (double blockWidth, double blockHeight, List<IDisplayItem> items) = engine.LayoutInlineBlock((BlockBox)box, width);
 
         // The baseline of an inline-block is that of its last line box; without one it is the bottom margin edge.
         double? lastBaseline = null;
-        foreach (DisplayItem item in items)
+        foreach (IDisplayItem item in items)
         {
             if (item is TextDisplay text && (lastBaseline is null || text.Baseline > lastBaseline))
             {
@@ -612,7 +612,7 @@ internal sealed class InlineLayout(LayoutContext context, LayoutEngine engine)
 
         if (segment.Fragment is { } fragment)
         {
-            foreach (DisplayItem item in fragment)
+            foreach (IDisplayItem item in fragment)
             {
                 item.Shift(x, top);
                 context.Items.Add(item);
@@ -656,7 +656,7 @@ internal sealed class InlineLayout(LayoutContext context, LayoutEngine engine)
 
         public double MarginTop { get; init; }
 
-        public List<DisplayItem>? Fragment { get; set; }
+        public List<IDisplayItem>? Fragment { get; set; }
     }
 
     /// <param name="Segments">The line's segments (excluding the forced break).</param>

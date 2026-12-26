@@ -25,7 +25,7 @@ public sealed class RunLengthDecodeFilter : IPdfStreamFilter
     public byte[] Decode(ReadOnlyMemory<byte> input, PdfDictionary? decodeParms, PdfFilterContext context)
     {
         ReadOnlySpan<byte> span = input.Span;
-        var output = new PdfOutputBuffer(context, FilterName, span.Length * 2L);
+        using var output = new PdfOutputBuffer(context, FilterName, span.Length * 2L);
         int pos = 0;
         bool sawEod = false;
 

@@ -54,8 +54,9 @@ public sealed class PdfWriterTests
     [InlineData(1.0 / 3.0, "0.333333")]
     public void Reals_Use_Invariant_Culture_Without_Exponents(double value, string expected)
     {
-        Assert.Equal(expected, PdfWriter.FormatReal(value));
-        Assert.DoesNotContain("E", expected, StringComparison.OrdinalIgnoreCase);
+        string formatted = PdfWriter.FormatReal(value);
+        Assert.Equal(expected, formatted);
+        Assert.DoesNotContain("E", formatted, StringComparison.OrdinalIgnoreCase);
     }
 
     [Theory]
@@ -193,17 +194,7 @@ public sealed class PdfWriterTests
         Assert.True(writer.IsFinished);
 
         // Every xref entry points exactly at "n 0 obj".
-        int xref = text.LastIndexOf("xref\n0 4\n", StringComparison.Ordinal);
-        string[] lines = text[xref..].Split('\n');
-        for (int n = 1; n <= 3; n++)
-        {
-            Assert.Equal(20, lines[2 + n].Length + 1); // 20 bytes including the newline
-            int offset = int.Parse(lines[2 + n][..10], System.Globalization.CultureInfo.InvariantCulture);
-            Assert.StartsWith($"{n} 0 obj\n", text[offset..], StringComparison.Ordinal);
-        }
-
-        int startxref = int.Parse(text[(text.LastIndexOf("startxref\n", StringComparison.Ordinal) + 10)..].Split('\n')[0], System.Globalization.CultureInfo.InvariantCulture);
-        Assert.Equal(xref, startxref);
+        AssertXrefMatches(bytes, objectCount: 3);
 
         PdfDocument document = PdfDocument.Open(bytes);
         Assert.False(document.CrossReferenceTable.WasRebuilt);
@@ -385,8 +376,9 @@ public sealed class PdfWriterTests
         string[] lines = text[xref..].Split('\n');
         for (int n = 1; n <= objectCount; n++)
         {
+            Assert.Equal(20, lines[2 + n].Length + 1); // 20 bytes including the newline
             long offset = long.Parse(lines[2 + n][..10], System.Globalization.CultureInfo.InvariantCulture);
-            Assert.StartsWith($"{n} 0 obj\n", text[(int)offset..], StringComparison.Ordinal);
+            Assert.StartsWith($"{n} 0 obj\n", text[checked((int)offset)..], StringComparison.Ordinal);
         }
 
         int startxref = int.Parse(

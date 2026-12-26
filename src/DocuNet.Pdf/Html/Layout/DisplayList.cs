@@ -7,20 +7,17 @@ namespace DocuNet.Pdf.Html;
 /// A painted item in flow coordinates: <c>x</c> from the left edge of the content area and <c>y</c> growing downwards
 /// from the top of the first page's content area, so page <c>n</c> spans <c>[n × H, (n + 1) × H)</c>.
 /// </summary>
-internal abstract class DisplayItem
+internal interface IDisplayItem
 {
-    public abstract double Top { get; }
+    double Top { get; }
 
-    public abstract double Bottom { get; }
+    double Bottom { get; }
 
-    /// <summary>True when the item may be sliced across pages (rectangles); otherwise it is painted on the page of its top.</summary>
-    public virtual bool Splittable => false;
-
-    public abstract void Shift(double dx, double dy);
+    void Shift(double dx, double dy);
 }
 
 internal sealed class TextDisplay(double x, double baseline, double lineTop, string text, PdfStandardFont font, double fontSize, RgbaColor color)
-    : DisplayItem
+    : IDisplayItem
 {
     public double X { get; private set; } = x;
 
@@ -36,11 +33,11 @@ internal sealed class TextDisplay(double x, double baseline, double lineTop, str
 
     public RgbaColor Color { get; } = color;
 
-    public override double Top => LineTop;
+    public double Top => LineTop;
 
-    public override double Bottom => Baseline;
+    public double Bottom => Baseline;
 
-    public override void Shift(double dx, double dy)
+    public void Shift(double dx, double dy)
     {
         X += dx;
         Baseline += dy;
@@ -48,7 +45,7 @@ internal sealed class TextDisplay(double x, double baseline, double lineTop, str
     }
 }
 
-internal sealed class RectDisplay(double x, double y, double width, double height, RgbaColor color) : DisplayItem
+internal sealed class RectDisplay(double x, double y, double width, double height, RgbaColor color) : IDisplayItem
 {
     public double X { get; private set; } = x;
 
@@ -60,20 +57,18 @@ internal sealed class RectDisplay(double x, double y, double width, double heigh
 
     public RgbaColor Color { get; } = color;
 
-    public override double Top => Y;
+    public double Top => Y;
 
-    public override double Bottom => Y + Height;
+    public double Bottom => Y + Height;
 
-    public override bool Splittable => true;
-
-    public override void Shift(double dx, double dy)
+    public void Shift(double dx, double dy)
     {
         X += dx;
         Y += dy;
     }
 }
 
-internal sealed class ImageDisplay(double x, double y, double width, double height, RasterImage image) : DisplayItem
+internal sealed class ImageDisplay(double x, double y, double width, double height, HtmlImage image) : IDisplayItem
 {
     public double X { get; private set; } = x;
 
@@ -83,13 +78,13 @@ internal sealed class ImageDisplay(double x, double y, double width, double heig
 
     public double Height { get; } = height;
 
-    public RasterImage Image { get; } = image;
+    public HtmlImage Image { get; } = image;
 
-    public override double Top => Y;
+    public double Top => Y;
 
-    public override double Bottom => Y + Height;
+    public double Bottom => Y + Height;
 
-    public override void Shift(double dx, double dy)
+    public void Shift(double dx, double dy)
     {
         X += dx;
         Y += dy;
@@ -97,7 +92,7 @@ internal sealed class ImageDisplay(double x, double y, double width, double heig
 }
 
 /// <summary>A filled circle (disc list marker) or ring (circle marker).</summary>
-internal sealed class EllipseDisplay(double centerX, double centerY, double radius, RgbaColor color, bool filled, double lineTop) : DisplayItem
+internal sealed class EllipseDisplay(double centerX, double centerY, double radius, RgbaColor color, bool filled, double lineTop) : IDisplayItem
 {
     public double CenterX { get; private set; } = centerX;
 
@@ -111,11 +106,11 @@ internal sealed class EllipseDisplay(double centerX, double centerY, double radi
 
     public double LineTop { get; private set; } = lineTop;
 
-    public override double Top => LineTop;
+    public double Top => LineTop;
 
-    public override double Bottom => CenterY + Radius;
+    public double Bottom => CenterY + Radius;
 
-    public override void Shift(double dx, double dy)
+    public void Shift(double dx, double dy)
     {
         CenterX += dx;
         CenterY += dy;
@@ -128,7 +123,7 @@ internal sealed class EllipseDisplay(double centerX, double centerY, double radi
 /// geometry is filled in once the content height is known. Painting expands it into rectangles, which are sliced at
 /// page boundaries.
 /// </summary>
-internal sealed class BoxDecorationDisplay : DisplayItem
+internal sealed class BoxDecorationDisplay : IDisplayItem
 {
     public double X { get; private set; }
 
@@ -143,11 +138,9 @@ internal sealed class BoxDecorationDisplay : DisplayItem
     /// <summary>Collapsed-border tables: borders are centred on the box edges instead of drawn inside them.</summary>
     public bool Straddle { get; private set; }
 
-    public override double Top => Y - (Straddle ? MaxBorder / 2 : 0);
+    public double Top => Y - (Straddle ? MaxBorder / 2 : 0);
 
-    public override double Bottom => Y + Height + (Straddle ? MaxBorder / 2 : 0);
-
-    public override bool Splittable => true;
+    public double Bottom => Y + Height + (Straddle ? MaxBorder / 2 : 0);
 
     private double MaxBorder => Style is null ? 0 : Math.Max(Math.Max(Style.BorderWidth(0), Style.BorderWidth(1)), Math.Max(Style.BorderWidth(2), Style.BorderWidth(3)));
 
@@ -165,7 +158,7 @@ internal sealed class BoxDecorationDisplay : DisplayItem
         Straddle = straddle;
     }
 
-    public override void Shift(double dx, double dy)
+    public void Shift(double dx, double dy)
     {
         X += dx;
         Y += dy;

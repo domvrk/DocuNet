@@ -1,5 +1,7 @@
 using System.Buffers.Binary;
 using System.IO.Compression;
+using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
 using DocuNet.Core.Codecs;
 using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
@@ -13,7 +15,6 @@ internal static class ImageIO
     /// The byte budget for an input read whole into one array: <see cref="ImageDecodeLimits.MaxInputBytes"/>, capped at
     /// <see cref="Array.MaxLength"/>.
     /// </summary>
-    /// <exception cref="ArgumentOutOfRangeException">The limit is negative.</exception>
     internal static long BufferedInputBudget(ImageDecodeLimits limits)
     {
         ArgumentNullException.ThrowIfNull(limits);
@@ -85,7 +86,7 @@ internal static class ImageIO
     /// Rejects a seekable input whose remaining length exceeds <paramref name="maxBytes"/>; returns that length (0 for a
     /// non-seekable input) as the initial buffer size.
     /// </summary>
-    private static int CheckSeekableRemaining(Stream input, long maxBytes, string format)
+    public static int CheckSeekableRemaining(Stream input, long maxBytes, string format)
     {
         if (!input.CanSeek)
         {
@@ -149,7 +150,7 @@ internal static class ImageIO
     {
         if (bytes < 0 || bytes > limits.MaxPixelBufferBytes || bytes > Array.MaxLength)
         {
-            throw ImageCodecException.LimitExceeded($"{format}: {what} of {bytes} bytes exceeds the {limits.MaxPixelBufferBytes} byte limit");
+            throw ImageCodecException.PixelLimitExceeded($"{format}: {what} of {bytes} bytes exceeds the {limits.MaxPixelBufferBytes} byte limit");
         }
 
         return (int)bytes;
@@ -161,8 +162,20 @@ internal static class ImageIO
         long stride = pixelFormat == PixelFormat.Mono1
             ? (width + 7L) / 8
             : (long)width * (pixelFormat.GetBitsPerPixel() / 8);
-        return CheckBuffer(stride * height, limits, format, "pixel buffer");
+        Int128 bytes = (Int128)stride * height;
+        if (bytes < 0 || bytes > limits.MaxPixelBufferBytes || bytes > Array.MaxLength)
+        {
+            throw ImageCodecException.PixelLimitExceeded($"{format}: pixel buffer of {bytes} bytes exceeds the {limits.MaxPixelBufferBytes} byte limit");
+        }
+
+        return (int)bytes;
     }
+
+    /// <summary>How many bytes are inflated between two checks of the cancellation token.</summary>
+    private const int InflateChunk = 1024 * 1024;
+
+    /// <summary>How many bytes are compressed between two checks of the cancellation token.</summary>
+    private const int DeflateChunk = 256 * 1024;
 
     /// <summary>
     /// Inflates a zlib stream into exactly <paramref name="output"/>.Length bytes and verifies that the stream
@@ -174,56 +187,39 @@ internal static class ImageIO
     /// costs no more than the buffer itself.
     /// </remarks>
     /// <exception cref="ImageCodecException">The data is corrupt, truncated, overlong or fails its checksum.</exception>
-    public static void InflateExact(ReadOnlyMemory<byte> compressed, Span<byte> output, string format, string what)
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public static void InflateExact(
+        ReadOnlyMemory<byte> compressed, Span<byte> output, string format, string what, CancellationToken cancellationToken = default)
     {
-        if (compressed.Length < 6)
+        using var reader = new ZlibReader(new ReadOnlyMemoryStream(compressed), ZlibReader.ReadTrailer(compressed.Span), output.Length, format, what);
+        while (!output.IsEmpty)
         {
-            throw new ImageCodecException($"{format}: {what} is truncated (zlib stream too short)");
+            cancellationToken.ThrowIfCancellationRequested();
+            int length = Math.Min(InflateChunk, output.Length);
+            reader.ReadExactly(output[..length]);
+            output = output[length..];
         }
 
-        try
-        {
-            using var source = new ReadOnlyMemoryStream(compressed);
-            using var inflater = new ZLibStream(source, CompressionMode.Decompress);
-
-            int total = 0;
-            while (total < output.Length)
-            {
-                int read = inflater.Read(output[total..]);
-                if (read == 0)
-                {
-                    throw new ImageCodecException($"{format}: {what} is truncated ({total} of {output.Length} bytes)");
-                }
-
-                total += read;
-            }
-
-            Span<byte> probe = stackalloc byte[1];
-            if (inflater.Read(probe) != 0)
-            {
-                throw new ImageCodecException($"{format}: {what} holds more data than the expected {output.Length} bytes");
-            }
-        }
-        catch (Exception ex) when (ex is InvalidDataException or IOException)
-        {
-            // IOException: System.IO.Compression.ZLibException (e.g. Z_NEED_DICT for a zlib header with FDICT set).
-            throw new ImageCodecException($"{format}: corrupt deflate data in {what} ({ex.Message})", ex);
-        }
-
-        uint stored = BinaryPrimitives.ReadUInt32BigEndian(compressed.Span[^4..]);
-        if (stored != Adler32(output))
-        {
-            throw new ImageCodecException($"{format}: Adler-32 mismatch in {what} (missing or corrupt zlib trailer)");
-        }
+        reader.ReadEnd();
     }
 
     /// <summary>The Adler-32 checksum (RFC 1950 §8.2) of <paramref name="data"/>.</summary>
-    public static uint Adler32(ReadOnlySpan<byte> data)
+    public static uint Adler32(ReadOnlySpan<byte> data) => Adler32(1, data);
+
+    /// <summary>Continues an Adler-32 checksum computed over earlier data (1 for none) with more data.</summary>
+    public static uint Adler32(uint adler, ReadOnlySpan<byte> data)
     {
-        const uint Mod = 65521;
-        const int MaxBlock = 5552; // largest n for which 255n(n+1)/2 + (n+1)(Mod-1) fits in 32 bits
-        uint a = 1;
-        uint b = 0;
+        const int MinVectorData = 1024; // compiling the vector method takes longer than summing the bytes of an icon
+        const int MaxBlock = 5552; // largest n for which 255n(n+1)/2 + (n+1)(AdlerModulus-1) fits in 32 bits
+        uint a = adler & 0xFFFF;
+        uint b = adler >> 16;
+        if (Vector128.IsHardwareAccelerated && data.Length >= MinVectorData)
+        {
+            int vectors = data.Length & ~(Vector128<byte>.Count - 1);
+            AddVectors(ref a, ref b, data[..vectors]);
+            data = data[vectors..];
+        }
+
         while (!data.IsEmpty)
         {
             int n = Math.Min(MaxBlock, data.Length);
@@ -233,12 +229,49 @@ internal static class ImageIO
                 b += a;
             }
 
-            a %= Mod;
-            b %= Mod;
+            a %= AdlerModulus;
+            b %= AdlerModulus;
             data = data[n..];
         }
 
         return (b << 16) | a;
+    }
+
+    private const uint AdlerModulus = 65521;
+
+    /// <summary>
+    /// Adds whole 16-byte vectors to the two sums of an Adler-32 checksum. Byte k of a vector counts 16 - k times in the
+    /// second sum, plus 16 times for every later vector.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void AddVectors(ref uint a, ref uint b, ReadOnlySpan<byte> data)
+    {
+        const int MaxBlock = 2048; // 128 vectors: two column sums of up to 128 * 255 each still add up to 16 bits
+        while (!data.IsEmpty)
+        {
+            int n = Math.Min(MaxBlock, data.Length);
+            Vector128<ushort> lower = default; // sums of each of the first eight columns
+            Vector128<ushort> upper = default;
+            Vector128<uint> earlier = default; // for each vector, the sum of the ones before it (split over four lanes)
+            for (int i = 0; i < n; i += Vector128<byte>.Count)
+            {
+                Vector128<ushort> columns = lower + upper;
+                earlier += Vector128.WidenLower(columns) + Vector128.WidenUpper(columns);
+                Vector128<byte> bytes = Vector128.Create(data[i..]);
+                lower += Vector128.WidenLower(bytes);
+                upper += Vector128.WidenUpper(bytes);
+            }
+
+            Vector128<uint> weighted =
+                (Vector128.WidenLower(lower) * Vector128.Create(16u, 15, 14, 13))
+                + (Vector128.WidenUpper(lower) * Vector128.Create(12u, 11, 10, 9))
+                + (Vector128.WidenLower(upper) * Vector128.Create(8u, 7, 6, 5))
+                + (Vector128.WidenUpper(upper) * Vector128.Create(4u, 3, 2, 1));
+            Vector128<ushort> all = lower + upper;
+            b = (b + ((uint)n * a) + (16 * Vector128.Sum(earlier)) + Vector128.Sum(weighted)) % AdlerModulus;
+            a = (a + Vector128.Sum(Vector128.WidenLower(all) + Vector128.WidenUpper(all))) % AdlerModulus;
+            data = data[n..];
+        }
     }
 
     /// <summary>
@@ -295,7 +328,7 @@ internal static class ImageIO
     /// of its pixel format (see <see cref="AttachIccProfile(RasterImage, byte[], bool)"/>).
     /// </summary>
     public static RasterImage AttachIccProfile(RasterImage image, byte[]? profile) =>
-        AttachIccProfile(image, profile, sourceGray: image.Format is PixelFormat.Gray8 or PixelFormat.Mono1);
+        AttachIccProfile(image, profile, sourceGray: image.Format.IsGrayFamily());
 
     /// <summary>
     /// Attaches a decoded ICC profile to a freshly decoded (so owned) image, validating it structurally and against the
@@ -315,16 +348,72 @@ internal static class ImageIO
         && Color.IccProfile.IsStructurallyValid(image.IccProfile, out Color.IccColorSpace colorSpace)
         && colorSpace == (grayChannels ? Color.IccColorSpace.Gray : Color.IccColorSpace.Rgb);
 
-    /// <summary>Compresses <paramref name="data"/> as a zlib stream.</summary>
-    public static byte[] ZlibCompress(ReadOnlySpan<byte> data)
+    /// <summary>Compresses <paramref name="data"/> as a zlib stream, checking for cancellation between chunks.</summary>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public static byte[] ZlibCompress(ReadOnlySpan<byte> data, CancellationToken cancellationToken = default)
     {
         using var output = new MemoryStream();
         using (var zlib = new ZLibStream(output, CompressionLevel.Optimal, leaveOpen: true))
         {
-            zlib.Write(data);
+            while (!data.IsEmpty)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                int length = Math.Min(DeflateChunk, data.Length);
+                zlib.Write(data[..length]);
+                data = data[length..];
+            }
         }
 
         return output.ToArray();
+    }
+
+    /// <summary>Reverses TIFF Predictor 2 (horizontal differencing) in place on one 8-bit or 16-bit big-endian row.</summary>
+    public static void UndoHorizontalDifferencing(Span<byte> row, int samplesPerPixel, int bitsPerSample)
+    {
+        if (bitsPerSample == 8)
+        {
+            for (int i = samplesPerPixel; i < row.Length; i++)
+            {
+                row[i] += row[i - samplesPerPixel];
+            }
+        }
+        else
+        {
+            int byteStride = samplesPerPixel * 2;
+            for (int i = byteStride; i + 1 < row.Length; i += 2)
+            {
+                int value = BinaryPrimitives.ReadUInt16BigEndian(row[i..]) + BinaryPrimitives.ReadUInt16BigEndian(row[(i - byteStride)..]);
+                BinaryPrimitives.WriteUInt16BigEndian(row[i..], (ushort)value);
+            }
+        }
+    }
+
+    /// <summary>Validates that <see cref="DecodeOptions.StartPage"/> and <see cref="DecodeOptions.PageCount"/> are not negative.</summary>
+    /// <exception cref="ArgumentOutOfRangeException">Either value is negative.</exception>
+    public static void ValidatePageRange(DecodeOptions? options)
+    {
+        if (options is not null && (options.StartPage < 0 || options.PageCount < 0))
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "StartPage and PageCount must not be negative.");
+        }
+    }
+
+    /// <summary>
+    /// Validates the page range of <paramref name="options"/> against a multi-page document with <paramref name="totalPages"/>
+    /// pages and returns the starting index and clamped page count.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">The range is negative or starts after the last page.</exception>
+    public static (int Start, int Count) ResolvePageRange(DecodeOptions options, int totalPages)
+    {
+        ValidatePageRange(options);
+        int start = options.StartPage ?? 0;
+        if (start >= totalPages)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), $"StartPage {start} is beyond the last page ({totalPages} pages).");
+        }
+
+        int count = Math.Min(options.PageCount ?? int.MaxValue, totalPages - start);
+        return (start, count);
     }
 
     /// <summary>
@@ -344,12 +433,8 @@ internal static class ImageIO
             return true;
         }
 
+        ValidatePageRange(options);
         int start = options.StartPage ?? 0;
-        if (start < 0 || options.PageCount < 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(options), "StartPage and PageCount must not be negative.");
-        }
-
         if (start >= 1)
         {
             throw new ArgumentOutOfRangeException(nameof(options), $"StartPage {start} is beyond the last page (1 page).");
@@ -359,7 +444,7 @@ internal static class ImageIO
     }
 
     /// <summary>Returns the first page of a document as a raster, for single-image encoders.</summary>
-    public static RasterImage RenderFirstPage(Document document, double dpi, string format)
+    public static RasterImage RenderFirstPage(Document document, double dpi, string format, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(document);
         if (document.PageCount == 0)
@@ -367,7 +452,7 @@ internal static class ImageIO
             throw new ArgumentException($"{format}: the document has no pages to encode", nameof(document));
         }
 
-        return document.Pages[0].RenderToRaster(dpi);
+        return document.Pages[0].RenderToRaster(dpi, cancellationToken);
     }
 
     /// <summary>

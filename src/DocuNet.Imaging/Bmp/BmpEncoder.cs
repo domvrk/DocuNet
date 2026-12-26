@@ -5,9 +5,15 @@ namespace DocuNet.Imaging.Bmp;
 
 /// <summary>
 /// Writes one raster as a bottom-up Windows bitmap: a 40-byte <c>BITMAPINFOHEADER</c> for opaque formats, and for
-/// <c>Rgba32</c> a 108-byte <c>BITMAPV4HEADER</c> with <c>BI_BITFIELDS</c> BGRA masks and the sRGB color space, so
-/// that standard readers keep the alpha channel, fully transparent pixels included.
+/// <c>Rgba32</c>/<c>Bgra32</c> a 108-byte <c>BITMAPV4HEADER</c> with <c>BI_BITFIELDS</c> BGRA masks and the sRGB color
+/// space, so that standard readers keep the alpha channel, fully transparent pixels included.
 /// </summary>
+/// <remarks>
+/// <c>Bgra32</c> and <c>Bgr24</c> rows are already in the bitmap's byte order and are copied as they are. BMP has no
+/// 16-bit-per-channel or gray + alpha layout, so <c>Rgba64</c> and <c>GrayAlpha16</c> are written as 32-bit BGRA,
+/// <c>Rgb48</c> as 24-bit BGR and <c>Gray16</c> as 8-bit gray, each 16-bit channel rounded to 8 bits. Nor can it store
+/// an EXIF orientation, so the pixels of an image with one are turned upright (see <see cref="RasterImage.AutoOrient"/>).
+/// </remarks>
 internal static class BmpEncoder
 {
     private const int FileHeaderSize = 14;
@@ -18,22 +24,38 @@ internal static class BmpEncoder
     private const double MetresPerInch = 0.0254;
 
     /// <exception cref="InvalidOperationException">The bitmap would exceed the 4 GiB size limit of the format.</exception>
-    public static void Encode(RasterImage image, Stream output)
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public static void Encode(RasterImage image, Stream output, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(image);
         ArgumentNullException.ThrowIfNull(output);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (image.Orientation is { } orientation && orientation != ExifOrientation.TopLeft)
+        {
+            image = image.AutoOrient();
+        }
+
+        image = image.Format switch
+        {
+            PixelFormat.Rgba64 or PixelFormat.GrayAlpha16 => image.ConvertTo(PixelFormat.Bgra32),
+            PixelFormat.Rgb48 => image.ConvertTo(PixelFormat.Bgr24),
+            PixelFormat.Gray16 => image.ConvertTo(PixelFormat.Gray8),
+            _ => image,
+        };
 
         (int bitsPerPixel, int paletteEntries) = image.Format switch
         {
-            PixelFormat.Rgba32 => (32, 0),
-            PixelFormat.Rgb24 => (24, 0),
+            PixelFormat.Rgba32 or PixelFormat.Bgra32 => (32, 0),
+            PixelFormat.Rgb24 or PixelFormat.Bgr24 => (24, 0),
             PixelFormat.Gray8 => (8, 256),
             _ => (1, 2), // Mono1: index 0 = black, 1 = white, exactly the Mono1 bits
         };
 
-        int headerSize = image.Format == PixelFormat.Rgba32 ? V4HeaderSize : InfoHeaderSize;
-        int stride = checked((((image.Width * bitsPerPixel) + 31) / 32) * 4);
-        long imageSize = (long)stride * image.Height;
+        int headerSize = image.Format is PixelFormat.Rgba32 or PixelFormat.Bgra32 ? V4HeaderSize : InfoHeaderSize;
+        // In long: Width × 32 overflows int for widths above 67,108,863 pixels.
+        long stride = ((((long)image.Width * bitsPerPixel) + 31) / 32) * 4;
+        long imageSize = stride * image.Height;
         long pixelOffset = FileHeaderSize + headerSize + (paletteEntries * 4L);
         long fileSize = pixelOffset + imageSize;
         if (fileSize > uint.MaxValue)
@@ -76,6 +98,7 @@ internal static class BmpEncoder
         byte[] row = new byte[stride];
         for (int y = image.Height - 1; y >= 0; y--)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             Array.Clear(row);
             FillRow(image, image.GetReadOnlyRowSpan(y), row);
             output.Write(row);
@@ -128,6 +151,12 @@ internal static class BmpEncoder
                     row[i + 2] = source[i];
                 }
 
+                break;
+            case PixelFormat.Bgra32:
+                source[..(width * 4)].CopyTo(row);
+                break;
+            case PixelFormat.Bgr24:
+                source[..(width * 3)].CopyTo(row);
                 break;
             case PixelFormat.Gray8:
                 source[..width].CopyTo(row);

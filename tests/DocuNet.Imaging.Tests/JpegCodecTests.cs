@@ -68,6 +68,18 @@ public sealed class JpegCodecTests
     }
 
     [Fact]
+    public void Jpeg_Uses_Quality_90_When_EncodeOptions_Quality_Is_Not_Set()
+    {
+        var codec = new JpegCodec();
+        RasterImage image = Smooth(32, 32, PixelFormat.Rgb24);
+
+        byte[] unspecified = Encode(codec, image);
+        Assert.Equal(Encode(codec, image, new EncodeOptions { Quality = 90 }), unspecified);
+        Assert.Equal(unspecified, Encode(codec, image, new EncodeOptions { RenderDpi = 300 }));
+        Assert.NotEqual(unspecified, Encode(codec, image, new EncodeOptions { Quality = 30 }));
+    }
+
+    [Fact]
     public void RoundTrip_Preserves_Dpi()
     {
         RasterImage source = Smooth(16, 16, PixelFormat.Rgb24, dpiX: 300, dpiY: 200);
@@ -156,13 +168,22 @@ public sealed class JpegCodecTests
     }
 
     [Fact]
-    public void Rejects_Progressive_And_Malformed_Files()
+    public void Rejects_Unsupported_Processes_And_Malformed_Files()
     {
         byte[] jpeg = Encode(_codec, Smooth(16, 16, PixelFormat.Rgb24));
 
+        // Lossless, hierarchical, arithmetic-coded and progressive arithmetic-coded frames.
+        foreach (byte marker in new byte[] { 0xC3, 0xC5, 0xC9, 0xCA })
+        {
+            byte[] unsupported = (byte[])jpeg.Clone();
+            unsupported[FindMarker(unsupported, 0xC0) + 1] = marker;
+            Assert.Contains("unsupported", Assert.Throws<ImageCodecException>(() => Decode(_codec, unsupported)).Message);
+        }
+
+        // A progressive frame whose scan is a sequential one.
         byte[] progressive = (byte[])jpeg.Clone();
         progressive[FindMarker(progressive, 0xC0) + 1] = 0xC2;
-        Assert.Contains("unsupported", Assert.Throws<ImageCodecException>(() => Decode(_codec, progressive)).Message);
+        Assert.Contains("spectral selection", Assert.Throws<ImageCodecException>(() => Decode(_codec, progressive)).Message);
 
         Assert.Throws<ImageCodecException>(() => Decode(_codec, jpeg[..(FindMarker(jpeg, 0xDA) - 1)])); // no scan
         Assert.Throws<ImageCodecException>(() => Decode(_codec, [0xFF, 0xD8, 0xFF]));
@@ -276,6 +297,56 @@ public sealed class JpegCodecTests
 
             Assert.Equal(new RgbaColor(128, 128, 128), decoded.GetPixel(0, 0));
             Assert.Equal(new RgbaColor(128, 128, 128), decoded.GetPixel(15, 15));
+        }
+    }
+
+    [Fact]
+    public void Adobe_App14_Transform_Takes_Precedence_Over_Rgb_Component_Ids()
+    {
+        // Three uniform planes storing (Y=80, Cb=200, Cr=50): in raw RGB that is (80, 200, 50),
+        // whereas YCbCr->RGB produces (~0, ~111, ~208).
+        RasterImage[] planes =
+        [
+            JpegTestWriter.Plane(8, 8, (_, _) => 80),
+            JpegTestWriter.Plane(8, 8, (_, _) => 200),
+            JpegTestWriter.Plane(8, 8, (_, _) => 50),
+        ];
+
+        byte[] withAdobeYcc = JpegTestWriter.Merge(planes, progressive: false, extraSegments: JpegTestWriter.Adobe(1));
+        PatchThreeComponentIdsToRgb(withAdobeYcc);
+
+        // Adobe APP14 transform = 1 must take precedence over 'R','G','B' component IDs and decode as YCbCr.
+        RasterImage decodedYcc = DecodeSingle(_codec, withAdobeYcc);
+        AssertColorNear(new RgbaColor(0, 111, 208), decodedYcc.GetPixel(4, 4), 2);
+
+        // Without Adobe APP14 (and without an external ColorTransform), 'R','G','B' component IDs decode as RGB.
+        byte[] withoutAdobe = JpegTestWriter.Merge(planes, progressive: false);
+        PatchThreeComponentIdsToRgb(withoutAdobe);
+        RasterImage decodedRgb = DecodeSingle(_codec, withoutAdobe);
+        AssertColorNear(new RgbaColor(80, 200, 50), decodedRgb.GetPixel(4, 4), 2);
+
+        // An external ColorTransform = 1 also overrides 'R','G','B' component IDs when no Adobe marker is present.
+        RasterImage decodedHintYcc = JpegDecoder.Decode(withoutAdobe, ImageDecodeLimits.Default, colorTransform: 1);
+        AssertColorNear(new RgbaColor(0, 111, 208), decodedHintYcc.GetPixel(4, 4), 2);
+    }
+
+    private static void PatchThreeComponentIdsToRgb(byte[] jpeg)
+    {
+        ReadOnlySpan<byte> rgbIds = "RGB"u8;
+        int scanIndex = 0;
+        foreach ((byte marker, int start, int _) in JpegTestWriter.Segments(jpeg))
+        {
+            if (marker == 0xC0)
+            {
+                for (int i = 0; i < 3; i++)
+                {
+                    jpeg[start + 10 + (i * 3)] = rgbIds[i];
+                }
+            }
+            else if (marker == 0xDA)
+            {
+                jpeg[start + 5] = rgbIds[scanIndex++];
+            }
         }
     }
 

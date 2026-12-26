@@ -86,7 +86,8 @@ internal sealed class TableLayout(LayoutContext context, LayoutEngine engine)
         int r = 0;
         while (r < table.Rows.Count)
         {
-            int end = GroupEnd(table, r);
+            int limit = r < headerCount ? headerCount : table.Rows.Count;
+            int end = GroupEnd(table, r, limit);
             int mark = context.Items.Count;
             double height = LayoutGroup(table, r, end, cursor, geometry, paginate: false);
             if (context.Paginate && context.Crosses(cursor, height) && context.AtPageTop(cursor))
@@ -143,9 +144,9 @@ internal sealed class TableLayout(LayoutContext context, LayoutEngine engine)
             }
 
             cursor += height + geometry.Spacing;
-            if (end == headerCount)
+            if (r < headerCount)
             {
-                headerHeight = cursor - geometry.Spacing - headerTop;
+                headerHeight += (r > 0 ? geometry.Spacing : 0) + height;
             }
 
             r = end;
@@ -154,15 +155,15 @@ internal sealed class TableLayout(LayoutContext context, LayoutEngine engine)
         return cursor;
     }
 
-    /// <summary>The end (exclusive) of the smallest run of rows starting at <paramref name="start"/> that no row span crosses.</summary>
-    private static int GroupEnd(TableBox table, int start)
+    /// <summary>The end (exclusive) of the smallest run of rows starting at <paramref name="start"/> that no row span crosses, clamped to <paramref name="limit"/>.</summary>
+    private static int GroupEnd(TableBox table, int start, int limit)
     {
         int end = start + 1;
-        for (int r = start; r < end && r < table.Rows.Count; r++)
+        for (int r = start; r < end && r < limit; r++)
         {
             foreach (TableCell cell in table.Rows[r].Cells)
             {
-                end = Math.Max(end, Math.Min(table.Rows.Count, r + cell.RowSpan));
+                end = Math.Max(end, Math.Min(limit, r + cell.RowSpan));
             }
         }
 
@@ -361,7 +362,6 @@ internal sealed class TableLayout(LayoutContext context, LayoutEngine engine)
             }
         }
 
-        table.ColumnCount = columns;
         return columns;
     }
 

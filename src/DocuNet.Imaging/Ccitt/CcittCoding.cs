@@ -1,4 +1,7 @@
+using System.Buffers.Binary;
 using System.Numerics;
+using DocuNet.Core.Imaging;
+using DocuNet.Imaging.Internal;
 
 namespace DocuNet.Imaging.Ccitt;
 
@@ -17,6 +20,93 @@ internal static class CcittCoding
 {
     /// <summary>The 12-bit end-of-line code <c>000000000001</c>.</summary>
     public const int EndOfLine = 1;
+
+    /// <summary>
+    /// <paramref name="image"/> as <c>Mono1</c>, the only format CCITT coding stores. It has no alpha channel, so an image
+    /// with one is composited over white first (as the JPEG encoder does): transparent areas become white instead of
+    /// whatever colour is stored under them, which is usually black. <c>Rgba64</c> is composited and reduced to gray at 16
+    /// bits, so opaque pixels get the same threshold decision as in <see cref="RasterImage.ConvertTo(PixelFormat, byte)"/>.
+    /// </summary>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public static RasterImage ToBilevel(RasterImage image, CancellationToken cancellationToken = default)
+    {
+        if (image.Format == PixelFormat.Mono1)
+        {
+            return image;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        RasterImage opaque = image.Format switch
+        {
+            PixelFormat.Rgba64 => FlattenOverWhite64(image, cancellationToken),
+            _ when image.Format.HasAlpha() => FlattenOverWhite(image, cancellationToken),
+            _ => image,
+        };
+        RasterImage mono = opaque.ConvertTo(PixelFormat.Mono1);
+        cancellationToken.ThrowIfCancellationRequested();
+        return mono;
+    }
+
+    private static RasterImage FlattenOverWhite64(RasterImage image, CancellationToken cancellationToken)
+    {
+        RasterImage flat = image.ConvertTo(PixelFormat.Rgba64); // a copy
+        for (int y = 0; y < flat.Height; y++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Span<byte> row = flat.GetRowSpan(y);
+            for (int i = 0; i + 8 <= row.Length; i += 8)
+            {
+                uint alpha = BinaryPrimitives.ReadUInt16LittleEndian(row[(i + 6)..]);
+                if (alpha == ushort.MaxValue)
+                {
+                    continue;
+                }
+
+                for (int c = i; c < i + 6; c += 2)
+                {
+                    // At most 65535 * 65535 + 32767, which fits 32 bits.
+                    uint value = BinaryPrimitives.ReadUInt16LittleEndian(row[c..]);
+                    uint blended = ((value * alpha) + (ushort.MaxValue * (ushort.MaxValue - alpha)) + 32767) / ushort.MaxValue;
+                    BinaryPrimitives.WriteUInt16LittleEndian(row[c..], (ushort)blended);
+                }
+
+                BinaryPrimitives.WriteUInt16LittleEndian(row[(i + 6)..], ushort.MaxValue);
+            }
+        }
+
+        return flat;
+    }
+
+    private static RasterImage FlattenOverWhite(RasterImage image, CancellationToken cancellationToken)
+    {
+        // Gray stays gray, so a gray ICC profile keeps matching the pixels. ConvertTo always copies: the blend below
+        // never touches the caller's image.
+        bool gray = image.Format == PixelFormat.GrayAlpha16;
+        RasterImage flat = image.ConvertTo(gray ? PixelFormat.GrayAlpha16 : PixelFormat.Rgba32);
+        int channels = gray ? 2 : 4;
+        for (int y = 0; y < flat.Height; y++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Span<byte> row = flat.GetRowSpan(y);
+            for (int i = 0; i + channels <= row.Length; i += channels)
+            {
+                int alpha = row[i + channels - 1];
+                if (alpha == 255)
+                {
+                    continue;
+                }
+
+                for (int c = 0; c < channels - 1; c++)
+                {
+                    row[i + c] = (byte)(((row[i + c] * alpha) + (255 * (255 - alpha)) + 127) / 255);
+                }
+
+                row[i + channels - 1] = 255;
+            }
+        }
+
+        return flat;
+    }
 
     /// <summary>The bytes of the two change-position buffers that decoding or encoding a row of <paramref name="width"/> pixels needs.</summary>
     public static long ScratchBytes(int width) => 2L * sizeof(int) * ((long)width + LineBuffers.Sentinels);
@@ -417,32 +507,33 @@ internal static class CcittCoding
     // Shared helpers
     // ---------------------------------------------------------------------------------------------------------
 
-    /// <summary>Checks the arguments of a decode call; returns the row stride.</summary>
-    public static int CheckDecodeArguments(int outputLength, int width, int rows, string paramName)
+    /// <summary>Checks the buffer arguments of an encode or decode call; returns the row stride.</summary>
+    public static int CheckBufferArguments(int bufferLength, int width, int rows, string paramName)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
         ArgumentOutOfRangeException.ThrowIfNegative(rows);
         long stride = ((long)width + 7) / 8;
-        if (stride * rows > outputLength)
+        if (stride * rows > bufferLength)
         {
-            throw new ArgumentException($"The output holds {outputLength} bytes but {rows} rows need {stride * rows}.", paramName);
+            throw new ArgumentException($"The {paramName} holds {bufferLength} bytes but {rows} rows need {stride * rows}.", paramName);
         }
 
         return (int)stride;
     }
 
-    /// <summary>Checks the arguments of an encode call; returns the row stride.</summary>
-    public static int CheckEncodeArguments(int inputLength, int width, int rows, string paramName)
+    /// <summary>Validates decode limits for a <c>Mono1</c> CCITT image and allocates its pixel buffer.</summary>
+    public static byte[] AllocateDecodeImageBuffer(int inputLength, int width, int height, ImageDecodeLimits? limits, string format)
     {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
-        ArgumentOutOfRangeException.ThrowIfNegative(rows);
-        long stride = ((long)width + 7) / 8;
-        if (stride * rows > inputLength)
+        limits ??= ImageDecodeLimits.Default;
+        if (inputLength > limits.MaxInputBytes)
         {
-            throw new ArgumentException($"The input holds {inputLength} bytes but {rows} rows need {stride * rows}.", paramName);
+            throw ImageCodecException.LimitExceeded($"{format}: the {inputLength} byte stream exceeds the {limits.MaxInputBytes} byte input limit");
         }
 
-        return (int)stride;
+        ImageIO.CheckDimensions(width, height, limits, format);
+        int pixelBytes = ImageIO.CheckPixelBuffer(width, height, PixelFormat.Mono1, limits, format);
+        ImageIO.CheckBuffer(ScratchBytes(width), limits, format, "change-position buffers");
+        return new byte[pixelBytes];
     }
 
     /// <summary>Returns a copy of <paramref name="data"/> with the bits of every byte reversed (TIFF FillOrder 2 ↔ 1).</summary>

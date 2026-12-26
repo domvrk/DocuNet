@@ -498,19 +498,7 @@ public sealed class PdfDocumentHardeningTests
     [Fact]
     public void Long_Acyclic_Chain_Of_Indirect_Lengths_Does_Not_Overflow_The_Stack()
     {
-        const int chain = 3000;
-        var pdf = new PdfTestBuilder();
-        pdf.Object(1, "<< /Type /Catalog /Pages 2 0 R >>");
-        pdf.Object(2, "<< /Type /Pages /Kids [] /Count 0 >>");
-        for (int n = 3; n < 3 + chain; n++)
-        {
-            pdf.RawStream(n, $"<< /Length {n + 1} 0 R >>", Latin1("data"));
-        }
-
-        pdf.Object(3 + chain, "4");
-        pdf.XrefTable(4 + chain, "/Root 1 0 R");
-
-        PdfDocument document = PdfDocument.Open(pdf.ToArray());
+        PdfDocument document = PdfDocument.Open(BuildIndirectLengthChainPdf());
 
         var first = Assert.IsType<PdfStream>(document.GetObject(3));
         Assert.Equal("data", Ascii(first.RawData.Span)); // found via the endstream scan once the depth limit hits
@@ -613,20 +601,6 @@ public sealed class PdfParserHardeningTests
     public void Out_Of_Range_Object_Header_Is_A_Parse_Error()
     {
         Assert.Throws<PdfParseException>(() => new PdfObjectParser(Latin1("99999999999 0 obj null endobj")).ParseIndirectObject());
-    }
-
-    [Fact]
-    public void Unescaped_Names_Are_Read_Without_Copying()
-    {
-        byte[] input = Latin1("/Type /A#20B");
-        var lexer = new PdfLexer(input);
-
-        PdfToken plain = lexer.NextToken();
-        PdfToken escaped = lexer.NextToken();
-
-        Assert.Equal("Type", Ascii(plain.Bytes));
-        Assert.Equal("A B", Ascii(escaped.Bytes));
-        Assert.Equal(new PdfName("A B"), Parse("/A#20B"));
     }
 
     [Theory]

@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using DocuNet.Core.Imaging;
+using DocuNet.Core.Internal;
 
 namespace DocuNet.Pdf.Writing;
 
@@ -43,15 +44,19 @@ public sealed class PdfPageBuilder
     /// <summary>The default line height of <see cref="DrawParagraph"/>, as a multiple of the font size.</summary>
     public const double DefaultParagraphLineHeight = 1.25;
 
-    private readonly StringBuilder _content = new();
+    private readonly ContentBuffer _content = new();
     private readonly SortedSet<PdfStandardFont> _fonts = [];
     private readonly SortedDictionary<string, AlphaState> _extGStates = new(StringComparer.Ordinal);
     private readonly List<(string Name, PdfDocumentBuilder.ImageEntry Image)> _images = [];
+    private readonly PdfDocumentBuilder.ImageEntryCache _imageCache;
     private bool _completed;
 
-    internal PdfPageBuilder(PdfPageSize size)
+    /// <param name="size">The page size.</param>
+    /// <param name="imageCache">The images already drawn in the document this page belongs to (null for a page of its own).</param>
+    internal PdfPageBuilder(PdfPageSize size, PdfDocumentBuilder.ImageEntryCache? imageCache = null)
     {
         Size = size;
+        _imageCache = imageCache ?? new PdfDocumentBuilder.ImageEntryCache();
     }
 
     /// <summary>The page size; its <see cref="PdfPageSize.Width"/> and <see cref="PdfPageSize.Height"/> bound the drawing area.</summary>
@@ -132,7 +137,7 @@ public sealed class PdfPageBuilder
         ValidateSize(maxWidth, nameof(maxWidth));
         PdfStandardFontMetrics.ValidateFontSize(fontSize, nameof(fontSize));
         PdfStandardFontMetrics.EnsureDefined(font);
-        ValidatePositive(lineHeightMultiplier, nameof(lineHeightMultiplier));
+        Guard.ThrowIfNotFinitePositive(lineHeightMultiplier);
         double lineHeight = fontSize * lineHeightMultiplier;
         ValidateLineHeight(lineHeight, nameof(lineHeightMultiplier));
         double firstBaseline = topY - fontSize;
@@ -163,13 +168,11 @@ public sealed class PdfPageBuilder
         ValidateZeroOrSize(lineWidth, nameof(lineWidth));
 
         RgbaColor stroke = color ?? RgbaColor.Black;
-        var ops = new Operators();
-        ops.Add("q");
-        ops.AddAlpha(fill: null, stroke: stroke.A);
-        ops.Add($"{N(lineWidth)} w {Rgb(stroke)} RG");
-        ops.Add($"{N(x1)} {N(y1)} m {N(x2)} {N(y2)} l S");
-        ops.Add("Q");
-        Commit(ops);
+        AlphaState? alpha = BeginOperators(fill: null, stroke: stroke.A);
+        _content.AppendLine($"{lineWidth} w {stroke} RG");
+        _content.AppendLine($"{x1} {y1} m {x2} {y2} l S");
+        _content.AppendLine("Q"u8);
+        Commit(alpha);
         return this;
     }
 
@@ -201,17 +204,15 @@ public sealed class PdfPageBuilder
             strokeColor = RgbaColor.Black;
         }
 
-        var ops = new Operators();
-        ops.Add("q");
-        ops.AddAlpha(fillColor?.A, strokeColor?.A);
+        AlphaState? alpha = BeginOperators(fillColor?.A, strokeColor?.A);
         if (fillColor is { } fill)
         {
-            ops.Add($"{Rgb(fill)} rg");
+            _content.AppendLine($"{fill} rg");
         }
 
         if (strokeColor is { } stroke)
         {
-            ops.Add($"{N(strokeWidth)} w {Rgb(stroke)} RG");
+            _content.AppendLine($"{strokeWidth} w {stroke} RG");
         }
 
         string paint = (fillColor, strokeColor) switch
@@ -220,9 +221,9 @@ public sealed class PdfPageBuilder
             (not null, null) => "f",
             _ => "S",
         };
-        ops.Add($"{N(x)} {N(y)} {N(width)} {N(height)} re {paint}");
-        ops.Add("Q");
-        Commit(ops);
+        _content.AppendLine($"{x} {y} {width} {height} re {paint}");
+        _content.AppendLine("Q"u8);
+        Commit(alpha);
         return this;
     }
 
@@ -230,7 +231,9 @@ public sealed class PdfPageBuilder
     /// Draws <paramref name="image"/> stretched to the rectangle whose bottom-left corner is
     /// (<paramref name="x"/>, <paramref name="y"/>). The image is embedded like <see cref="PdfDocumentBuilder.AddImagePage"/>
     /// does: <c>Rgba32</c> alpha becomes an <c>/SMask</c> and a matching ICC profile an <c>/ICCBased</c> color space
-    /// (each distinct profile embedded once per document).
+    /// (each distinct profile embedded once per document). Drawing the same image again, on this or another page of the
+    /// document, embeds it only once. Its pixels are drawn as stored: call
+    /// <see cref="RasterImage.AutoOrient"/> first for an image with an EXIF orientation.
     /// </summary>
     /// <param name="image">The image; it is encoded now, so later changes to it do not affect the page.</param>
     /// <param name="x">The left edge, in points.</param>
@@ -248,12 +251,7 @@ public sealed class PdfPageBuilder
         ValidateSize(width, nameof(width));
         ValidateSize(height, nameof(height));
 
-        PdfDocumentBuilder.ImageEntry entry = PdfDocumentBuilder.EncodeImage(image, options);
-        string name = string.Create(CultureInfo.InvariantCulture, $"Im{_images.Count + 1}");
-        var ops = new Operators();
-        ops.Add($"q {N(width)} 0 0 {N(height)} {N(x)} {N(y)} cm /{name} Do Q");
-        Commit(ops, image: (name, entry));
-        return this;
+        return DrawImageEntry(_imageCache.GetOrEncode(image, options), x, y, width, height);
     }
 
     /// <summary>
@@ -279,9 +277,9 @@ public sealed class PdfPageBuilder
         }
 
         string name = existing?.Name ?? string.Create(CultureInfo.InvariantCulture, $"Im{_images.Count + 1}");
-        var ops = new Operators();
-        ops.Add($"q {N(width)} 0 0 {N(height)} {N(x)} {N(y)} cm /{name} Do Q");
-        Commit(ops, image: existing is null ? (name, entry) : null);
+        _content.DiscardPending();
+        _content.AppendLine($"q {width} 0 0 {height} {x} {y} cm /{name} Do Q");
+        Commit(image: existing is null ? (name, entry) : null);
         return this;
     }
 
@@ -302,18 +300,24 @@ public sealed class PdfPageBuilder
         double x1 = centerX + r;
         double y0 = centerY - r;
         double y1 = centerY + r;
-        var ops = new Operators();
-        ops.Add("q");
-        ops.AddAlpha(filled ? color.A : null, filled ? null : color.A);
-        ops.Add(filled ? $"{Rgb(color)} rg" : $"{N(radius * 0.3)} w {Rgb(color)} RG");
-        ops.Add($"{N(x1)} {N(centerY)} m");
-        ops.Add($"{N(x1)} {N(centerY + k)} {N(centerX + k)} {N(y1)} {N(centerX)} {N(y1)} c");
-        ops.Add($"{N(centerX - k)} {N(y1)} {N(x0)} {N(centerY + k)} {N(x0)} {N(centerY)} c");
-        ops.Add($"{N(x0)} {N(centerY - k)} {N(centerX - k)} {N(y0)} {N(centerX)} {N(y0)} c");
-        ops.Add($"{N(centerX + k)} {N(y0)} {N(x1)} {N(centerY - k)} {N(x1)} {N(centerY)} c");
-        ops.Add(filled ? "f" : "s");
-        ops.Add("Q");
-        Commit(ops);
+        AlphaState? alpha = BeginOperators(filled ? color.A : null, filled ? null : color.A);
+        if (filled)
+        {
+            _content.AppendLine($"{color} rg");
+        }
+        else
+        {
+            _content.AppendLine($"{radius * 0.3} w {color} RG");
+        }
+
+        _content.AppendLine($"{x1} {centerY} m");
+        _content.AppendLine($"{x1} {centerY + k} {centerX + k} {y1} {centerX} {y1} c");
+        _content.AppendLine($"{centerX - k} {y1} {x0} {centerY + k} {x0} {centerY} c");
+        _content.AppendLine($"{x0} {centerY - k} {centerX - k} {y0} {centerX} {y0} c");
+        _content.AppendLine($"{centerX + k} {y0} {x1} {centerY - k} {x1} {centerY} c");
+        _content.AppendLine(filled ? "f"u8 : "s"u8);
+        _content.AppendLine("Q"u8);
+        Commit(alpha);
         return this;
     }
 
@@ -326,7 +330,7 @@ public sealed class PdfPageBuilder
         Close();
         return new PdfDocumentBuilder.DrawnPage(
             Size,
-            Encoding.ASCII.GetBytes(_content.ToString()),
+            _content.Committed.ToArray(),
             [.. _fonts],
             [.. _extGStates.Select(kv => (kv.Key, kv.Value))],
             [.. _images]);
@@ -416,85 +420,67 @@ public sealed class PdfPageBuilder
             return;
         }
 
-        var ops = new Operators();
-        ops.Add("q");
-        ops.AddAlpha(color.A, stroke: null);
-        ops.Add($"{Rgb(color)} rg");
-        ops.Add($"BT /{FontResourceName(font)} {N(fontSize)} Tf {N(lineHeight)} TL {N(x)} {N(y)} Td");
+        AlphaState? alpha = BeginOperators(color.A, stroke: null);
+        _content.AppendLine($"{color} rg");
+        _content.AppendLine($"BT /{FontResourceName(font)} {fontSize} Tf {lineHeight} TL {x} {y} Td");
         for (int i = 0; i < lines.Count; i++)
         {
             if (i > 0)
             {
-                ops.Add("T*");
+                _content.AppendLine("T*"u8);
             }
 
             byte[] encoded = PdfStandardFontMetrics.Encode(font, lines[i]);
             if (encoded.Length > 0)
             {
-                ops.Add(LiteralString(encoded) + " Tj");
+                _content.AppendLiteralString(encoded);
+                _content.AppendLine(" Tj"u8);
             }
         }
 
-        ops.Add("ET");
-        ops.Add("Q");
-        Commit(ops, font);
+        _content.AppendLine("ET"u8);
+        _content.AppendLine("Q"u8);
+        Commit(alpha, font);
     }
 
     /// <summary>The page resource name of <paramref name="font"/> (<c>F1</c> for Helvetica ... <c>F14</c> for ZapfDingbats).</summary>
     internal static string FontResourceName(PdfStandardFont font) => string.Create(CultureInfo.InvariantCulture, $"F{(int)font + 1}");
 
-    /// <summary>Writes a PDF literal string <c>(...)</c>, escaping <c>\</c>, parentheses, control and non-ASCII bytes (§7.3.4.2).</summary>
-    internal static string LiteralString(ReadOnlySpan<byte> bytes)
+    private static string[] SplitLines(string text) => text.ReplaceLineEndings("\n").Split('\n');
+
+    /// <summary>
+    /// Starts the operators of one drawing call: saves the graphics state and selects a constant-alpha
+    /// <c>/ExtGState</c>, which is returned, when either alpha is below 255. They are written behind the page's content
+    /// but are not part of it until <see cref="Commit"/>; whatever an earlier call that threw left there is dropped.
+    /// </summary>
+    private AlphaState? BeginOperators(byte? fill, byte? stroke)
     {
-        var builder = new StringBuilder(bytes.Length + 2);
-        builder.Append('(');
-        foreach (byte b in bytes)
+        _content.DiscardPending();
+        _content.AppendLine("q"u8);
+        var state = new AlphaState(fill is < 255 ? fill : null, stroke is < 255 ? stroke : null);
+        if (state.Fill is null && state.Stroke is null)
         {
-            switch (b)
-            {
-                case (byte)'(' or (byte)')' or (byte)'\\':
-                    builder.Append('\\').Append((char)b);
-                    break;
-                case (byte)'\n':
-                    builder.Append("\\n");
-                    break;
-                case (byte)'\r':
-                    builder.Append("\\r");
-                    break;
-                case (byte)'\t':
-                    builder.Append("\\t");
-                    break;
-                case < 0x20 or > 0x7E:
-                    builder.Append('\\')
-                        .Append((char)('0' + ((b >> 6) & 7)))
-                        .Append((char)('0' + ((b >> 3) & 7)))
-                        .Append((char)('0' + (b & 7)));
-                    break;
-                default:
-                    builder.Append((char)b);
-                    break;
-            }
+            return null;
         }
 
-        return builder.Append(')').ToString();
+        _content.AppendLine($"/{state.ResourceName} gs");
+        return state;
     }
-
-    private static string[] SplitLines(string text) => text.ReplaceLineEndings("\n").Split('\n');
 
     /// <summary>
     /// Adds a finished, fully formatted group of operators and the resources it uses to the page. Nothing here can
     /// fail on bad input, so a drawing call either changes the page completely or not at all.
     /// </summary>
-    private void Commit(Operators ops, PdfStandardFont? font = null, (string Name, PdfDocumentBuilder.ImageEntry Image)? image = null)
+    private void Commit(AlphaState? alpha = null, PdfStandardFont? font = null, (string Name, PdfDocumentBuilder.ImageEntry Image)? image = null)
     {
         if (font is { } usedFont)
         {
             _fonts.Add(usedFont);
         }
 
-        if (ops.Alpha is { } alpha)
+        if (alpha is { } usedAlpha)
         {
-            _extGStates[alpha.ResourceName] = alpha;
+            _extGStates[usedAlpha.ResourceName] = usedAlpha;
         }
 
         if (image is { } usedImage)
@@ -502,7 +488,7 @@ public sealed class PdfPageBuilder
             _images.Add(usedImage);
         }
 
-        _content.Append(ops.Text);
+        _content.Commit();
     }
 
     private void EnsureOpen()
@@ -512,10 +498,6 @@ public sealed class PdfPageBuilder
             throw new InvalidOperationException("The page has already been added to the document; draw inside the AddPage callback.");
         }
     }
-
-    private static string Rgb(RgbaColor color) => $"{N(color.R / 255.0)} {N(color.G / 255.0)} {N(color.B / 255.0)}";
-
-    private static string N(double value) => PdfWriter.FormatReal(value);
 
     private static void ValidateCoordinate(double value, string paramName)
     {
@@ -550,38 +532,6 @@ public sealed class PdfPageBuilder
         {
             throw new ArgumentOutOfRangeException(
                 paramName, lineHeight, "The line height (font size × multiplier) must be a finite number of at least 0.001 points.");
-        }
-    }
-
-    private static void ValidatePositive(double value, string paramName)
-    {
-        if (!double.IsFinite(value) || value <= 0)
-        {
-            throw new ArgumentOutOfRangeException(paramName, value, "The value must be a positive, finite number.");
-        }
-    }
-
-    /// <summary>The operators of one drawing call, collected before any of them is added to the page.</summary>
-    private sealed class Operators
-    {
-        public StringBuilder Text { get; } = new();
-
-        /// <summary>The transparency state the operators select, if any.</summary>
-        public AlphaState? Alpha { get; private set; }
-
-        public void Add(string operators) => Text.Append(operators).Append('\n');
-
-        /// <summary>Selects a constant-alpha <c>/ExtGState</c> when either alpha is below 255.</summary>
-        public void AddAlpha(byte? fill, byte? stroke)
-        {
-            var state = new AlphaState(fill is < 255 ? fill : null, stroke is < 255 ? stroke : null);
-            if (state.Fill is null && state.Stroke is null)
-            {
-                return;
-            }
-
-            Alpha = state;
-            Add($"/{state.ResourceName} gs");
         }
     }
 

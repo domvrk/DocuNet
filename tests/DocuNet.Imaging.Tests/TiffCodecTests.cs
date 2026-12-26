@@ -26,61 +26,6 @@ public sealed class TiffCodecTests
     ]);
 
     [Theory]
-    [InlineData(TiffCompression.Deflate)]
-    [InlineData(TiffCompression.Lzw)]
-    [InlineData(TiffCompression.PackBits)]
-    [InlineData(TiffCompression.None)]
-    public void MultiPage_RoundTrip_With_Mixed_Formats_Sizes_And_Dpi(TiffCompression compression)
-    {
-        var codec = new TiffCodec(compression: compression);
-        Document source = MixedDocument();
-
-        byte[] tiff = Encode(codec, source);
-        Document decoded = Decode(codec, tiff);
-
-        Assert.Equal("II*\0"u8.ToArray(), tiff[..4]);
-        Assert.Equal(DocumentFormat.Tiff, decoded.SourceFormat);
-        Assert.Equal(source.PageCount, decoded.PageCount);
-        for (int i = 0; i < source.PageCount; i++)
-        {
-            AssertSameImage(source.Pages[i].RenderToRaster(), decoded.Pages[i].RenderToRaster());
-        }
-    }
-
-    [Fact]
-    public void Encoder_Writes_Sorted_Tags_And_Linked_Ifds()
-    {
-        byte[] tiff = Encode(_codec, MixedDocument());
-
-        int pages = 0;
-        uint offset = BitConverter.ToUInt32(tiff, 4);
-        while (offset != 0)
-        {
-            Assert.Equal(0u, offset % 2); // word aligned
-            int count = BitConverter.ToUInt16(tiff, (int)offset);
-            ushort previous = 0;
-            for (int i = 0; i < count; i++)
-            {
-                ushort tag = BitConverter.ToUInt16(tiff, (int)offset + 2 + (i * 12));
-                Assert.True(tag > previous, $"tag {tag} after {previous}");
-                previous = tag;
-            }
-
-            pages++;
-            offset = BitConverter.ToUInt32(tiff, (int)offset + 2 + (count * 12));
-        }
-
-        Assert.Equal(4, pages);
-    }
-
-    [Fact]
-    public void Large_Pages_Are_Split_Into_Several_Strips()
-    {
-        RasterImage big = Pattern(300, 400, PixelFormat.Rgb24); // 360 KB raw: several 64 KB strips
-        AssertSameImage(big, DecodeSingle(_codec, Encode(_codec, big)));
-    }
-
-    [Theory]
     [InlineData(0, 2, 0, 2)]
     [InlineData(1, 2, 1, 2)]
     [InlineData(2, null, 2, 2)]
@@ -301,6 +246,35 @@ public sealed class TiffCodecTests
     }
 
     [Fact]
+    public void Tiff_Enforces_Pixel_Budgets_Per_Page_Matching_Pdf()
+    {
+        // Eight 100x100 Gray8 pages: 10,000 bytes each (80,000 across all pages).
+        RasterImage page = Pattern(100, 100, PixelFormat.Gray8);
+        var source = new Document(Enumerable.Range(0, 8).Select(_ => DocumentPage.FromRaster(page)));
+        byte[] tiff = Encode(new TiffCodec(), source);
+
+        // Because pages decode lazily one at a time, MaxTotalPixelBytes applies per page (not summed across the file),
+        // so all 8 pages open and decode cleanly even when 8 * 10,000 > 50,000.
+        var perPage = new TiffCodec(new ImageDecodeLimits { MaxTotalPixelBytes = 50_000 });
+        using (Document all = Decode(perPage, tiff))
+        {
+            Assert.Equal(8, all.PageCount);
+            AssertSameImage(page, all.Pages[7].RenderToRaster());
+        }
+
+        // A single page that exceeds MaxTotalPixelBytes is rejected up front...
+        ImageCodecException totalEx = Assert.Throws<ImageCodecException>(() =>
+            Decode(new TiffCodec(new ImageDecodeLimits { MaxTotalPixelBytes = 9_999 }), tiff));
+        Assert.True(totalEx.IsLimitExceeded);
+        Assert.Contains("per-page pixel limit", totalEx.Message);
+
+        // ...and the per-page MaxPixelBufferBytes limit still applies on its own.
+        ImageCodecException bufferEx = Assert.Throws<ImageCodecException>(() =>
+            Decode(new TiffCodec(new ImageDecodeLimits { MaxPixelBufferBytes = 9_999 }), tiff));
+        Assert.True(bufferEx.IsLimitExceeded);
+    }
+
+    [Fact]
     public void Rejects_Compressed_Strips_That_Do_Not_Decode_To_The_Exact_Size()
     {
         // LZW: "7777" encodes as 7, 258 ("77"), 7, so a 2-byte strip would need to clip the string 258.
@@ -317,29 +291,17 @@ public sealed class TiffCodecTests
         AssertRejectedOnRender(GrayPage(2, 1, Zlib([1, 2])[..^4], 8), "TIFF");
     }
 
-    [Fact]
-    public void Encoder_Writes_Directly_To_A_Seekable_Stream_At_Any_Position()
+    [Theory]
+    [InlineData((ushort)8)]
+    [InlineData((ushort)32946)]
+    public void A_Deflate_Strip_With_A_Preset_Dictionary_Throws_ImageCodecException(ushort compression)
     {
-        Document source = MixedDocument();
-        byte[] reference = Encode(_codec, source);
-
-        using var output = new MemoryStream();
-        output.Write("prefix"u8);
-        _codec.Encode(source, output);
-
-        // Offsets are relative to where the TIFF starts, so the bytes match a stand-alone encoding exactly.
-        Assert.Equal(reference, output.ToArray()[6..]);
-        Assert.Equal(6 + reference.Length, output.Position);
-    }
-
-    [Fact]
-    public void Encoder_Supports_NonSeekable_Streams()
-    {
-        Document source = MixedDocument();
-        using var output = new WriteOnlyStream();
-        _codec.Encode(source, output);
-
-        Assert.Equal(Encode(_codec, source), output.ToArray());
+        byte[] tiff = TiffTestWriter.Write(false, GrayPage(1, 1, PresetDictionaryZlib, compression));
+        Assert.Throws<ImageCodecException>(() =>
+        {
+            using Document doc = new TiffCodec().Decode(new MemoryStream(tiff));
+            doc.Pages[0].RenderToRaster();
+        });
     }
 
     [Fact]
@@ -441,57 +403,6 @@ public sealed class TiffCodecTests
         }
     }
 
-    [Theory]
-    [InlineData(PixelFormat.Rgb24)]
-    [InlineData(PixelFormat.Rgba32)]
-    [InlineData(PixelFormat.Gray8)]
-    [InlineData(PixelFormat.Mono1)]
-    public void CcittGroup4_Encoder_Thresholds_Any_Page_To_Mono1(PixelFormat format)
-    {
-        RasterImage source = Pattern(45, 23, format, 300, 300);
-        byte[] tiff = Encode(new TiffCodec(compression: TiffCompression.CcittGroup4), source);
-        AssertSameImage(source.ConvertTo(PixelFormat.Mono1), DecodeSingle(_codec, tiff));
-    }
-
-    [Theory]
-    [InlineData(0, 1, 1)] // WhiteIsZero, MSB-first, one strip
-    [InlineData(1, 1, 1)] // BlackIsZero
-    [InlineData(0, 2, 1)] // FillOrder 2 (LSB-first)
-    [InlineData(1, 2, 7)] // BlackIsZero + LSB-first + 7-row strips
-    [InlineData(0, 1, 5)] // several strips, each an independent T.6 stream
-    public void Decodes_Independently_Written_Ccitt_Files(int photometric, int fillOrder, int rowsPerStrip)
-    {
-        const int Width = 61;
-        const int Height = 30;
-        RasterImage image = Pattern(Width, Height, PixelFormat.Mono1);
-        int stride = image.Stride;
-
-        // TIFF samples: the code's white is sample 0. With WhiteIsZero (0) sample 0 displays white, so the samples
-        // are the Mono1 bits inverted; with BlackIsZero (1) sample 1 displays white, so they are the Mono1 bits.
-        var options = new CcittGroup4Options { BlackIs1 = photometric == 1, ReverseBitOrder = fillOrder == 2 };
-        var strips = new List<byte[]>();
-        for (int first = 0; first < Height; first += rowsPerStrip)
-        {
-            int rows = Math.Min(rowsPerStrip, Height - first);
-            byte[] samples = image.ReadOnlyData.Slice(first * stride, rows * stride).ToArray();
-            if (photometric == 0)
-            {
-                samples = [.. samples.Select(b => (byte)~b)];
-            }
-
-            strips.Add(CcittGroup4.Encode(samples, Width, rows, options with { BlackIs1 = true }));
-        }
-
-        var page = new TiffTestPage { Strips = strips }
-            .Field(256, Long, Width).Field(257, Long, Height).Field(258, Short, 1).Field(259, Short, 4)
-            .Field(262, Short, (uint)photometric).Field(266, Short, (uint)fillOrder).Field(278, Long, (uint)rowsPerStrip)
-            .Field(293, Long, 0);
-        foreach (bool bigEndian in new[] { false, true })
-        {
-            AssertSameImage(image, DecodeSingle(_codec, TiffTestWriter.Write(bigEndian, page)));
-        }
-    }
-
     [Fact]
     public void Decodes_A_Ccitt_Group4_File_Written_By_Windows_Gdiplus()
     {
@@ -550,52 +461,6 @@ public sealed class TiffCodecTests
             .Field(256, Long, 16).Field(257, Long, 4).Field(258, Short, 1).Field(259, Short, 4).Field(262, Short, 0), "TIFF");
     }
 
-    [Theory]
-    [InlineData(0, 1)] // WhiteIsZero: the missing rows are 0 samples
-    [InlineData(1, 1)] // BlackIsZero: the missing rows are 1 samples
-    [InlineData(0, 2)] // FillOrder 2
-    [InlineData(1, 2)]
-    public void A_Ccitt_Strip_Ending_With_An_Early_Eofb_Is_Filled_With_White(int photometric, int fillOrder)
-    {
-        const int Width = 21;
-        RasterImage top = Pattern(Width, 2, PixelFormat.Mono1);
-        byte[] samples = top.ReadOnlyData.ToArray();
-        if (photometric == 0)
-        {
-            samples = [.. samples.Select(b => (byte)~b)]; // see Decodes_Independently_Written_Ccitt_Files
-        }
-
-        // Two 5-row strips; the first holds only two coded rows and then EOFB, the second is complete.
-        var options = new CcittGroup4Options { BlackIs1 = true, ReverseBitOrder = fillOrder == 2 };
-        byte[] shortStrip = CcittGroup4.Encode(samples, Width, 2, options);
-        RasterImage bottom = Pattern(Width, 5, PixelFormat.Mono1);
-        byte[] bottomSamples = bottom.ReadOnlyData.ToArray();
-        if (photometric == 0)
-        {
-            bottomSamples = [.. bottomSamples.Select(b => (byte)~b)];
-        }
-
-        byte[] fullStrip = CcittGroup4.Encode(bottomSamples, Width, 5, options);
-        var page = new TiffTestPage { Strips = [shortStrip, fullStrip] }
-            .Field(256, Long, Width).Field(257, Long, 10).Field(258, Short, 1).Field(259, Short, 4)
-            .Field(262, Short, (uint)photometric).Field(266, Short, (uint)fillOrder).Field(278, Long, 5);
-
-        RasterImage decoded = DecodeSingle(_codec, TiffTestWriter.Write(false, page));
-        for (int y = 0; y < 10; y++)
-        {
-            for (int x = 0; x < Width; x++)
-            {
-                RgbaColor expected = y switch
-                {
-                    < 2 => top.GetPixel(x, y),
-                    < 5 => RgbaColor.White,
-                    _ => bottom.GetPixel(x, y - 5),
-                };
-                Assert.Equal(expected, decoded.GetPixel(x, y));
-            }
-        }
-    }
-
     /// <summary>A text-like fax page: lines of glyph blobs with ruled lines and a solid block, built bytewise.</summary>
     private static RasterImage FaxPage(int width, int height, int seed)
     {
@@ -631,75 +496,15 @@ public sealed class TiffCodecTests
         return image;
     }
 
-    private static uint ReadTag(byte[] tiff, uint ifd, ushort tag)
-    {
-        int count = BitConverter.ToUInt16(tiff, (int)ifd);
-        for (int i = 0; i < count; i++)
-        {
-            int entry = (int)ifd + 2 + (i * 12);
-            if (BitConverter.ToUInt16(tiff, entry) == tag)
-            {
-                ushort type = BitConverter.ToUInt16(tiff, entry + 2);
-                return type == Short ? BitConverter.ToUInt16(tiff, entry + 8) : BitConverter.ToUInt32(tiff, entry + 8);
-            }
-        }
+    private static uint ReadTag(byte[] tiff, uint ifd, ushort tag) => TiffTestWriter.ReadTag(tiff, ifd, tag);
 
-        throw new Xunit.Sdk.XunitException($"tag {tag} not found");
-    }
+    private void AssertRejected(TiffTestPage page, string messagePart) => TiffTestWriter.AssertRejected(_codec, page, messagePart);
 
-    /// <summary>Asserts that the file is rejected by <c>Decode</c> itself (header, IFD or page structure errors).</summary>
-    private void AssertRejected(TiffTestPage page, string messagePart)
-    {
-        var ex = Assert.Throws<ImageCodecException>(() => Decode(_codec, TiffTestWriter.Write(false, page)));
-        Assert.Contains(messagePart, ex.Message);
-    }
+    private void AssertRejectedOnRender(TiffTestPage page, string messagePart) => TiffTestWriter.AssertRejectedOnRender(_codec, page, messagePart);
 
-    /// <summary>
-    /// Asserts that the file's structure is accepted by <c>Decode</c> but its compressed strip data is rejected when the
-    /// page is rendered: TIFF pages are decoded lazily, so corrupt pixel data surfaces from <c>RenderToRaster</c>.
-    /// </summary>
-    private void AssertRejectedOnRender(TiffTestPage page, string messagePart)
-    {
-        using Document document = Decode(_codec, TiffTestWriter.Write(false, page));
-        DocumentPage single = Assert.Single(document.Pages);
-        var ex = Assert.Throws<ImageCodecException>(() => single.RenderToRaster());
-        Assert.Contains(messagePart, ex.Message);
-    }
+    private static TiffTestPage Replace(TiffTestPage page, ushort tag, ushort type, params uint[] values) => TiffTestWriter.Replace(page, tag, type, values);
 
-    private static TiffTestPage Replace(TiffTestPage page, ushort tag, ushort type, params uint[] values)
-    {
-        page.Fields.RemoveAll(f => f.Tag == tag);
-        return page.Field(tag, type, values);
-    }
+    private static TiffTestPage GrayPage(int width, int height, byte[] strip, ushort compression) => TiffTestWriter.GrayPage(width, height, strip, compression);
 
-    private sealed class WriteOnlyStream : MemoryStream
-    {
-        public override bool CanSeek => false;
-    }
-
-    private static TiffTestPage GrayPage(int width, int height, byte[] strip, ushort compression) =>
-        new TiffTestPage { Strips = [strip] }
-            .Field(256, Long, (uint)width)
-            .Field(257, Long, (uint)height)
-            .Field(258, Short, 8)
-            .Field(259, Short, compression)
-            .Field(262, Short, 1);
-
-    /// <summary>PackBits using only literal runs, packing each row separately (a valid, if unambitious, encoding).</summary>
-    private static byte[] PackBitsLiteral(byte[] data, int rowBytes)
-    {
-        var output = new List<byte>();
-        for (int row = 0; row < data.Length; row += rowBytes)
-        {
-            for (int i = row; i < row + rowBytes; i += 128)
-            {
-                int n = Math.Min(128, row + rowBytes - i);
-                output.Add((byte)(n - 1));
-                output.AddRange(data.AsSpan(i, n).ToArray());
-            }
-        }
-
-        output.Add(0x80); // a no-op header, which decoders must skip
-        return [.. output];
-    }
+    private static byte[] PackBitsLiteral(byte[] data, int rowBytes) => TiffTestWriter.PackBitsLiteral(data, rowBytes, trailingNoOp: true);
 }

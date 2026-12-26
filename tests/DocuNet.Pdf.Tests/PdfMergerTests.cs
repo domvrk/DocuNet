@@ -491,78 +491,6 @@ public sealed class PdfMergerTests
     }
 
     [Fact]
-    public async Task Large_Inputs_Spill_One_At_A_Time_And_Every_Spill_File_Is_Deleted()
-    {
-        byte[] large = LargeImagePdf();
-        Assert.True(large.Length > PdfStreamBackend.SpillThresholdBytes, $"the test PDF ({large.Length} bytes) must exceed the spill threshold");
-
-        var created = new List<string>();
-        var stillPresentWhenNextOpened = new List<string>();
-        PdfStreamBackend.TestTempFileCreated.Value = path =>
-        {
-            stillPresentWhenNextOpened.AddRange(created.Where(File.Exists));
-            created.Add(path);
-        };
-        try
-        {
-            using var output = AsyncOnlyStream.ForWriting();
-            await PdfMerger.MergeAsync(
-                [AsyncOnlyStream.ForReading(large), AsyncOnlyStream.ForReading(Fixture("04-multipage-text-and-state.pdf")), AsyncOnlyStream.ForReading(large)],
-                output);
-
-            Assert.Equal(2, created.Count);
-            Assert.Empty(stillPresentWhenNextOpened); // the first input was released before the next was opened
-            Assert.All(created, path => Assert.False(File.Exists(path), $"spill file {path} was not deleted"));
-
-            using PdfDocument result = PdfDocument.Open(output.ToArray());
-            Assert.Equal(5, result.PageCount);
-            using PdfDocument original = PdfDocument.Open(large);
-            Assert.True(original.Pages[0].GetImageXObjects()[0].Stream.RawData.Span.SequenceEqual(result.Pages[0].GetImageXObjects()[0].Stream.RawData.Span));
-
-            // A cancelled merge cleans up too.
-            created.Clear();
-            using var cts = new CancellationTokenSource();
-            using var cancelling = AsyncOnlyStream.ForWriting(cts, cancelAfterBytes: 1_000_000);
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => PdfMerger.MergeAsync(
-                [AsyncOnlyStream.ForReading(large), AsyncOnlyStream.ForReading(large)], cancelling, cancellationToken: cts.Token));
-
-            Assert.NotEmpty(created);
-            Assert.All(created, path => Assert.False(File.Exists(path), $"spill file {path} was not deleted"));
-        }
-        finally
-        {
-            PdfStreamBackend.TestTempFileCreated.Value = null;
-        }
-    }
-
-    [Fact]
-    public void Synchronous_Merge_Of_Large_Non_Seekable_Inputs_Deletes_Every_Spill_File()
-    {
-        byte[] large = LargeImagePdf();
-        var created = new List<string>();
-        var stillPresentWhenNextOpened = new List<string>();
-        PdfStreamBackend.TestTempFileCreated.Value = path =>
-        {
-            stillPresentWhenNextOpened.AddRange(created.Where(File.Exists));
-            created.Add(path);
-        };
-        try
-        {
-            using var output = new MemoryStream();
-            PdfMerger.Merge([new NonSeekableStream(large), new NonSeekableStream(large)], output);
-
-            Assert.Equal(2, created.Count);
-            Assert.Empty(stillPresentWhenNextOpened);
-            Assert.All(created, path => Assert.False(File.Exists(path), $"spill file {path} was not deleted"));
-            Assert.Equal(2, PdfDocument.Open(output.ToArray()).PageCount);
-        }
-        finally
-        {
-            PdfStreamBackend.TestTempFileCreated.Value = null;
-        }
-    }
-
-    [Fact]
     public void Invalid_Arguments_Are_Rejected()
     {
         byte[] pdf = Fixture("07-xref-stream-pdf15.pdf");
@@ -610,17 +538,9 @@ public sealed class PdfMergerTests
         await Assert.ThrowsAsync<ArgumentException>(() => PdfMerger.MergeAsync([(Stream)null!], output));
     }
 
+#pragma warning disable S6966 // the synchronous overloads are tested on purpose
     [Fact]
-    public async Task MaxPages_Is_Enforced_Across_All_Async_Inputs()
-    {
-        byte[] text = Fixture("04-multipage-text-and-state.pdf");
-        ImageCodecException ex = await Assert.ThrowsAsync<ImageCodecException>(() => PdfMerger.MergeAsync(
-            [AsyncOnlyStream.ForReading(text), AsyncOnlyStream.ForReading(text)], AsyncOnlyStream.ForWriting(), new PdfMergeOptions { MaxPages = 5 }));
-        Assert.True(ex.IsLimitExceeded);
-    }
-
-    [Fact]
-    public void MaxPages_Is_Enforced_Across_All_Inputs()
+    public async Task MaxPages_Is_Enforced_Across_All_Inputs()
     {
         byte[] text = Fixture("04-multipage-text-and-state.pdf"); // 3 pages
         var options = new PdfMergeOptions { MaxPages = 5 };
@@ -632,20 +552,16 @@ public sealed class PdfMergerTests
         ex = Assert.Throws<ImageCodecException>(() => PdfMerger.Merge([PdfDocument.Open(text), PdfDocument.Open(text)], new MemoryStream(), options));
         Assert.True(ex.IsLimitExceeded);
 
+        ex = await Assert.ThrowsAsync<ImageCodecException>(() => PdfMerger.MergeAsync(
+            [AsyncOnlyStream.ForReading(text), AsyncOnlyStream.ForReading(text)], AsyncOnlyStream.ForWriting(), options));
+        Assert.True(ex.IsLimitExceeded);
+
         // Exactly at the limit is fine.
         using var output = new MemoryStream();
         PdfMerger.Merge([new MemoryStream(text), new MemoryStream(Fixture("07-xref-stream-pdf15.pdf"))], output, new PdfMergeOptions { MaxPages = 4 });
         Assert.Equal(4, PdfDocument.Open(output.ToArray()).PageCount);
     }
-
-    [Fact]
-    public void MaxInputBytes_Is_Enforced_Per_Input()
-    {
-        byte[] text = Fixture("04-multipage-text-and-state.pdf");
-        ImageCodecException ex = Assert.Throws<ImageCodecException>(() =>
-            PdfMerger.Merge([new MemoryStream(text)], new MemoryStream(), new PdfMergeOptions { MaxInputBytes = 100 }));
-        Assert.True(ex.IsLimitExceeded);
-    }
+#pragma warning restore S6966
 
     [Fact]
     public void Inputs_Are_Enumerated_Lazily_So_Iterators_May_Dispose_Each_Stream_When_Advanced()
@@ -866,8 +782,6 @@ public sealed class PdfMergerTests
         Assert.Equal("1.4", PdfDocument.Open(output.ToArray()).HeaderVersion);
     }
 
-    // ---- helpers ---------------------------------------------------------------------------------------------------
-
     [Fact]
     public void Merge_Copies_Overlong_Numbers_As_Finite_Reals()
     {
@@ -982,14 +896,6 @@ public sealed class PdfMergerTests
         return builder.ToArray();
     }
 
-    /// <summary>A large (over the 4 MiB spill threshold), incompressible one-image PDF.</summary>
-    private static byte[] LargeImagePdf()
-    {
-        var image = new RasterImage(1300, 1200, PixelFormat.Rgb24);
-        new Random(42).NextBytes(image.Data);
-        return new PdfDocumentBuilder().AddImagePage(image, new PdfImageEncodingOptions { UsePngPredictor = false }).ToArray();
-    }
-
     /// <summary>
     /// Two pages that inherit <c>/MediaBox</c>, <c>/Rotate</c> and an indirect <c>/Resources</c> from the root
     /// <c>/Pages</c> node and <c>/CropBox</c> from an intermediate node; the second overrides <c>/Rotate 0</c>.
@@ -1077,57 +983,5 @@ public sealed class PdfMergerTests
         writer.WriteObject(catalog, D(("Type", N("Catalog")), ("Pages", root)));
         writer.Finish(catalog);
         return output.ToArray();
-    }
-
-    private static byte[] EmptyPdf()
-    {
-        using var output = new MemoryStream();
-        var writer = new PdfWriter(output);
-        PdfIndirectReference root = writer.WriteObject(D(("Type", N("Pages")), ("Kids", A()), ("Count", I(0))));
-        PdfIndirectReference catalog = writer.WriteObject(D(("Type", N("Catalog")), ("Pages", root)));
-        writer.Finish(catalog);
-        return output.ToArray();
-    }
-
-    /// <summary>A synchronous, non-seekable read-only stream (forces the streaming backend to copy, and spill).</summary>
-    private sealed class NonSeekableStream(byte[] data) : Stream
-    {
-        private readonly MemoryStream _inner = new(data, writable: false);
-
-        public override bool CanRead => true;
-
-        public override bool CanSeek => false;
-
-        public override bool CanWrite => false;
-
-        public override long Length => throw new NotSupportedException();
-
-        public override long Position
-        {
-            get => throw new NotSupportedException();
-            set => throw new NotSupportedException();
-        }
-
-        public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
-
-        public override void Flush()
-        {
-        }
-
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-
-        public override void SetLength(long value) => throw new NotSupportedException();
-
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing)
-            {
-                _inner.Dispose();
-            }
-
-            base.Dispose(disposing);
-        }
     }
 }

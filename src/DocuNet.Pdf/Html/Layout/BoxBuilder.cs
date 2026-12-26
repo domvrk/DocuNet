@@ -113,7 +113,7 @@ internal sealed class BoxBuilder(StyleResolver resolver, HtmlImageLoader images)
 
     private void AddImage(FlowState state, HtmlElement element, ComputedStyle style, RgbaColor? background)
     {
-        RasterImage? image = images.Load(element.GetAttribute("src"));
+        HtmlImage? image = images.Load(element.GetAttribute("src"));
         if (image is null || image.Width == 0 || image.Height == 0)
         {
             if (element.GetAttribute("alt") is { Length: > 0 } alt)
@@ -375,7 +375,18 @@ internal sealed class InlineBuilder
                         AddBreak(style);
                     }
 
-                    AddCollapsed(lines[i].Trim(' ', '\t', '\f'), style, background);
+                    string segment = lines[i];
+                    if (i > 0)
+                    {
+                        segment = segment.TrimStart(' ', '\t', '\f');
+                    }
+
+                    if (i < lines.Length - 1)
+                    {
+                        segment = segment.TrimEnd(' ', '\t', '\f');
+                    }
+
+                    AddCollapsed(segment, style, background);
                 }
 
                 break;

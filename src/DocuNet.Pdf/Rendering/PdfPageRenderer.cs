@@ -1,3 +1,4 @@
+using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
 using DocuNet.Imaging;
 using DocuNet.Pdf.Filters;
@@ -8,7 +9,7 @@ namespace DocuNet.Pdf.Rendering;
 
 /// <summary>
 /// Renders a PDF page to a <see cref="RasterImage"/>: interprets the page's content stream (paths, text, images,
-/// form XObjects, clipping, transparency constants) and rasterizes it with anti-aliasing onto a white RGB canvas.
+/// form XObjects, clipping, transparency constants) and its annotations' appearances and rasterizes it with anti-aliasing onto a white RGB canvas.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -25,12 +26,13 @@ namespace DocuNet.Pdf.Rendering;
 /// trip stays lossless; <see cref="DocuNet.Imaging.Color.IccColorConverter"/> converts it to sRGB on demand.
 /// </para>
 /// <para>
-/// <c>/Rotate</c> is applied to the finished raster. All work is bounded by <see cref="RenderBudget"/> and the
+/// A <c>/UserUnit</c> scales the page; <c>/Rotate</c> is applied to the finished raster. All work is bounded by <see cref="RenderBudget"/> and the
 /// caller's <see cref="ImageDecodeLimits"/>.
 /// </para>
 /// </remarks>
 internal static class PdfPageRenderer
 {
+    /// <summary>How far (in points) an image may be off the visible box and still count as covering it.</summary>
     private const double Tolerance = 0.01;
 
     /// <summary>The page's visible box in points, before <c>/Rotate</c> is applied.</summary>
@@ -44,18 +46,15 @@ internal static class PdfPageRenderer
         return IsUsable(page.MediaBox) ? page.MediaBox : PdfRectangle.Letter;
     }
 
-    /// <summary>Renders <paramref name="page"/> (see the class remarks).</summary>
+    /// <summary>
+    /// Renders <paramref name="page"/>; in lenient mode (<paramref name="warnings"/>) corrupt elements are skipped and
+    /// recorded instead of failing the page. Limit violations throw in every mode.
+    /// </summary>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="dpi"/> is not a positive finite number.</exception>
     /// <exception cref="ImageCodecException">
     /// The output, an image, the content or the amount of drawing work exceeds <paramref name="limits"/> or the render
     /// budget, or embedded JPEG data is corrupt.
     /// </exception>
-    public static RasterImage Render(PdfPage page, double dpi, ImageDecodeLimits limits) => Render(page, dpi, limits, PdfWarnings.Strict);
-
-    /// <summary>
-    /// Renders <paramref name="page"/>; in lenient mode (<paramref name="warnings"/>) corrupt elements are skipped and
-    /// recorded instead of failing the page. Limit violations throw in every mode.
-    /// </summary>
     public static RasterImage Render(PdfPage page, double dpi, ImageDecodeLimits limits, PdfWarnings warnings)
     {
         ArgumentNullException.ThrowIfNull(page);
@@ -79,11 +78,12 @@ internal static class PdfPageRenderer
     private static RasterImage RenderCore(PdfPage page, double dpi, ImageDecodeLimits limits, PdfWarnings warnings)
     {
         PdfRectangle box = VisibleBox(page);
+        double scale = dpi / 72.0 * page.UserUnit; // canvas pixels per user space unit
         IReadOnlyList<byte[]> content = DecodeContent(page, warnings);
 
         // Fonts and form XObject contents parsed by the probe pass are reused by the composite pass.
         var cache = new RenderCache(page.Document, warnings, limits);
-        RasterImage? native = TryRenderNative(page, content, box, limits, TargetPixels(box, dpi, limits), cache);
+        RasterImage? native = TryRenderNative(page, content, box, limits, TargetPixels(box, scale, limits), cache);
         RasterImage unrotated;
         if (native is not null)
         {
@@ -91,8 +91,7 @@ internal static class PdfPageRenderer
         }
         else
         {
-            double scale = dpi / 72.0;
-            (int width, int height) = CanvasSize(box, dpi, limits);
+            (int width, int height) = CanvasSize(box, scale, limits);
             unrotated = Composite(page, content, box, scale, width, height, dpi, limits, cache);
         }
 
@@ -115,7 +114,7 @@ internal static class PdfPageRenderer
                 ? page.GetDecodedContentSegments(page.Document.MaxDecodedStreamBytes, warnings)
                 : [page.GetDecodedContentBytes(page.Document.MaxDecodedStreamBytes, warnings)];
         }
-        catch (PdfParseException)
+        catch (PdfParseException ex) when (!ex.IsInputFailure)
         {
             return [];
         }
@@ -129,12 +128,11 @@ internal static class PdfPageRenderer
     }
 
     /// <summary>
-    /// The pixel count of the composite canvas at <paramref name="dpi"/> when it fits <paramref name="limits"/>, or 0
+    /// The pixel count of the composite canvas at <paramref name="scale"/> pixels per unit when it fits <paramref name="limits"/>, or 0
     /// otherwise so an oversized target never inflates the optional native-image probe's work allowance.
     /// </summary>
-    private static long TargetPixels(PdfRectangle box, double dpi, ImageDecodeLimits limits)
+    private static long TargetPixels(PdfRectangle box, double scale, ImageDecodeLimits limits)
     {
-        double scale = dpi / 72.0;
         double widthPx = Math.Round(box.Width * scale);
         double heightPx = Math.Round(box.Height * scale);
         if (!double.IsFinite(widthPx) || !double.IsFinite(heightPx)
@@ -155,15 +153,14 @@ internal static class PdfPageRenderer
         return pixels <= maxPixels ? pixels : 0;
     }
 
-    private static (int Width, int Height) CanvasSize(PdfRectangle box, double dpi, ImageDecodeLimits limits)
+    private static (int Width, int Height) CanvasSize(PdfRectangle box, double scale, ImageDecodeLimits limits)
     {
-        double scale = dpi / 72.0;
         double widthPx = Math.Round(box.Width * scale);
         double heightPx = Math.Round(box.Height * scale);
-        if (widthPx > limits.MaxWidth || heightPx > limits.MaxHeight)
+        if (!(widthPx <= limits.MaxWidth && heightPx <= limits.MaxHeight))
         {
             throw ImageCodecException.LimitExceeded(
-                $"PDF: a page of {box.Width}x{box.Height} points at {dpi} DPI exceeds the {limits.MaxWidth}x{limits.MaxHeight} pixel limit");
+                $"PDF: a page of {box.Width}x{box.Height} units at {scale} pixels per unit exceeds the {limits.MaxWidth}x{limits.MaxHeight} pixel limit");
         }
 
         return (Math.Max(1, (int)widthPx), Math.Max(1, (int)heightPx));
@@ -192,11 +189,11 @@ internal static class PdfPageRenderer
         // The probe gets the same work allowance as the composite pass it may precede: the base floor at ordinary
         // resolutions, scaled with the canvas for high-DPI renders (so a page the composite pass can render does not
         // fail in this optional probe first).
-        var context = new RenderContext(cache, probe, new RenderBudget(limits, targetPixels));
-        new ContentInterpreter(context, page.Resources, new GraphicsState(), formDepth: 0).Run(content);
+        var context = new RenderContext(cache, probe, new RenderBudget(limits, targetPixels, cache.Warnings.CancellationToken));
+        Paint(page, content, context, new GraphicsState());
 
         if (probe.LastImage is not { } draw || draw.IsClipped || draw.FillAlpha < 1 || draw.HasNonDefaultBlendMode || draw.HasSoftMask
-            || draw.Image.IsImageMask || !CoversBox(draw.Matrix, box))
+            || draw.Image.IsImageMask || !CoversBox(draw.Matrix, box, page.UserUnit))
         {
             return null;
         }
@@ -232,15 +229,17 @@ internal static class PdfPageRenderer
         }
 
         // A degenerate (tiny but positive) page box can imply a non-finite DPI: render such a page normally instead.
-        double dpiX = decoded.Width * 72.0 / box.Width;
-        double dpiY = decoded.Height * 72.0 / box.Height;
+        double dpiX = decoded.Width * 72.0 / (box.Width * page.UserUnit);
+        double dpiY = decoded.Height * 72.0 / (box.Height * page.UserUnit);
         if (!double.IsFinite(dpiX) || dpiX <= 0 || !double.IsFinite(dpiY) || dpiY <= 0)
         {
             return null;
         }
 
         // Tag the freshly decoded (so owned) full-page image with the DPI implied by the page size, without copying it.
-        return decoded.WithResolutionSharingBuffer(dpiX, dpiY);
+        // PDF ignores an EXIF orientation inside a JPEG: the page shows the pixels as stored, so the result must not state
+        // another one (a codec that honors it would turn the page).
+        return decoded.WithResolutionSharingBuffer(dpiX, dpiY).WithReorientedMetadataSharingBuffer();
     }
 
     /// <summary>True when the page's resources name at least one XObject.</summary>
@@ -253,18 +252,25 @@ internal static class PdfPageRenderer
     /// </summary>
     public static bool IsSkippable(Exception ex, PdfWarnings warnings) => ex switch
     {
-        PdfParseException => true,
+        PdfParseException parse => !parse.IsInputFailure,
         PdfFilterException filter => !filter.IsLimitExceeded,
         ImageCodecException codec => warnings.Lenient && !codec.IsLimitExceeded,
         _ => false,
     };
 
-    /// <summary>True when the image's unit square maps exactly (upright, unflipped) onto <paramref name="box"/>.</summary>
-    private static bool CoversBox(PdfMatrix m, PdfRectangle box) =>
-        m.A > 0 && m.D > 0
-        && Math.Abs(m.B) < Tolerance && Math.Abs(m.C) < Tolerance
-        && Math.Abs(m.A - box.Width) < Tolerance && Math.Abs(m.D - box.Height) < Tolerance
-        && Math.Abs(m.E - box.Left) < Tolerance && Math.Abs(m.F - box.Bottom) < Tolerance;
+    /// <summary>
+    /// True when the image's unit square maps exactly (upright, unflipped) onto <paramref name="box"/>. The tolerance is
+    /// physical: a large <paramref name="userUnit"/> tightens it in user space (a small one does not loosen it, which
+    /// could make an image that leaves much of a tiny page uncovered pass).
+    /// </summary>
+    private static bool CoversBox(PdfMatrix m, PdfRectangle box, double userUnit)
+    {
+        double tolerance = Tolerance / Math.Max(1, userUnit);
+        return m.A > 0 && m.D > 0
+            && Math.Abs(m.B) < tolerance && Math.Abs(m.C) < tolerance
+            && Math.Abs(m.A - box.Width) < tolerance && Math.Abs(m.D - box.Height) < tolerance
+            && Math.Abs(m.E - box.Left) < tolerance && Math.Abs(m.F - box.Bottom) < tolerance;
+    }
 
     private static RasterImage Composite(
         PdfPage page,
@@ -278,10 +284,11 @@ internal static class PdfPageRenderer
         RenderCache cache)
     {
         long canvasBytes = (long)width * height * 3;
-        var budget = new RenderBudget(limits, (long)width * height);
+        var budget = new RenderBudget(limits, (long)width * height, cache.Warnings.CancellationToken);
         budget.Allocate(canvasBytes);
+        PageReservation.Require(canvasBytes);
 
-        byte[] pixels = new byte[canvasBytes];
+        byte[] pixels = PageBuffers.Allocate((int)canvasBytes);
         Array.Fill(pixels, (byte)255);
         var canvas = new RasterImage(width, height, PixelFormat.Rgb24, pixels, dpi, dpi);
 
@@ -290,8 +297,15 @@ internal static class PdfPageRenderer
         var device = new RasterDevice(canvas, pageToDevice, budget, cache.Warnings, cache.IccProfiles);
         var context = new RenderContext(cache, device, budget);
         var state = new GraphicsState { Clip = device.FullClip };
-        new ContentInterpreter(context, page.Resources, state, formDepth: 0).Run(content);
+        Paint(page, content, context, state);
         return canvas;
+    }
+
+    /// <summary>Paints the page content, then its annotations, each starting from <paramref name="initial"/>.</summary>
+    private static void Paint(PdfPage page, IReadOnlyList<byte[]> content, RenderContext context, GraphicsState initial)
+    {
+        new ContentInterpreter(context, page.Resources, initial.Clone(), formDepth: 0).Run(content);
+        new ContentInterpreter(context, page.Resources, initial, formDepth: 0).PaintAnnotations(page.Dictionary, page.Rotation);
     }
 
     /// <summary>Rotates the image clockwise by <paramref name="rotation"/> degrees (a multiple of 90), as <c>/Rotate</c> requires.</summary>
@@ -321,6 +335,8 @@ internal static class PdfPageRenderer
                 $"PDF: rotating a {image.Width}x{image.Height} image exceeds the {limits.MaxTotalPixelBytes} byte total pixel limit");
         }
 
-        return image.Rotate((RotationAngle)(turns * 90));
+        RasterImage rotated = image.Rotate((RotationAngle)(turns * 90));
+        image.ReleaseBuffer();
+        return rotated;
     }
 }

@@ -1,6 +1,7 @@
 using DocuNet.Core.Codecs;
 using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
+using DocuNet.Imaging.Jpeg;
 using DocuNet.Imaging.Png;
 using DocuNet.Imaging.Tiff;
 using DocuNet.Pdf.Writing;
@@ -18,8 +19,8 @@ namespace DocuNet.Pdf.Tests;
 /// </summary>
 public sealed class AsyncPagesAndRotationTests
 {
-    public static TheoryData<TiffCompression> Compressions =>
-        [TiffCompression.Deflate, TiffCompression.CcittGroup3, TiffCompression.CcittGroup4, TiffCompression.CcittRle];
+    /// <summary>One fax compression stands for all: CodecRegistryPagesAndRotationTests covers each of them, sync and async.</summary>
+    public static TheoryData<TiffCompression> Compressions => [TiffCompression.Deflate, TiffCompression.CcittGroup4];
 
     [Theory]
     [MemberData(nameof(Compressions))]
@@ -146,14 +147,78 @@ public sealed class AsyncPagesAndRotationTests
         Assert.Equal(300, decoded.DpiY, 0.05);
     }
 
+    public static TheoryData<string, FlipMode> FlipCases => new()
+    {
+        { "png", FlipMode.Horizontal },
+        { "tiff", FlipMode.Vertical },
+        { "jpeg", FlipMode.Horizontal },
+    };
+
+    [Theory]
+    [MemberData(nameof(FlipCases))]
+    public async Task Flip_Keeps_The_Format_With_Async_Only_Streams(string name, FlipMode mode)
+    {
+        RasterImage source = Pattern(29, 11, PixelFormat.Rgb24, 300, 120).WithOrientation(ExifOrientation.RightTop);
+        byte[] input = Encode(ImageCodec(name), Document.FromRaster(source));
+
+        using var expected = new MemoryStream();
+        Registry().Flip(new MemoryStream(input, writable: false), expected, mode);
+
+        await using AsyncOnlyStream asyncInput = AsyncOnlyStream.ForReading(input);
+        await using AsyncOnlyStream output = AsyncOnlyStream.ForWriting();
+        await Registry().FlipAsync(asyncInput, output, mode);
+
+        byte[] flipped = output.ToArray();
+        Assert.Equal(expected.ToArray(), flipped);
+        RasterImage decoded = Assert.Single(Decode(ImageCodec(name), flipped).Pages).RenderToRaster();
+        Assert.Equal((29, 11), (decoded.Width, decoded.Height));
+        Assert.Equal(ExifOrientation.TopLeft, decoded.Orientation);
+        if (name != "jpeg")
+        {
+            AssertPixelsEqual(source.Flip(mode), decoded);
+        }
+    }
+
+    [Theory]
+    [InlineData("png", false)]
+    [InlineData("tiff", true)]
+    [InlineData("jpeg", false)]
+    public async Task AutoOrient_Keeps_The_Format_With_Async_Only_Streams(string name, bool seekable)
+    {
+        RasterImage source = Pattern(29, 11, PixelFormat.Rgb24, 300, 120).WithOrientation(ExifOrientation.RightTop);
+        byte[] input = Encode(ImageCodec(name), Document.FromRaster(source));
+
+        using var expected = new MemoryStream();
+        Registry().AutoOrient(new MemoryStream(input, writable: false), expected);
+
+        await using AsyncOnlyStream asyncInput = seekable ? AsyncOnlyStream.ForSeekableReading(input) : AsyncOnlyStream.ForReading(input);
+        await using AsyncOnlyStream output = AsyncOnlyStream.ForWriting();
+        await Registry().AutoOrientAsync(asyncInput, output);
+
+        byte[] upright = output.ToArray();
+        Assert.Equal(expected.ToArray(), upright);
+        Assert.Equal(0, asyncInput.SyncReadAttempts);
+        RasterImage decoded = Assert.Single(Decode(ImageCodec(name), upright).Pages).RenderToRaster();
+        Assert.Equal((11, 29), (decoded.Width, decoded.Height));
+        Assert.Equal(ExifOrientation.TopLeft, decoded.Orientation);
+        Assert.Equal(120, decoded.DpiX, 0.05);
+        Assert.Equal(300, decoded.DpiY, 0.05);
+        if (name != "jpeg")
+        {
+            AssertPixelsEqual(source.AutoOrient(), decoded);
+        }
+    }
+
     // ---------------------------------------------------------------------------------------------------------
 
-    private static RasterImage[] MixedPages() =>
-    [
-        Pattern(31, 17, PixelFormat.Rgb24, 300, 300),
-        Pattern(12, 40, PixelFormat.Gray8, 200, 100),
-        Pattern(45, 9, PixelFormat.Mono1, 72, 72),
-    ];
+    private static IFormatCodec ImageCodec(string name) => name switch
+    {
+        "png" => new PngCodec(),
+        "jpeg" => new JpegCodec(),
+        _ => new TiffCodec(),
+    };
+
+    private static RasterImage[] MixedPages() => ThreePages();
 
     private static T Add<T>(List<T> outputs, T stream, int index)
         where T : Stream

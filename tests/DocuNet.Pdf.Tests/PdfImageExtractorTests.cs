@@ -242,14 +242,10 @@ public sealed class PdfImageExtractorTests
         var jbig = ImageHeader(2, 2, N("DeviceGray"), 1);
         jbig.Add(("Filter", N("JBIG2Decode")));
         Assert.Throws<PdfParseException>(() => Extract(jbig, new byte[4]));
-    }
 
-    [Fact]
-    public void Builder_Output_Extracts_Through_The_Page_Api()
-    {
-        RasterImage source = Pattern(12, 7, PixelFormat.Rgb24);
-        PdfDocument document = PdfDocument.Open(new PdfDocumentBuilder().AddImagePage(source).ToArray());
-        AssertPixelsEqual(source, Assert.Single(document.Pages[0].ExtractImages()));
-        AssertPixelsEqual(source, PdfImageExtractor.ToRasterImage(document.Pages[0].GetImageXObjects()[0]));
+        var trailingAfterDct = ImageHeader(2, 2, N("DeviceGray"), 8);
+        trailingAfterDct.Add(("Filter", A(N("DCTDecode"), N("FlateDecode"))));
+        PdfParseException trailingEx = Assert.Throws<PdfParseException>(() => Extract(trailingAfterDct, new byte[4]));
+        Assert.Contains("follow", trailingEx.Message, StringComparison.OrdinalIgnoreCase);
     }
 }

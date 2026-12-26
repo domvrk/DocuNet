@@ -74,7 +74,12 @@ internal sealed partial class ContentInterpreter
         // whitespace or comments cannot perform unbounded lexing without advancing the operator count.
         _context.Budget.AddWork(Math.Max(1, content.Length / 64));
 
-        var lexer = new PdfLexer(content);
+        // The scan budget has no limit of its own (content is bounded by its decode budget): it cancels long tokens.
+        CancellationToken cancellationToken = _context.Budget.CancellationToken;
+        var lexer = new PdfLexer(content)
+        {
+            ScanBudget = cancellationToken.CanBeCanceled ? new PdfScanBudget(long.MaxValue, cancellationToken) : null,
+        };
         var parser = new PdfObjectParser(lexer);
         try
         {
@@ -89,7 +94,7 @@ internal sealed partial class ContentInterpreter
                 ProcessToken(token, lexer, parser);
             }
         }
-        catch (PdfParseException ex)
+        catch (PdfParseException ex) when (!ex.IsInputFailure)
         {
             // Malformed syntax ends the stream; everything painted before it stays.
             _context.Warnings.Add($"Malformed content ended a content stream early ({ex.Message})");
@@ -377,7 +382,7 @@ internal sealed partial class ContentInterpreter
     private void SetColorSpace(bool stroke)
     {
         if (_operandCount == 0 || _operands[_operandCount - 1].Value is not string name
-            || PdfColorSpace.Resolve(new PdfName(name), _resources, Document, _context.GetIccTransform) is not { } space)
+            || _context.GetColorSpace(name, _resources) is not { } space)
         {
             return;
         }
@@ -399,6 +404,7 @@ internal sealed partial class ContentInterpreter
     {
         if (space.IsPattern)
         {
+            _context.Warnings.Add("Pattern colors (tiling and shading patterns) are not supported: what they fill or stroke was not painted");
             return;
         }
 
@@ -523,11 +529,19 @@ internal sealed partial class ContentInterpreter
         if (gs.Get("BM", document) is { } blendMode and not PdfNull)
         {
             _state.HasNonDefaultBlendMode = !IsNormalBlendMode(blendMode, document);
+            if (_state.HasNonDefaultBlendMode)
+            {
+                _context.Warnings.Add("Blend modes (/ExtGState /BM) other than /Normal are not supported: /Normal was used instead");
+            }
         }
 
         if (gs.Get("SMask", document) is { } softMask)
         {
             _state.HasSoftMask = softMask is not (PdfNull or PdfName { Value: "None" });
+            if (_state.HasSoftMask)
+            {
+                _context.Warnings.Add("Soft masks of the graphics state (/ExtGState /SMask) are not supported: the mask was ignored");
+            }
         }
 
         if (gs.TryGetArray("Font", out PdfArray font, document) && font.TryGetDictionary(0, out PdfDictionary fontDictionary, document)

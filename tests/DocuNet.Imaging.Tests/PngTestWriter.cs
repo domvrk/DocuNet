@@ -130,17 +130,45 @@ internal static class PngTestWriter
         return pb <= pc ? b : c;
     }
 
-    private static void Chunk(Stream output, string type, byte[] data)
+    private static void Chunk(Stream output, string type, byte[] data) => WriteChunk(output, type, data);
+
+    /// <summary>Builds a complete PNG chunk (length, 4-byte ASCII type, payload, and CRC-32).</summary>
+    public static byte[] BuildChunk(ReadOnlySpan<byte> type, ReadOnlySpan<byte> data, bool corruptCrc = false)
     {
-        byte[] header = new byte[8];
-        BinaryPrimitives.WriteInt32BigEndian(header, data.Length);
-        Encoding.ASCII.GetBytes(type).CopyTo(header, 4);
-        output.Write(header);
-        output.Write(data);
-        byte[] crcInput = [.. header.AsSpan(4), .. data];
-        byte[] crc = new byte[4];
-        BinaryPrimitives.WriteUInt32BigEndian(crc, TestImages.ReferenceCrc32(crcInput));
-        output.Write(crc);
+        byte[] chunk = new byte[12 + data.Length];
+        BinaryPrimitives.WriteInt32BigEndian(chunk, data.Length);
+        type.CopyTo(chunk.AsSpan(4));
+        data.CopyTo(chunk.AsSpan(8));
+        uint crc = TestImages.ReferenceCrc32(chunk.AsSpan(4, 4 + data.Length));
+        BinaryPrimitives.WriteUInt32BigEndian(chunk.AsSpan(8 + data.Length), corruptCrc ? ~crc : crc);
+        return chunk;
+    }
+
+    /// <summary>Builds a complete PNG chunk from an ASCII chunk type name.</summary>
+    public static byte[] BuildChunk(string type, ReadOnlySpan<byte> data, bool corruptCrc = false) =>
+        BuildChunk(Encoding.ASCII.GetBytes(type), data, corruptCrc);
+
+    /// <summary>Writes a complete PNG chunk to <paramref name="output"/>.</summary>
+    public static void WriteChunk(Stream output, ReadOnlySpan<byte> type, ReadOnlySpan<byte> data) =>
+        output.Write(BuildChunk(type, data));
+
+    /// <summary>Writes a complete PNG chunk to <paramref name="output"/>.</summary>
+    public static void WriteChunk(Stream output, string type, ReadOnlySpan<byte> data) =>
+        output.Write(BuildChunk(type, data));
+
+    /// <summary>Inserts one or more chunks right after the 25-byte IHDR chunk (offset 33).</summary>
+    public static byte[] InsertChunksAfterIhdr(byte[] png, params (string Type, byte[] Data)[] chunks)
+    {
+        const int afterIhdr = 8 + 12 + 13;
+        using var output = new MemoryStream();
+        output.Write(png, 0, afterIhdr);
+        foreach ((string type, byte[] data) in chunks)
+        {
+            WriteChunk(output, type, data);
+        }
+
+        output.Write(png, afterIhdr, png.Length - afterIhdr);
+        return output.ToArray();
     }
 
     /// <summary>Packs samples MSB-first; 16-bit samples are big-endian.</summary>

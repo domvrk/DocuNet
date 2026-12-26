@@ -31,6 +31,21 @@ public sealed class CodecRegistryTests
     }
 
     [Fact]
+    public void Convert_Rejects_The_Same_Stream_As_Input_And_Output()
+    {
+        var registry = new CodecRegistry()
+            .Register(new StubCodec(DocumentFormat.Png, ".png", "PNG!"u8.ToArray()))
+            .Register(new StubCodec(DocumentFormat.Tiff, ".tif", "TIF!"u8.ToArray()));
+        using var stream = new MemoryStream();
+        stream.Write("PNG!"u8);
+        stream.Position = 0;
+
+        Assert.Throws<ArgumentException>(() => registry.Convert(stream, stream, DocumentFormat.Tiff));
+        Assert.Equal(0, stream.Position); // rejected before anything was read
+        Assert.Equal("PNG!", Encoding.ASCII.GetString(stream.ToArray())); // and before anything was written
+    }
+
+    [Fact]
     public void DocumentPage_FromVector_RendersLazilyAtRequestedDpi()
     {
         double? capturedDpi = null;

@@ -8,17 +8,55 @@ internal sealed record CssDeclaration(string Property, string Value, bool Import
 /// <summary>A style rule with a single selector (selector lists are split into one rule each).</summary>
 internal sealed record CssRule(CssSelector Selector, IReadOnlyList<CssDeclaration> Declarations, int Order);
 
+/// <summary>What a name in a selector names.</summary>
+internal enum CssNameKind
+{
+    Tag,
+    Id,
+    Class,
+}
+
+/// <summary>
+/// A rule whose subject is a single name (or <c>*</c>) and stands to the right of a descendant or child combinator, so
+/// everything else it tests is the element's parent or beyond. <see cref="Tag"/>, <see cref="Id"/> and <see cref="Class"/>
+/// are the numbers (see <see cref="CssStyleSheet.AncestorNames"/>) of names without which no ancestor can match the next
+/// compound of a descendant combinator, or else <see cref="CssStyleSheet.AnyName"/>.
+/// </summary>
+internal readonly record struct AncestorRule(CssRule Rule, int Tag, int Id, int Class);
+
+/// <summary>The rules whose subject has the same id, class or tag.</summary>
+internal sealed class CssRuleList
+{
+    /// <summary>The rules that match an element of that name or not depending on its ancestors only.</summary>
+    public List<AncestorRule> ByAncestors { get; } = [];
+
+    /// <summary>All other rules.</summary>
+    public List<CssRule> Others { get; } = [];
+}
+
 /// <summary>The rules and <c>@page</c> declarations of one origin, indexed by the subject's id, class or tag.</summary>
 internal sealed class CssStyleSheet
 {
-    private readonly Dictionary<string, List<CssRule>> _byId = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, List<CssRule>> _byClass = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, List<CssRule>> _byTag = new(StringComparer.Ordinal);
-    private readonly List<CssRule> _universal = [];
+    /// <summary>The number that stands for a name every element has.</summary>
+    public const int AnyName = 0;
+
+    private readonly Dictionary<string, CssRuleList> _byId = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, CssRuleList> _byClass = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, CssRuleList> _byTag = new(StringComparer.Ordinal);
+    private readonly Dictionary<(CssNameKind Kind, string Name), int> _ancestorNames = [];
 
     public List<CssDeclaration> PageDeclarations { get; } = [];
 
     public int RuleCount { get; private set; }
+
+    /// <summary>The number of rules in all <see cref="CssRuleList.ByAncestors"/> lists.</summary>
+    public int AncestorRuleCount { get; private set; }
+
+    /// <summary>The rules whose subject has no id, class or tag.</summary>
+    public CssRuleList Universal { get; } = new();
+
+    /// <summary>The names in <see cref="AncestorRule"/>s, numbered from 1.</summary>
+    public IReadOnlyDictionary<(CssNameKind Kind, string Name), int> AncestorNames => _ancestorNames;
 
     public void Add(CssRule rule)
     {
@@ -26,67 +64,74 @@ internal sealed class CssStyleSheet
         CssCompound subject = rule.Selector.Subject;
         if (subject.Ids.Count > 0)
         {
-            Bucket(_byId, subject.Ids[0]).Add(rule);
+            AddTo(Bucket(_byId, subject.Ids[0]), rule);
         }
         else if (subject.Classes.Count > 0)
         {
-            Bucket(_byClass, subject.Classes[0]).Add(rule);
+            AddTo(Bucket(_byClass, subject.Classes[0]), rule);
         }
         else if (subject.Tag is not null)
         {
-            Bucket(_byTag, subject.Tag).Add(rule);
+            AddTo(Bucket(_byTag, subject.Tag), rule);
         }
         else
         {
-            _universal.Add(rule);
+            AddTo(Universal, rule);
         }
     }
 
-    /// <summary>
-    /// Adds the rules matching <paramref name="element"/> to <paramref name="matches"/>, charging the work (index
-    /// lookups and selector-matching steps) to <paramref name="budget"/> as it is done.
-    /// </summary>
-    /// <exception cref="HtmlToPdfException">The CSS work exceeds <see cref="HtmlToPdfOptions.MaxCssWork"/>.</exception>
-    public void CollectMatches(HtmlElement element, List<CssRule> matches, HtmlConversionBudget budget)
+    /// <summary>The rules whose subject has <paramref name="id"/>, or null.</summary>
+    public CssRuleList? RulesForId(string id) => _byId.GetValueOrDefault(id);
+
+    /// <summary>The rules whose subject has no id but <paramref name="name"/> as its first class, or null.</summary>
+    public CssRuleList? RulesForClass(string name) => _byClass.GetValueOrDefault(name);
+
+    /// <summary>The rules whose subject has no id or class but the tag <paramref name="name"/>, or null.</summary>
+    public CssRuleList? RulesForTag(string name) => _byTag.GetValueOrDefault(name);
+
+    private void AddTo(CssRuleList list, CssRule rule)
     {
-        if (element.Id is { } id && _byId.TryGetValue(id, out List<CssRule>? idRules))
+        CssSelector selector = rule.Selector;
+        if (!selector.Subject.IsSingleName
+            || selector.Combinators is not [CssCombinator.Descendant or CssCombinator.Child, ..]
+            || selector.Combinators.Contains(CssCombinator.Sibling))
         {
-            AddMatching(idRules, element, matches, budget);
+            list.Others.Add(rule);
+            return;
         }
 
-        foreach (string name in element.Classes)
-        {
-            budget.ChargeCss(1);
-            if (_byClass.TryGetValue(name, out List<CssRule>? classRules))
-            {
-                AddMatching(classRules, element, matches, budget);
-            }
-        }
+        AncestorRuleCount++;
 
-        if (_byTag.TryGetValue(element.Name, out List<CssRule>? tagRules))
-        {
-            AddMatching(tagRules, element, matches, budget);
-        }
-
-        AddMatching(_universal, element, matches, budget);
+        // A child combinator is tested on the parent alone, so there is no walk to avoid.
+        CssCompound? ancestor = selector.Combinators[0] == CssCombinator.Descendant ? selector.Compounds[1] : null;
+        list.ByAncestors.Add(new AncestorRule(
+            rule,
+            Number(CssNameKind.Tag, ancestor?.Tag),
+            Number(CssNameKind.Id, ancestor?.Ids.FirstOrDefault()),
+            Number(CssNameKind.Class, ancestor is { Ids.Count: 0 } ? ancestor.Classes.FirstOrDefault() : null)));
     }
 
-    private static void AddMatching(List<CssRule> rules, HtmlElement element, List<CssRule> matches, HtmlConversionBudget budget)
+    private int Number(CssNameKind kind, string? name)
     {
-        foreach (CssRule rule in rules)
+        if (name is null)
         {
-            if (rule.Selector.Matches(element, budget))
-            {
-                matches.Add(rule);
-            }
+            return AnyName;
         }
+
+        if (!_ancestorNames.TryGetValue((kind, name), out int number))
+        {
+            number = _ancestorNames.Count + 1;
+            _ancestorNames.Add((kind, name), number);
+        }
+
+        return number;
     }
 
-    private static List<CssRule> Bucket(Dictionary<string, List<CssRule>> index, string key)
+    private static CssRuleList Bucket(Dictionary<string, CssRuleList> index, string key)
     {
-        if (!index.TryGetValue(key, out List<CssRule>? list))
+        if (!index.TryGetValue(key, out CssRuleList? list))
         {
-            list = [];
+            list = new CssRuleList();
             index[key] = list;
         }
 
@@ -168,7 +213,7 @@ internal static class CssParser
 
             int close = FindBlockEnd(css, open);
             string prelude = css[position..open];
-            string block = css[(open + 1)..Math.Min(close, css.Length)];
+            string block = css[(open + 1)..close];
             position = close + 1;
             List<CssSelector>? selectors = CssSelector.ParseList(prelude.Trim());
             if (selectors is null)
@@ -213,7 +258,7 @@ internal static class CssParser
 
         int close = FindBlockEnd(css, open);
         string prelude = css[nameEnd..open].Trim().ToLowerInvariant();
-        string block = css[(open + 1)..Math.Min(close, css.Length)];
+        string block = css[(open + 1)..close];
         if (name == "media" && nesting < MaxNesting && MediaMatches(prelude))
         {
             ParseRules(block, sheet, ref order, nesting + 1, budget);
@@ -363,11 +408,22 @@ internal static class CssParser
                 continue;
             }
 
-            if (quote != '\0' && c == quote)
+            if (quote != '\0')
             {
-                quote = '\0';
+                if (c == '\\' && i + 1 < css.Length)
+                {
+                    builder.Append(c);
+                    builder.Append(css[i + 1]);
+                    i += 2;
+                    continue;
+                }
+
+                if (c == quote)
+                {
+                    quote = '\0';
+                }
             }
-            else if (quote == '\0' && c is '"' or '\'')
+            else if (c is '"' or '\'')
             {
                 quote = c;
             }

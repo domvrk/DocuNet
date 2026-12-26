@@ -126,80 +126,8 @@ public sealed class PdfRendererFuzzTests
         }
     }
 
-    [Fact]
-    public async Task Huge_Dash_Entry_With_Negative_Phase_Does_Not_Hang()
-    {
-        // [1e308] repeats with a period of 2e308, which overflows: the pattern used to spin forever on the phase.
-        string huge = "1" + new string('0', 308);
-        string[] contents =
-        [
-            $"[{huge}] -1 d 10 w 0 50 m 100 50 l S",
-            $"[{huge}] -1 d 0.1 w 0 50 m 100 50 l S",                         // hairline: the dash is scaled to device space
-            $"[{huge} 1] -1 d 10 w 0 50 m 100 50 l S",
-            $"1000000 0 0 1000000 0 0 cm [{huge[..^10]}] -1 d 0 w 0 0 m 0.0001 0 l S",
-        ];
-
-        RasterImage[] rasters = await Task.Run(() => contents.Select(c => RenderContent(c)).ToArray()).WaitAsync(TimeSpan.FromSeconds(60));
-        AssertBlack(At(rasters[0], 50, 50)); // an unusable pattern strokes solid
-    }
-
-    [Fact]
-    public void Image_Under_An_Overflowing_Matrix_Is_Skipped_Not_Thrown()
-    {
-        // The inverse matrix maps pixel centres to NaN, which used to index the image with a negative sample.
-        string big = "1" + new string('0', 306);
-        string tiny = "0." + new string('0', 305) + "1";
-        string content = $"q {big} {big} 0 {tiny} 0 0 cm /Im0 Do Q q {big} 0 {big} {tiny} 0 0 cm /Im0 Do Q 1 0 0 rg 0 0 10 10 re f";
-        AssertRendersSafely(PagePdf(content, FuzzResources, 100, 100), "NaN image mapping");
-        AssertNear(new RgbaColor(255, 0, 0), At(Render(PagePdf(content, FuzzResources, 100, 100)), 5, 5));
-    }
-
-    [Fact]
-    public void Repeated_Overlapping_CMap_Ranges_Are_Bounded()
-    {
-        // ~45,000 ranges of 32,768 codes each: over a billion writes unless the parser counts writes, not entries.
-        var cmap = new StringBuilder("1 begincodespacerange <0000> <FFFF> endcodespacerange 45000 beginbfrange\n");
-        for (int i = 0; i < 45_000; i++)
-        {
-            cmap.Append("<0000><7FFF><0041>\n");
-        }
-
-        cmap.Append("endbfrange");
-        byte[] pdf = PagePdf("BT /F9 12 Tf 10 40 Td (AB) Tj /F8 12 Tf <00010002> Tj ET", writer =>
-        {
-            PdfIndirectReference toUnicode = writer.WriteObject(new PdfStream(PdfDictionary.Empty, Encoding.ASCII.GetBytes(cmap.ToString())));
-
-            // The same for /W: 20,000 ranges of 30,001 CIDs each.
-            PdfArray wArray = A([.. Enumerable.Range(0, 20_000).SelectMany(_ => new PdfObject[] { I(0), I(30_000), I(500) })]);
-            PdfDictionary type0 = D(
-                ("Type", N("Font")), ("Subtype", N("Type0")), ("BaseFont", N("Wide")),
-                ("DescendantFonts", A(D(("Type", N("Font")), ("Subtype", N("CIDFontType2")), ("W", wArray)))));
-            PdfDictionary simple = D(("Type", N("Font")), ("Subtype", N("Type1")), ("BaseFont", N("Helvetica")), ("ToUnicode", toUnicode));
-            return [("Font", D(("F9", simple), ("F8", type0)))];
-        });
-
-        // Termination is what is tested: the parsers charge every write against the work budget, so this renders in
-        // well under a second, whereas an unbounded parser would perform over a billion writes. No wall-clock
-        // threshold is asserted, so slow or heavily loaded CI machines cannot make the test flaky.
-        RasterImage raster = Render(pdf);
-        Assert.True(Count(raster, IsInk) > 0);
-    }
-
-    [Fact]
-    public void Nested_Clip_Masks_Count_Against_The_Total_Buffer_Budget()
-    {
-        // Every nested non-rectangular clip allocates a mask of up to 100 x 100 bytes.
-        var limits = new ImageDecodeLimits { MaxTotalPixelBytes = 500_000 };
-        const string Triangle = "q 0 0 m 100 0 l 0 100 l h W n ";
-        byte[] deep = PagePdf(string.Concat(Enumerable.Repeat(Triangle, 200)) + "0 0 100 100 re f");
-        Assert.Throws<ImageCodecException>(() => Render(deep, 72, limits));
-
-        byte[] shallow = PagePdf(string.Concat(Enumerable.Repeat(Triangle, 5)) + "0 0 100 100 re f");
-        AssertBlack(At(Render(shallow, 72, limits), 10, 10));
-    }
-
     /// <summary>Renders the page; returns whether a raster was produced (false when a limit was hit).</summary>
-    private static bool AssertRendersSafely(byte[] pdf, string context)
+    internal static bool AssertRendersSafely(byte[] pdf, string context)
     {
         PdfPage page;
         try
@@ -229,7 +157,7 @@ public sealed class PdfRendererFuzzTests
     }
 
     /// <summary>Fonts (simple, composite, Type 3), graphics states, color spaces, an image and recursive forms.</summary>
-    private static (string Key, PdfObject Value)[] FuzzResources(PdfWriter writer)
+    internal static (string Key, PdfObject Value)[] FuzzResources(PdfWriter writer)
     {
         PdfIndirectReference toUnicode = writer.WriteObject(new PdfStream(PdfDictionary.Empty,
             "1 begincodespacerange <0000> <FFFF> endcodespacerange 2 beginbfchar <0001> <0041> <0002> endbfchar 1 beginbfrange <0010> <FFFF> <0061> endbfrange <0000> <0001> [<0041>"u8.ToArray()));

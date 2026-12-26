@@ -58,9 +58,12 @@ public sealed record ImageDecodeLimits
     /// defaults to 512 MiB.
     /// </summary>
     /// <remarks>
-    /// Because multi-page TIFF and PDF pages are decoded lazily one at a time and released after use, this budget is
-    /// enforced per page rather than summed across every page in a document, so large multi-page scans stream with
-    /// memory bounded by one page. Total page count is bounded separately by <see cref="MaxPages"/>.
+    /// Because multi-page TIFF and PDF pages are decoded lazily and released after use, this budget is enforced per page
+    /// rather than summed across every page in a document, so large multi-page scans stream with memory bounded by one
+    /// page (or a few smaller ones, where the pages of a PDF are written to a multi-page format). Total page count is bounded separately by <see cref="MaxPages"/>.
+    /// The frames of a GIF build on each other and are all decoded at once, so for a GIF the budget covers the pixel
+    /// buffers of all returned pages together (use <see cref="Core.Codecs.DecodeOptions.PageCount"/> to decode fewer),
+    /// plus whatever the frames decoded for them have beyond the size of the canvas.
     /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">The value is zero or negative.</exception>
     public long MaxTotalPixelBytes
@@ -75,7 +78,7 @@ public sealed record ImageDecodeLimits
 
     /// <summary>
     /// Largest accepted encoded input, in bytes (zero accepts only empty inputs). Inputs that are buffered whole (PNG,
-    /// JPEG, BMP) are further limited to <see cref="Array.MaxLength"/> bytes.
+    /// JPEG, BMP, GIF) are further limited to <see cref="Array.MaxLength"/> bytes.
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">The value is negative.</exception>
     public long MaxInputBytes
@@ -88,7 +91,7 @@ public sealed record ImageDecodeLimits
         }
     }
 
-    /// <summary>Largest number of pages (TIFF IFDs, PDF pages) followed in one file.</summary>
+    /// <summary>Largest number of pages (TIFF IFDs, GIF frames, PDF pages) followed in one file.</summary>
     /// <exception cref="ArgumentOutOfRangeException">The value is zero or negative.</exception>
     public int MaxPages
     {
@@ -132,6 +135,38 @@ public sealed record ImageDecodeLimits
         }
     }
 
+    /// <summary>
+    /// Largest embedded EXIF profile kept, in bytes (after decompression); defaults to 4 MiB. A larger profile is ignored
+    /// (the image decodes without it, and so without an EXIF orientation), and nothing beyond this budget is ever
+    /// allocated for it. Zero ignores every EXIF profile.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">The value is negative.</exception>
+    public int MaxExifProfileBytes
+    {
+        get => _maxExifProfileBytes;
+        init
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            _maxExifProfileBytes = value;
+        }
+    }
+
+    /// <summary>
+    /// Largest embedded XMP packet kept, in bytes (after decompression); defaults to 4 MiB. A larger packet is ignored
+    /// (the image decodes without it), and nothing beyond this budget is ever allocated for it. Zero ignores every XMP
+    /// packet.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">The value is negative.</exception>
+    public int MaxXmpProfileBytes
+    {
+        get => _maxXmpProfileBytes;
+        init
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            _maxXmpProfileBytes = value;
+        }
+    }
+
     private readonly int _maxWidth = 65_535;
     private readonly int _maxHeight = 65_535;
     private readonly long _maxPixelBufferBytes = 128L * 1024 * 1024;
@@ -140,4 +175,6 @@ public sealed record ImageDecodeLimits
     private readonly long _maxInputBytes = 256L * 1024 * 1024;
     private readonly int _maxIccProfileBytes = 4 * 1024 * 1024;
     private readonly long _maxTotalIccProfileBytes = 16L * 1024 * 1024;
+    private readonly int _maxExifProfileBytes = 4 * 1024 * 1024;
+    private readonly int _maxXmpProfileBytes = 4 * 1024 * 1024;
 }

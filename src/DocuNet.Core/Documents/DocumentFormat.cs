@@ -23,6 +23,9 @@ public enum DocumentFormat
     /// <summary>Windows bitmap.</summary>
     Bmp,
 
-    /// <summary>WebP (reserved; no built-in codec).</summary>
-    WebP
+    /// <summary>WebP (lossless VP8L, lossy VP8, extended and animated), read and written by <c>DocuNet.Imaging.Webp.WebpCodec</c>.</summary>
+    WebP,
+
+    /// <summary>Graphics Interchange Format (GIF87a, GIF89a), possibly animated.</summary>
+    Gif
 }

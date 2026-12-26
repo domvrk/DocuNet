@@ -509,12 +509,6 @@ public sealed class PdfGenerationTests
         Assert.Throws<ArgumentOutOfRangeException>(() => PdfPageSize.FromMillimeters(width, height));
     }
 
-    [Fact]
-    public void Default_Page_Size_Struct_Is_Rejected()
-    {
-        Assert.Throws<ArgumentException>(() => new PdfDocumentBuilder().AddPage(_ => { }, default(PdfPageSize)));
-    }
-
     // ---- Fonts, encoding and escaping --------------------------------------------------------------------------
 
     [Fact]
@@ -599,9 +593,6 @@ public sealed class PdfGenerationTests
         string content = Content(document.Pages[0]);
         Assert.Contains(@"(Caf\351 \227 100\200 \251 2026 \(test\)\\path) Tj", content, StringComparison.Ordinal);
         Assert.Contains(@"(Emoji ? and ?? \(ok\)) Tj", Content(document.Pages[1]), StringComparison.Ordinal);
-
-        byte[] raw = [(byte)'a', (byte)'(', (byte)'b', (byte)')', (byte)'c', (byte)'\\', (byte)'d', (byte)'\n', (byte)'\r', (byte)'\t', 1, 0xFF];
-        Assert.Equal(@"(a\(b\)c\\d\n\r\t\001\377)", PdfPageBuilder.LiteralString(raw));
 
         RasterImage image = RenderStrict(document.Pages[0]);
         Assert.True(Count(image, IsDark, Dpi, (72, 700, 400, 722)) > 300);

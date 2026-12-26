@@ -128,6 +128,31 @@ public sealed class StreamingPdfBoundsTests
         Assert.InRange(input.TotalRead, 0, 1024 * 1024); // the file is over 8 MiB
     }
 
+    [Theory]
+    [InlineData(100)]          // fits inside the initial window; declared /Length is still bogus and huge
+    [InlineData(100 * 1024)]   // larger than the initial window; requires chunked endstream scan
+    public void Oversized_Wrong_Length_Falls_Back_To_Endstream_Scan_Without_Reading_Large_Tail(int contentSize)
+    {
+        byte[] content = PaddedContent("0 0 1 rg 0 0 10 10 re f", contentSize);
+        var pdf = new PdfTestBuilder();
+        pdf.Object(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        pdf.Object(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        pdf.Object(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 20] /Contents 4 0 R >>");
+        pdf.RawStream(4, "<< /Length 6000000 >>", content);
+        pdf.Write("%").Write(Encoding.Latin1.GetBytes(new string('t', 8 * 1024 * 1024))).Write("\n");
+        pdf.XrefTable(5, "/Root 1 0 R");
+
+        var input = new CountingStream(pdf.ToArray());
+        using PdfDocument streamed = PdfDocument.OpenStreaming(input);
+        input.Reset();
+
+        var stream = Assert.IsType<PdfStream>(streamed.GetObject(4));
+
+        Assert.Equal(content, stream.RawData.ToArray());
+        Assert.InRange(input.MaxRead, 0, 512 * 1024);
+        Assert.InRange(input.TotalRead, 0, 1024 * 1024); // must not double up to the bogus 6 MiB /Length
+    }
+
     [Fact]
     public void Xref_Rebuild_Scans_A_Large_File_In_Chunks()
     {
@@ -293,23 +318,13 @@ public sealed class StreamingPdfBoundsTests
     [Fact]
     public void Long_Acyclic_Chain_Of_Indirect_Lengths_Is_Looked_Up_Once_Per_Parse_When_Streaming()
     {
-        const int chain = 3000;
-        var pdf = new PdfTestBuilder();
-        pdf.Object(1, "<< /Type /Catalog /Pages 2 0 R >>");
-        pdf.Object(2, "<< /Type /Pages /Kids [] /Count 0 >>");
-        for (int n = 3; n < 3 + chain; n++)
-        {
-            pdf.RawStream(n, $"<< /Length {n + 1} 0 R >>", Latin1("data"));
-        }
-
-        pdf.Object(3 + chain, "4");
-        pdf.XrefTable(4 + chain, "/Root 1 0 R");
+        byte[] pdf = BuildIndirectLengthChainPdf();
 
         // Tiny windows force many retries of every parse; each retry must reuse the /Length already resolved.
         PdfByteSource.TestInitialWindowOverride = 1;
         try
         {
-            using PdfDocument document = PdfDocument.OpenStreaming(new MemoryStream(pdf.ToArray(), writable: false));
+            using PdfDocument document = PdfDocument.OpenStreaming(new MemoryStream(pdf, writable: false));
             var first = Assert.IsType<PdfStream>(document.GetObject(3));
             Assert.Equal("data", Ascii(first.RawData.Span));
 
@@ -321,6 +336,29 @@ public sealed class StreamingPdfBoundsTests
         {
             PdfByteSource.TestInitialWindowOverride = 0;
         }
+    }
+
+    [Fact]
+    public void Declared_Length_With_Long_Trailing_Whitespace_Before_Endstream_Matches_Buffered_Parser()
+    {
+        byte[] payload = Latin1(new string('a', 20_000));
+        byte[] paddedStream = [.. payload, .. Latin1(new string(' ', 300) + "\n")];
+        var pdf = new PdfTestBuilder();
+        pdf.Object(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        pdf.Object(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        pdf.Object(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 20] /Contents 4 0 R >>");
+        pdf.RawStream(4, $"<< /Length {payload.Length} >>", paddedStream);
+        pdf.XrefTable(5, "/Root 1 0 R");
+        byte[] bytes = pdf.ToArray();
+
+        using PdfDocument buffered = PdfDocument.Open(bytes);
+        using PdfDocument streaming = PdfDocument.OpenStreaming(new MemoryStream(bytes, writable: false));
+
+        var bufferedStream = Assert.IsType<PdfStream>(buffered.GetObject(4));
+        var streamingStream = Assert.IsType<PdfStream>(streaming.GetObject(4));
+        Assert.Equal(payload.Length, bufferedStream.RawData.Length);
+        Assert.Equal(bufferedStream.RawData.Length, streamingStream.RawData.Length);
+        Assert.True(bufferedStream.RawData.Span.SequenceEqual(streamingStream.RawData.Span));
     }
 
     // ---------------------------------------------------------------- helpers

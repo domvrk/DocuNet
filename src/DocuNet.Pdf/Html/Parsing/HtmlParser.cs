@@ -63,6 +63,12 @@ internal sealed class HtmlParser
 
     private static readonly HashSet<string> Headings = new(StringComparer.Ordinal) { "h1", "h2", "h3", "h4", "h5", "h6" };
 
+    /// <summary>The elements whose end tags only look for a start tag in the innermost open table.</summary>
+    private static readonly HashSet<string> TableParts = new(StringComparer.Ordinal)
+    {
+        "thead", "tbody", "tfoot", "tr", "td", "th", "caption", "colgroup",
+    };
+
     private static readonly HashSet<string> RowGroups = new(StringComparer.Ordinal) { "thead", "tbody", "tfoot" };
 
     private readonly string _html;
@@ -385,7 +391,7 @@ internal sealed class HtmlParser
             CloseImplicitly(name);
         }
 
-        if (string.Equals(name, "br", StringComparison.Ordinal) || VoidElements.Contains(name))
+        if (VoidElements.Contains(name))
         {
             Insert(element);
             return;
@@ -439,6 +445,7 @@ internal sealed class HtmlParser
                 return;
         }
 
+        bool tablePart = TableParts.Contains(name);
         for (int i = _stack.Count - 1; i > 0; i--)
         {
             HtmlElement open = _stack[i];
@@ -446,6 +453,11 @@ internal sealed class HtmlParser
             {
                 TruncateStack(i);
                 return;
+            }
+
+            if (tablePart && open.Name == Table)
+            {
+                return; // "In table scope": a stray </tbody> in a nested table must not close the row group around it.
             }
 
             if (open == _body || open == _head || open.Name == Template)
@@ -460,25 +472,32 @@ internal sealed class HtmlParser
     {
         if (ClosesParagraph.Contains(name))
         {
-            CloseInScope("p", ParagraphScope);
+            CloseBefore(n => n == "p", ParagraphScope.Contains);
         }
 
         switch (name)
         {
             case "li":
-                CloseListItem("li", null);
+                CloseBefore(n => n == "li", IsListItemBoundary);
                 break;
             case "dd" or "dt":
-                CloseListItem("dd", "dt");
+                CloseBefore(n => n is "dd" or "dt", IsListItemBoundary);
                 break;
             case "tr":
-                CloseBefore(n => n == "tr", n => n == Table || RowGroups.Contains(n));
+                CloseBefore(n => n is "tr" or "caption" or "colgroup", n => n == Table || RowGroups.Contains(n));
+                if (Current.Name == Table)
+                {
+                    // As in HTML5 tree construction, a row directly inside a table gets an implied row group, so that
+                    // selectors such as "table > tbody > tr" match markup that omits the <tbody> tag.
+                    InsertAndPush(new HtmlElement("tbody"));
+                }
+
                 break;
             case "td" or "th":
                 CloseBefore(n => n is "td" or "th", n => n is Table or "tr");
                 break;
             case "thead" or "tbody" or "tfoot":
-                CloseBefore(RowGroups.Contains, n => n == Table);
+                CloseBefore(n => n is "caption" or "colgroup" || RowGroups.Contains(n), n => n == Table);
                 break;
             case "option":
                 CloseCurrentIf("option");
@@ -497,41 +516,8 @@ internal sealed class HtmlParser
         }
     }
 
-    private void CloseInScope(string target, HashSet<string> scope)
-    {
-        for (int i = _stack.Count - 1; i > 0; i--)
-        {
-            string open = _stack[i].Name;
-            if (string.Equals(open, target, StringComparison.Ordinal))
-            {
-                TruncateStack(i);
-                return;
-            }
-
-            if (scope.Contains(open))
-            {
-                return;
-            }
-        }
-    }
-
-    private void CloseListItem(string first, string? second)
-    {
-        for (int i = _stack.Count - 1; i > 0; i--)
-        {
-            string open = _stack[i].Name;
-            if (open == first || open == second)
-            {
-                TruncateStack(i);
-                return;
-            }
-
-            if (Special.Contains(open) && open is not ("address" or "div" or "p"))
-            {
-                return;
-            }
-        }
-    }
+    private static bool IsListItemBoundary(string name) =>
+        Special.Contains(name) && name is not ("address" or "div" or "p");
 
     private void CloseBefore(Func<string, bool> target, Func<string, bool> boundary)
     {
@@ -569,9 +555,9 @@ internal sealed class HtmlParser
             SkipPast(">");
         }
 
-        if (element.Name == "textarea" && raw.StartsWith('\n'))
+        if (element.Name == "textarea")
         {
-            raw = raw[1..];
+            raw = StripLeadingNewline(raw);
         }
 
         string text = decode ? HtmlEntities.Decode(raw, inAttribute: false) : raw;
@@ -619,6 +605,8 @@ internal sealed class HtmlParser
 
     private void FlushText()
     {
+        bool skipLeadingNewline = _skipLeadingNewline;
+        _skipLeadingNewline = false;
         if (_text.Length == 0)
         {
             return;
@@ -626,17 +614,9 @@ internal sealed class HtmlParser
 
         string raw = _text.ToString();
         _text.Clear();
-        if (_skipLeadingNewline)
+        if (skipLeadingNewline)
         {
-            _skipLeadingNewline = false;
-            if (raw.StartsWith("\r\n", StringComparison.Ordinal))
-            {
-                raw = raw[2..];
-            }
-            else if (raw.StartsWith('\n') || raw.StartsWith('\r'))
-            {
-                raw = raw[1..];
-            }
+            raw = StripLeadingNewline(raw);
         }
 
         string text = HtmlEntities.Decode(raw, inAttribute: false);
@@ -656,6 +636,21 @@ internal sealed class HtmlParser
         }
 
         AddNode(Current, new HtmlTextNode(text));
+    }
+
+    private static string StripLeadingNewline(string raw)
+    {
+        if (raw.StartsWith("\r\n", StringComparison.Ordinal))
+        {
+            return raw[2..];
+        }
+
+        if (raw.StartsWith('\n') || raw.StartsWith('\r'))
+        {
+            return raw[1..];
+        }
+
+        return raw;
     }
 
     private void EnsureHead()

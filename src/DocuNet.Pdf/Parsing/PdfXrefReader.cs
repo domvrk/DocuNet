@@ -19,7 +19,7 @@ namespace DocuNet.Pdf.Parsing;
 /// </list>
 /// <para>
 /// If any of this is broken (wrong offsets are common in the wild), the reader falls back to
-/// <see cref="Rebuild(PdfByteSource, PdfFilterPipeline?)"/>, which scans the whole file for <c>N G obj</c> headers.
+/// <see cref="Rebuild(PdfByteSource, PdfFilterPipeline?, PdfDecodeMeter?, CancellationToken)"/>, which scans the whole file for <c>N G obj</c> headers.
 /// </para>
 /// </remarks>
 internal static class PdfXrefReader
@@ -30,40 +30,48 @@ internal static class PdfXrefReader
     /// <summary>The first window used to read an xref section from a stream (tables are often tens of kilobytes).</summary>
     private const int XrefWindowSize = 64 * 1024;
 
-    /// <summary>The first window used to verify each object found by <see cref="Rebuild(PdfByteSource, PdfFilterPipeline?)"/>.</summary>
+    /// <summary>The first window used to verify each object found by <see cref="Rebuild(PdfByteSource, PdfFilterPipeline?, PdfDecodeMeter?, CancellationToken)"/>.</summary>
     private const int RebuildWindowSize = 4 * 1024;
+
+    /// <summary>
+    /// The work budget of a rebuild: the bytes all candidate objects and trailers together may look at, at least
+    /// <see cref="MinRebuildScanBytes"/>. Parsing an intact file looks at each byte a few times (look-ahead tokens).
+    /// </summary>
+    private const long RebuildScanBytesPerFileByte = 16;
+    private const long MinRebuildScanBytes = 32 * 1024 * 1024;
 
     /// <summary>Stream-only keys of an xref stream dictionary that do not belong in the merged trailer.</summary>
     private static readonly FrozenSet<string> XrefStreamOnlyKeys = FrozenSet.Create(
         StringComparer.Ordinal, "Type", "Length", "Filter", "DecodeParms", "W", "Index", "F", "FFilter", "FDecodeParms", "DL");
 
     /// <summary>
-    /// Reads and merges all cross-reference sections. Falls back to <see cref="Rebuild(PdfByteSource, PdfFilterPipeline?)"/> if they are damaged.
+    /// Reads and merges all cross-reference sections. Falls back to <see cref="Rebuild(PdfByteSource, PdfFilterPipeline?, PdfDecodeMeter?, CancellationToken)"/> if they are damaged.
     /// </summary>
     /// <exception cref="PdfParseException">No usable cross-reference information could be found or rebuilt.</exception>
     public static PdfCrossReferenceTable Read(ReadOnlyMemory<byte> data, PdfFilterPipeline? filters = null) =>
         Read(PdfByteSource.FromMemory(data), filters);
 
     /// <inheritdoc cref="Read(ReadOnlyMemory{byte}, PdfFilterPipeline?)"/>
-    internal static PdfCrossReferenceTable Read(PdfByteSource data, PdfFilterPipeline? filters = null)
+    internal static PdfCrossReferenceTable Read(
+        PdfByteSource data, PdfFilterPipeline? filters = null, PdfDecodeMeter? meter = null, CancellationToken cancellationToken = default)
     {
         filters ??= PdfFilterPipeline.Default;
         var partialEntries = new Dictionary<int, PdfXrefEntry>();
         var partialTrailer = new Dictionary<string, PdfObject>(StringComparer.Ordinal);
         try
         {
-            PdfCrossReferenceTable table = ReadChain(data, filters, partialEntries, partialTrailer);
+            PdfCrossReferenceTable table = ReadChain(data, filters, partialEntries, partialTrailer, meter, cancellationToken);
             if (table.Trailer.ContainsKey("Root"))
             {
                 return table;
             }
         }
-        catch (Exception ex) when ((ex is PdfParseException or PdfFilterException or OverflowException) && !PdfFilterException.IsLimit(ex))
+        catch (Exception ex) when ((ex is PdfParseException or PdfFilterException or OverflowException) && !PdfFilterException.IsLimit(ex) && !PdfParseException.IsInput(ex))
         {
             // Fall through to reconstruction below, preserving any newer revision entries already read.
         }
 
-        PdfCrossReferenceTable rebuilt = Rebuild(data, filters);
+        PdfCrossReferenceTable rebuilt = Rebuild(data, filters, meter, cancellationToken);
         if (partialEntries.Count == 0 && partialTrailer.Count == 0)
         {
             return rebuilt;
@@ -72,6 +80,7 @@ internal static class PdfXrefReader
         // Preserve newer revisions (including confirmed Free deletions) and fill only gaps from the rebuild.
         foreach ((int number, PdfXrefEntry entry) in rebuilt.Entries)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             partialEntries.TryAdd(number, entry);
         }
 
@@ -83,17 +92,22 @@ internal static class PdfXrefReader
     /// Reads the cross-reference chain without any reconstruction: succeeds only when every section parses and the
     /// merged trailer names a <c>/Root</c>. Used to pick the offset basis of a file with bytes before <c>%PDF-</c>.
     /// </summary>
-    internal static bool TryReadChain(PdfByteSource data, PdfFilterPipeline filters, out PdfCrossReferenceTable table)
+    internal static bool TryReadChain(
+        PdfByteSource data,
+        PdfFilterPipeline filters,
+        out PdfCrossReferenceTable table,
+        PdfDecodeMeter? meter = null,
+        CancellationToken cancellationToken = default)
     {
         try
         {
-            table = ReadChain(data, filters, [], new Dictionary<string, PdfObject>(StringComparer.Ordinal));
+            table = ReadChain(data, filters, [], new Dictionary<string, PdfObject>(StringComparer.Ordinal), meter, cancellationToken);
             if (table.Trailer.ContainsKey("Root"))
             {
                 return true;
             }
         }
-        catch (Exception ex) when ((ex is PdfParseException or PdfFilterException or OverflowException) && !PdfFilterException.IsLimit(ex))
+        catch (Exception ex) when ((ex is PdfParseException or PdfFilterException or OverflowException) && !PdfFilterException.IsLimit(ex) && !PdfParseException.IsInput(ex))
         {
             // Not a clean chain on this basis.
         }
@@ -104,34 +118,12 @@ internal static class PdfXrefReader
 
     /// <summary>Finds the byte offset stored after the last <c>startxref</c> keyword.</summary>
     /// <exception cref="PdfParseException">There is no <c>startxref</c> near the end of the file.</exception>
-    public static int FindStartXref(ReadOnlyMemory<byte> data)
-    {
-        int windowStart = Math.Max(0, data.Length - StartXrefSearchWindow);
-        int index = data.Span[windowStart..].LastIndexOf("startxref"u8);
-        if (index < 0)
-        {
-            throw new PdfParseException("Could not find 'startxref' near the end of the file");
-        }
-
-        int pos = windowStart + index + "startxref"u8.Length;
-        var lexer = new PdfLexer(data, pos);
-        PdfToken offset = lexer.NextToken();
-        if (offset.Kind != PdfTokenKind.Integer || offset.IntegerValue < 0 || offset.IntegerValue >= data.Length)
-        {
-            throw new PdfParseException("'startxref' is not followed by a valid byte offset", pos);
-        }
-
-        return (int)offset.IntegerValue;
-    }
+    public static int FindStartXref(ReadOnlyMemory<byte> data) =>
+        (int)FindStartXref(PdfByteSource.FromMemory(data)); // smaller than data.Length, so it fits
 
     /// <summary>Finds the byte offset stored after the last <c>startxref</c>, reading only the end of the file.</summary>
-    private static int FindStartXref(PdfByteSource data)
+    internal static long FindStartXref(PdfByteSource data)
     {
-        if (data.IsInMemory)
-        {
-            return FindStartXref(data.Memory);
-        }
-
         // Only the tail is read; offsets found in it are checked against the length of the whole file.
         long tailStart = Math.Max(0, data.Length - StartXrefSearchWindow);
         ReadOnlyMemory<byte> tail = data.GetBytes(tailStart, StartXrefSearchWindow);
@@ -142,13 +134,13 @@ internal static class PdfXrefReader
         }
 
         int pos = index + "startxref"u8.Length;
-        PdfToken offset = new PdfLexer(tail, pos).NextToken();
+        PdfToken offset = new PdfLexer(tail, pos) { ErrorBaseOffset = tailStart }.NextToken();
         if (offset.Kind != PdfTokenKind.Integer || offset.IntegerValue < 0 || offset.IntegerValue >= data.Length)
         {
             throw new PdfParseException("'startxref' is not followed by a valid byte offset", tailStart + pos);
         }
 
-        return (int)offset.IntegerValue;
+        return offset.IntegerValue;
     }
 
     /// <summary>Follows <c>startxref</c> and the <c>/Prev</c> chain, merging every revision newest-first.</summary>
@@ -162,7 +154,9 @@ internal static class PdfXrefReader
         PdfByteSource data,
         PdfFilterPipeline filters,
         Dictionary<int, PdfXrefEntry> entries,
-        Dictionary<string, PdfObject> trailer)
+        Dictionary<string, PdfObject> trailer,
+        PdfDecodeMeter? meter,
+        CancellationToken cancellationToken)
     {
         var visitedOffsets = new HashSet<long>(); // cycle guard: a /Prev pointing back must not loop forever
         var revision = new Dictionary<int, PdfXrefEntry>();
@@ -170,8 +164,9 @@ internal static class PdfXrefReader
         long? offset = FindStartXref(data);
         while (offset is long current && visitedOffsets.Add(current))
         {
+            cancellationToken.ThrowIfCancellationRequested();
             revision.Clear();
-            PdfDictionary sectionTrailer = ReadSection(data, current, filters, revision);
+            PdfDictionary sectionTrailer = ReadSection(data, current, filters, revision, meter, cancellationToken);
             MergeTrailer(trailer, sectionTrailer);
 
             // Hybrid-reference files (PDF 1.5) keep compressed objects in an extra xref stream named by /XRefStm.
@@ -179,11 +174,12 @@ internal static class PdfXrefReader
             if (sectionTrailer.TryGetLong("XRefStm", out long xrefStm) && visitedOffsets.Add(xrefStm))
             {
                 CheckOffset(data, xrefStm);
-                ReadXrefStream(data, (int)xrefStm, filters, revision, isSupplement: true);
+                ReadXrefStream(data, xrefStm, filters, revision, isSupplement: true, meter, cancellationToken);
             }
 
             foreach ((int number, PdfXrefEntry entry) in revision)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 entries.TryAdd(number, entry);
             }
 
@@ -194,7 +190,13 @@ internal static class PdfXrefReader
     }
 
     /// <summary>Reads one xref section (table or stream) at <paramref name="offset"/> into <paramref name="revision"/>.</summary>
-    private static PdfDictionary ReadSection(PdfByteSource data, long offset, PdfFilterPipeline filters, Dictionary<int, PdfXrefEntry> revision)
+    private static PdfDictionary ReadSection(
+        PdfByteSource data,
+        long offset,
+        PdfFilterPipeline filters,
+        Dictionary<int, PdfXrefEntry> revision,
+        PdfDecodeMeter? meter,
+        CancellationToken cancellationToken)
     {
         CheckOffset(data, offset);
 
@@ -209,7 +211,7 @@ internal static class PdfXrefReader
                 }
 
                 var entries = new Dictionary<int, PdfXrefEntry>();
-                return (ReadXrefTable(lexer, entries), entries);
+                return (ReadXrefTable(lexer, entries, cancellationToken), entries);
             },
             XrefWindowSize);
 
@@ -217,20 +219,21 @@ internal static class PdfXrefReader
         {
             foreach ((int number, PdfXrefEntry entry) in found.Entries)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 revision.TryAdd(number, entry);
             }
 
             return found.Trailer;
         }
 
-        return ReadXrefStream(data, (int)offset, filters, revision, isSupplement: false);
+        return ReadXrefStream(data, offset, filters, revision, isSupplement: false, meter, cancellationToken);
     }
 
     private static void CheckOffset(PdfByteSource data, long offset)
     {
         if (offset < 0 || offset >= data.Length)
         {
-            throw new PdfParseException("Cross-reference offset is outside the file", (int)Math.Clamp(offset, 0, int.MaxValue));
+            throw new PdfParseException("Cross-reference offset is outside the file", offset);
         }
     }
 
@@ -247,11 +250,12 @@ internal static class PdfXrefReader
     /// </code>
     /// Entries are read as tokens rather than fixed 20-byte records, which tolerates sloppy line endings.
     /// </summary>
-    private static PdfDictionary ReadXrefTable(PdfLexer lexer, Dictionary<int, PdfXrefEntry> revision)
+    internal static PdfDictionary ReadXrefTable(PdfLexer lexer, Dictionary<int, PdfXrefEntry> revision, CancellationToken cancellationToken)
     {
         lexer.NextToken(); // 'xref'
         while (true)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             PdfToken token = lexer.NextToken();
             if (token.IsKeyword("trailer"u8))
             {
@@ -270,13 +274,15 @@ internal static class PdfXrefReader
             }
 
             long firstNumber = token.IntegerValue;
-            if (firstNumber < 0 || countToken.IntegerValue < 0 || firstNumber + countToken.IntegerValue - 1 > int.MaxValue)
+            long count = countToken.IntegerValue;
+            if (firstNumber < 0 || count < 0 || firstNumber > int.MaxValue || count > (long)int.MaxValue - firstNumber + 1)
             {
                 throw new PdfParseException("Xref subsection header is out of range", token.Offset);
             }
 
-            for (long i = 0; i < countToken.IntegerValue; i++)
+            for (long i = 0; i < count; i++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 PdfToken entryOffset = lexer.NextToken();
                 PdfToken generation = lexer.NextToken();
                 PdfToken kind = lexer.NextToken();
@@ -322,8 +328,16 @@ internal static class PdfXrefReader
     /// <param name="isSupplement">
     /// True for a hybrid file's <c>/XRefStm</c>: its entries may replace the same revision's free table entries.
     /// </param>
+    /// <param name="meter">The document's budget for decoded structural streams, if any.</param>
+    /// <param name="cancellationToken">Checked for every row.</param>
     private static PdfDictionary ReadXrefStream(
-        PdfByteSource data, int offset, PdfFilterPipeline filters, Dictionary<int, PdfXrefEntry> revision, bool isSupplement)
+        PdfByteSource data,
+        long offset,
+        PdfFilterPipeline filters,
+        Dictionary<int, PdfXrefEntry> revision,
+        bool isSupplement,
+        PdfDecodeMeter? meter,
+        CancellationToken cancellationToken)
     {
         PdfIndirectObject obj = data.Parse(offset, lexer => new PdfObjectParser(lexer).ParseIndirectObject(), XrefWindowSize);
         if (obj.Value is not PdfStream stream)
@@ -357,7 +371,7 @@ internal static class PdfXrefReader
             totalRows += count;
         }
 
-        byte[] rows = filters.DecodeStructural(stream);
+        byte[] rows = filters.DecodeStructural(stream, resolver: null, meter);
         if (totalRows > rows.Length / rowWidth)
         {
             throw new PdfParseException(
@@ -369,6 +383,7 @@ internal static class PdfXrefReader
         {
             for (int i = 0; i < count; i++, rowStart += rowWidth)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 ReadOnlySpan<byte> row = rows.AsSpan(rowStart, rowWidth);
                 ulong type = w0 == 0 ? 1UL : ReadBigEndian(row[..w0]); // type defaults to 1 when its width is 0
                 ulong field2 = ReadBigEndian(row.Slice(w0, w1));
@@ -399,7 +414,7 @@ internal static class PdfXrefReader
     }
 
     /// <summary>Reads <c>/Index</c> (pairs of first object number and count), defaulting to <c>[0 /Size]</c>.</summary>
-    private static List<(int First, int Count)> ReadSubsections(PdfDictionary dict, int offset)
+    private static List<(int First, int Count)> ReadSubsections(PdfDictionary dict, long offset)
     {
         if (!dict.TryGetLong("Size", out long size) || size < 0 || size > int.MaxValue)
         {
@@ -447,7 +462,7 @@ internal static class PdfXrefReader
         return subsections;
     }
 
-    private static (int First, int Count) CheckSubsection(long first, long count, long size, int offset)
+    private static (int First, int Count) CheckSubsection(long first, long count, long size, long offset)
     {
         if (first < 0 || count < 0 || first > int.MaxValue || count > int.MaxValue - first || first + count > size)
         {
@@ -457,12 +472,12 @@ internal static class PdfXrefReader
         return ((int)first, (int)count);
     }
 
-    private static int ToInt(ulong value, string field, int offset) =>
+    private static int ToInt(ulong value, string field, long offset) =>
         value <= int.MaxValue
             ? (int)value
             : throw new PdfParseException($"Cross-reference stream {field} {value} is out of range", offset);
 
-    private static long ToLong(ulong value, string field, int offset) =>
+    private static long ToLong(ulong value, string field, long offset) =>
         value <= long.MaxValue
             ? (long)value
             : throw new PdfParseException($"Cross-reference stream {field} {value} is out of range", offset);
@@ -508,9 +523,17 @@ internal static class PdfXrefReader
     /// read into memory whole: only the chunk being scanned and the object being verified are held at a time (the
     /// result holds offsets and dictionaries, not stream data).
     /// </summary>
-    internal static PdfCrossReferenceTable Rebuild(PdfByteSource data, PdfFilterPipeline? filters = null)
+    /// <remarks>
+    /// The total work is linear in the file size: candidates that do not parse (each of which may read to the end of
+    /// the file, e.g. <c>1 0 obj(</c>) share a <see cref="PdfScanBudget"/>, and a file that exhausts it is rejected.
+    /// </remarks>
+    /// <exception cref="PdfParseException">No objects were found, or the file is too damaged to scan within the budget.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    internal static PdfCrossReferenceTable Rebuild(
+        PdfByteSource data, PdfFilterPipeline? filters = null, PdfDecodeMeter? meter = null, CancellationToken cancellationToken = default)
     {
         filters ??= PdfFilterPipeline.Default;
+        var budget = new PdfScanBudget(Math.Max(MinRebuildScanBytes, data.Length * RebuildScanBytesPerFileByte), cancellationToken);
         var entries = new Dictionary<int, PdfXrefEntry>();
         var dictionaries = new Dictionary<int, (PdfDictionary? Dictionary, bool IsStream)>();
         var objectRanges = new List<(long Start, long End)>();
@@ -522,6 +545,8 @@ internal static class PdfXrefReader
         ReadOnlyMemory<byte> chunk = ReadOnlyMemory<byte>.Empty;
         while (pos < data.Length)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
             // The chunk being searched; a keyword cut by its end is found in the next one, which overlaps by two bytes.
             if (pos < chunkStart || pos >= chunkStart + chunk.Length)
             {
@@ -558,7 +583,8 @@ internal static class PdfXrefReader
                     PdfIndirectObject value = new PdfObjectParser(lexer).ParseIndirectObject();
                     return (value, (long)(lexer.Position - startPosition));
                 },
-                RebuildWindowSize);
+                RebuildWindowSize,
+                budget);
 
                 if (parsed.Id != new PdfObjectId(number, generation))
                 {
@@ -577,7 +603,7 @@ internal static class PdfXrefReader
                 objectRanges.Add((headerStart, bodyEnd));
                 pos = bodyEnd; // skip the object's body, including stream data
             }
-            catch (PdfParseException)
+            catch (PdfParseException ex) when (!budget.IsExhausted && !ex.IsInputFailure)
             {
                 // Not a real object header (or a damaged object): keep scanning right after this 'obj'.
             }
@@ -589,22 +615,24 @@ internal static class PdfXrefReader
         }
 
         // 2. Classic trailers outside verified object bodies and comments, newest (last in the file) first.
+        var comments = new CommentLineScanner(data);
         foreach (long t in FindTrailerKeywords(data))
         {
+            cancellationToken.ThrowIfCancellationRequested();
             long afterTrailer = t + "trailer"u8.Length;
-            if (IsInsideRange(objectRanges, t) || IsInsideCommentLine(data, t))
+            if (IsInsideRange(objectRanges, t) || comments.IsInsideComment(t) || !MayStartDictionary(data, afterTrailer))
             {
                 continue;
             }
 
             try
             {
-                if (data.Parse(afterTrailer, lexer => new PdfObjectParser(lexer).ParseObject()) is PdfDictionary dict)
+                if (data.Parse(afterTrailer, lexer => new PdfObjectParser(lexer).ParseObject(), RebuildWindowSize, budget) is PdfDictionary dict)
                 {
                     MergeTrailer(trailer, dict);
                 }
             }
-            catch (PdfParseException)
+            catch (PdfParseException ex) when (!budget.IsExhausted && !ex.IsInputFailure)
             {
                 // Ignore unreadable trailers.
             }
@@ -616,6 +644,7 @@ internal static class PdfXrefReader
         var compressed = new Dictionary<int, PdfXrefEntry>();
         foreach ((int number, PdfXrefEntry entry) in entries.OrderByDescending(e => e.Value.Offset))
         {
+            cancellationToken.ThrowIfCancellationRequested();
             (PdfDictionary? dict, bool isStream) = dictionaries[number];
             if (dict is null)
             {
@@ -639,9 +668,10 @@ internal static class PdfXrefReader
                         continue;
                     }
 
-                    var objStm = new PdfObjectStream(objectStream, filters);
+                    var objStm = new PdfObjectStream(objectStream, filters, resolver: null, meter);
                     for (int i = 0; i < objStm.Count; i++)
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         compressed.TryAdd(objStm.GetObjectNumber(i), PdfXrefEntry.Compressed(number, i));
                         if (catalog is null && objStm.GetObject(i) is PdfDictionary inner && inner.IsName("Type", "Catalog"))
                         {
@@ -649,7 +679,7 @@ internal static class PdfXrefReader
                         }
                     }
                 }
-                catch (Exception ex) when ((ex is PdfParseException or PdfFilterException) && !PdfFilterException.IsLimit(ex))
+                catch (Exception ex) when ((ex is PdfParseException or PdfFilterException) && !PdfFilterException.IsLimit(ex) && !PdfParseException.IsInput(ex))
                 {
                     // Skip unreadable object streams (or the unreadable rest of one).
                 }
@@ -659,6 +689,7 @@ internal static class PdfXrefReader
         // Directly stored objects take precedence over compressed copies.
         foreach ((int number, PdfXrefEntry entry) in compressed)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             entries.TryAdd(number, entry);
         }
 
@@ -830,32 +861,59 @@ internal static class PdfXrefReader
         return false;
     }
 
-    /// <summary>True when a <c>%</c> precedes <paramref name="offset"/> on its line (read backwards in small chunks).</summary>
-    private static bool IsInsideCommentLine(PdfByteSource data, long offset)
+    /// <summary>
+    /// False when the next token at <paramref name="offset"/> is clearly no dictionary: a cheap check that avoids a failed
+    /// parse (and its exception) for each of many stray <c>trailer</c> keywords.
+    /// </summary>
+    private static bool MayStartDictionary(PdfByteSource data, long offset)
     {
-        const int Chunk = 256;
-        long end = offset;
-        while (end > 0)
-        {
-            long start = Math.Max(0, end - Chunk);
-            ReadOnlySpan<byte> bytes = data.GetBytes(start, (int)(end - start)).Span;
-            for (int i = bytes.Length - 1; i >= 0; i--)
-            {
-                byte b = bytes[i];
-                if (b is (byte)'\r' or (byte)'\n')
-                {
-                    return false;
-                }
+        const int Peek = 32;
+        ReadOnlySpan<byte> bytes = data.GetBytes(offset, (int)Math.Min(Peek, data.Length - offset)).Span;
+        int first = bytes.IndexOfAnyExcept("\0\t\n\f\r "u8);
+        return first < 0 || bytes[first] is (byte)'<' or (byte)'%';
+    }
 
-                if (b == (byte)'%')
-                {
-                    return true;
-                }
+    /// <summary>
+    /// Tells whether a <c>%</c> precedes an offset on its line, for offsets asked for in descending order. The file is
+    /// read backwards in small chunks; what was found for one offset (a line end, a <c>%</c> or the start of the file)
+    /// also answers every offset after that position, so all queries together read each byte at most once.
+    /// </summary>
+    private sealed class CommentLineScanner(PdfByteSource data)
+    {
+        private const int Chunk = 256;
+
+        private long _foundAt = long.MaxValue; // the nearest line end or '%' before the last offset asked for
+        private bool _isComment;
+
+        public bool IsInsideComment(long offset)
+        {
+            if (_foundAt >= offset)
+            {
+                Scan(offset);
             }
 
-            end = start;
+            return _isComment;
         }
 
-        return false;
+        private void Scan(long end)
+        {
+            while (end > 0)
+            {
+                long start = Math.Max(0, end - Chunk);
+                ReadOnlySpan<byte> bytes = data.GetBytes(start, (int)(end - start)).Span;
+                int index = bytes.LastIndexOfAny((byte)'\r', (byte)'\n', (byte)'%');
+                if (index >= 0)
+                {
+                    _foundAt = start + index;
+                    _isComment = bytes[index] == (byte)'%';
+                    return;
+                }
+
+                end = start;
+            }
+
+            _foundAt = -1;
+            _isComment = false;
+        }
     }
 }

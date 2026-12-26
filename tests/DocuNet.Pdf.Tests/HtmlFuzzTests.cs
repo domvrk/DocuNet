@@ -33,6 +33,9 @@ public sealed class HtmlFuzzTests
 {
     private const int Seed = 20261214;
 
+    /// <summary>The most elements that nest inside <c>body</c> (depth 1) at <see cref="HtmlToPdfOptions.MaxSupportedDomDepth"/>.</summary>
+    private const int MaxNestedElements = HtmlToPdfOptions.MaxSupportedDomDepth - 1;
+
     [Fact]
     public Task Fuzz_Mutated_Corpus_Documents_Convert_Or_Throw_Only_Documented_Exceptions() =>
         HtmlFuzz.AssertNoFindingsAsync(HtmlFuzzCategory.MutatedCorpus, Seed, 100);
@@ -71,32 +74,116 @@ public sealed class HtmlFuzzTests
         var findings = new List<string>();
         foreach (int stackSize in new[] { 256 * 1024, 1024 * 1024 })
         {
-            Exception? failure = null;
-            var thread = new Thread(
-                () =>
-                {
-                    try
-                    {
-                        foreach (string finding in HtmlFuzz.DeepNestingFindings(stackSize))
-                        {
-                            lock (findings)
-                            {
-                                findings.Add(finding);
-                            }
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        failure = ex;
-                    }
-                },
-                stackSize);
-            thread.Start();
-            thread.Join();
+            Exception? failure = RunOnThread(stackSize, () => findings.AddRange(HtmlFuzz.DeepNestingFindings(stackSize)));
             Assert.Null(failure);
         }
 
         Assert.True(findings.Count == 0, string.Join(Environment.NewLine, findings.Take(5)));
+    }
+
+    /// <summary>
+    /// Nesting deeper than the stack of the calling thread can lay out used to surface as an undocumented
+    /// <see cref="InsufficientExecutionStackException"/> (from the block, table and intrinsic-width stack checks); it is
+    /// now an <see cref="HtmlToPdfException"/> that names the remedy, with the stack exception as its inner exception.
+    /// </summary>
+    [Theory]
+    [InlineData("<div>", 256)]
+    [InlineData("<span>", 256)]
+    [InlineData("<span style=\"display:inline-block\">", 256)]
+    [InlineData("<span style=\"display:inline-block;width:50%\">x", 256)]
+    [InlineData("<div style=\"display:table-cell\">", 256)]
+    // Inline-blocks recurse through InlineLayout and LayoutBlockBox only; they once overflowed a 1 MiB stack past every check.
+    [InlineData("<span style=\"display:inline-block;border:1px solid;width:50%\">x", 1024)]
+    public void Nesting_Too_Deep_For_The_Thread_Stack_Either_Succeeds_Or_Throws_HtmlToPdfException(string open, int stackKiB)
+    {
+        string html = Nest(open, MaxNestedElements);
+        var options = new HtmlToPdfOptions { MaxDomDepth = HtmlToPdfOptions.MaxSupportedDomDepth };
+
+        byte[]? pdf = null;
+        Exception? failure = RunOnThread(stackKiB * 1024, () => pdf = HtmlToPdfConverter.Convert(html, options));
+
+        if (failure is null)
+        {
+            Assert.NotNull(pdf);
+            using PdfDocument doc = PdfDocument.Open(pdf, PdfOpenOptions.Strict);
+            Assert.True(doc.PageCount >= 1);
+            return;
+        }
+
+        HtmlToPdfException ex = Assert.IsType<HtmlToPdfException>(failure);
+        Assert.IsType<InsufficientExecutionStackException>(ex.InnerException);
+        Assert.Contains("MaxDomDepth", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Exhausting_A_Tiny_Thread_Stack_Wraps_InsufficientExecutionStackException_As_HtmlToPdfException()
+    {
+        string html = Nest("<span style=\"display:inline-block;width:50%\">x", MaxNestedElements);
+        var options = new HtmlToPdfOptions { MaxDomDepth = HtmlToPdfOptions.MaxSupportedDomDepth };
+
+        Exception? failure = RunOnThread(128 * 1024, () => HtmlToPdfConverter.Convert(html, options));
+
+        HtmlToPdfException ex = Assert.IsType<HtmlToPdfException>(failure);
+        Assert.IsType<InsufficientExecutionStackException>(ex.InnerException);
+        Assert.Contains("MaxDomDepth", ex.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>The stack checks fire only when the stack is really short: with room to spare, the default depth converts every construct.</summary>
+    [Fact]
+    public void The_Default_Depth_Limit_Converts_Every_Nesting_Pattern_Given_Enough_Stack()
+    {
+        var options = new HtmlToPdfOptions();
+        var failures = new List<string>();
+        Exception? failure = RunOnThread(8 * 1024 * 1024, () =>
+        {
+            foreach ((string label, string html) in HtmlFuzz.DeepNestingDocuments(seed: 1, maxDomDepth: options.MaxDomDepth))
+            {
+                try
+                {
+                    using PdfDocument doc = PdfDocument.Open(HtmlToPdfConverter.Convert(html, options), PdfOpenOptions.Strict);
+                }
+                catch (HtmlToPdfException ex)
+                {
+                    failures.Add($"{label}: {ex.Message}");
+                }
+            }
+        });
+
+        Assert.Null(failure);
+        Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
+    }
+
+    private static string Nest(string open, int count)
+    {
+        var builder = new StringBuilder(open.Length * count);
+        for (int i = 0; i < count; i++)
+        {
+            builder.Append(open);
+        }
+
+        return builder.ToString();
+    }
+
+    /// <summary>Runs <paramref name="action"/> on a new thread with the given stack size and returns the exception it threw, if any.</summary>
+    private static Exception? RunOnThread(int stackSize, Action action)
+    {
+        Exception? failure = null;
+        var thread = new Thread(
+            () =>
+            {
+                try
+                {
+                    action();
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
+                }
+            },
+            stackSize);
+        thread.Start();
+        thread.Join();
+        return failure;
     }
 }
 
@@ -327,7 +414,7 @@ internal static class HtmlFuzz
         for (int index = 0; index < count; index++)
         {
             HtmlFuzzCase fuzzCase = Create(category, seed, index);
-            if (await ExerciseAsync(fuzzCase).ConfigureAwait(false) is { } finding)
+            if (await RunAsync(fuzzCase).ConfigureAwait(false) is { } finding)
             {
                 findings.Add(finding);
             }
@@ -337,13 +424,7 @@ internal static class HtmlFuzz
     }
 
     /// <summary>Converts the case and checks the outcome; returns a description of a contract violation, or null.</summary>
-    public static async Task<string?> ExerciseAsync(HtmlFuzzCase fuzzCase) => (await RunAsync(fuzzCase).ConfigureAwait(false)).Finding;
-
-    /// <summary>
-    /// Converts the case and checks the outcome: the contract violation (or null) and a short description of how the
-    /// conversion ended (for the statistics of the exploratory sweep).
-    /// </summary>
-    public static async Task<(string? Finding, string Outcome)> RunAsync(HtmlFuzzCase fuzzCase)
+    public static async Task<string?> RunAsync(HtmlFuzzCase fuzzCase)
     {
         if (fuzzCase.Bytes is { } raw)
         {
@@ -353,7 +434,7 @@ internal static class HtmlFuzz
             }
             catch (Exception ex) when (ex is not HtmlToPdfException)
             {
-                return (Describe(fuzzCase, "HtmlTextDecoder threw", ex), "decoder crash");
+                return Describe(fuzzCase, "HtmlTextDecoder threw", ex);
             }
         }
 
@@ -362,51 +443,32 @@ internal static class HtmlFuzz
         {
             pdf = await ConvertAsync(fuzzCase).ConfigureAwait(false);
         }
-        catch (HtmlToPdfException ex)
+        catch (HtmlToPdfException)
         {
-            return (null, "limit: " + LimitName(ex.Message));
+            return null;
         }
         catch (OperationCanceledException) when (fuzzCase.Cancellation is { IsCancellationRequested: true })
         {
-            return (null, "cancelled");
+            return null;
         }
         catch (Exception ex)
         {
-            return (Describe(fuzzCase, "unexpected exception", ex), "crash");
+            return Describe(fuzzCase, "unexpected exception", ex);
         }
 
         if (fuzzCase.Cancellation is { IsCancellationRequested: true })
         {
-            return ($"{fuzzCase.Label}: the conversion completed although it was cancelled", "cancellation ignored");
+            return $"{fuzzCase.Label}: the conversion completed although it was cancelled";
         }
 
         try
         {
-            (string? problem, string outcome) = VerifyPdf(fuzzCase, pdf);
-            return problem is null ? (null, outcome) : (problem, "invalid pdf");
+            return VerifyPdf(fuzzCase, pdf);
         }
         catch (Exception ex)
         {
-            return (Describe(fuzzCase, "invalid PDF output", ex), "invalid pdf");
+            return Describe(fuzzCase, "invalid PDF output", ex);
         }
-    }
-
-    /// <summary>The option named by a limit message (<c>HtmlToPdfOptions.X</c>), or its first words.</summary>
-    private static string LimitName(string message)
-    {
-        int option = message.IndexOf("HtmlToPdfOptions.", StringComparison.Ordinal);
-        if (option < 0)
-        {
-            return message.Length > 48 ? message[..48] : message;
-        }
-
-        int end = option + 17;
-        while (end < message.Length && (char.IsAsciiLetterOrDigit(message[end]) || message[end] == '.'))
-        {
-            end++;
-        }
-
-        return message[option..end].TrimEnd('.');
     }
 
     /// <summary>Converts documents nested to <see cref="HtmlToPdfOptions.MaxSupportedDomDepth"/> in every recursive construct.</summary>
@@ -441,7 +503,7 @@ internal static class HtmlFuzz
 
     /// <summary>
     /// Documents that nest each recursive construct (and random mixes of them) as deep as a <see cref="HtmlToPdfOptions.MaxDomDepth"/>
-    /// of <paramref name="maxDomDepth"/> allows (<c>body</c> is depth 1, so <paramref name="maxDomDepth"/> - 1 elements nest inside it).
+    /// of <paramref name="maxDomDepth"/> allows, counting the <c>tbody</c> implied by a <c>tr</c> directly in a <c>table</c> (<c>body</c> is depth 1, so <paramref name="maxDomDepth"/> - 1 elements nest inside it).
     /// </summary>
     public static IEnumerable<(string Label, string Html)> DeepNestingDocuments(int seed, int maxDomDepth = HtmlToPdfOptions.MaxSupportedDomDepth)
     {
@@ -502,7 +564,8 @@ internal static class HtmlFuzz
             yield return ("mixed round " + round.ToString(CultureInfo.InvariantCulture), open + "mixed" + string.Concat(close));
         }
 
-        static int CountTags(string open) => open.Count(c => c == '<');
+        static int CountTags(string open) =>
+            open.Count(c => c == '<') + (open.Contains("<table><tr>", StringComparison.Ordinal) ? 1 : 0);
     }
 
     // ---- Conversion and verification ------------------------------------------------------------------------------
@@ -569,14 +632,14 @@ internal static class HtmlFuzz
 
     /// <summary>
     /// Opens the PDF strictly, checks the media boxes and content streams of its first pages and, for cases marked
-    /// <see cref="HtmlFuzzCase.Render"/>, renders the first page. Returns the problem found (or null) and the outcome.
+    /// <see cref="HtmlFuzzCase.Render"/>, renders the first page. Returns the problem found, or null.
     /// </summary>
-    private static (string? Problem, string Outcome) VerifyPdf(HtmlFuzzCase fuzzCase, byte[] pdf)
+    private static string? VerifyPdf(HtmlFuzzCase fuzzCase, byte[] pdf)
     {
         using PdfDocument doc = PdfDocument.Open(pdf, PdfOpenOptions.Strict);
         if (doc.Pages.Count == 0)
         {
-            return ($"{fuzzCase.Label}: the PDF has no pages", string.Empty);
+            return $"{fuzzCase.Label}: the PDF has no pages";
         }
 
         for (int p = 0; p < Math.Min(doc.Pages.Count, 40); p++)
@@ -585,18 +648,18 @@ internal static class HtmlFuzz
             PdfRectangle box = page.MediaBox;
             if (!double.IsFinite(box.Width) || !double.IsFinite(box.Height) || box.Width < 1 || box.Height < 1 || box.Width > 14_400 || box.Height > 14_400)
             {
-                return ($"{fuzzCase.Label}: page {p} has an invalid media box {box}", string.Empty);
+                return $"{fuzzCase.Label}: page {p} has an invalid media box {box}";
             }
 
             if (CheckContent(page.GetDecodedContentBytes()) is { } problem)
             {
-                return ($"{fuzzCase.Label}: page {p} content stream: {problem}", string.Empty);
+                return $"{fuzzCase.Label}: page {p} content stream: {problem}";
             }
         }
 
         if (!fuzzCase.Render)
         {
-            return (null, "converted");
+            return null;
         }
 
         PdfPage first = doc.Pages[0];
@@ -611,12 +674,12 @@ internal static class HtmlFuzz
         {
             // A valid page can be denser than the renderer's work budget (for example, hundreds of thousands of glyphs
             // stacked by a tiny line-height); that is the renderer's denial-of-service guard, not a conversion defect.
-            return (null, "converted, render budget exceeded");
+            return null;
         }
 
         return result.Warnings.Count > 0
-            ? ($"{fuzzCase.Label}: rendering warned: {result.Warnings[0]}", string.Empty)
-            : (null, "converted+rendered");
+            ? $"{fuzzCase.Label}: rendering warned: {result.Warnings[0]}"
+            : null;
     }
 
     /// <summary>Checks that a content stream lexes, keeps <c>q</c>/<c>Q</c> and <c>BT</c>/<c>ET</c> balanced and has only finite, moderate operands.</summary>
@@ -1021,41 +1084,7 @@ internal static class HtmlFuzz
             [0xC0, 0x80], [0xED, 0xA0, 0x80], [0xF4, 0x90, 0x80, 0x80], [0x80], [0xBF, 0xBF], [0xFF, 0xFE], [0xFE, 0xFF], [0xEF, 0xBB, 0xBF],
             [0x00], [0x00, 0x00], [0xE2, 0x82], [0xF0, 0x9F, 0x98], [0xC3], [0xFF], [0x85], [0xE2, 0x80, 0xA8], [0x3C, 0x00],
         ];
-        switch (rng.Next(5))
-        {
-            case 0:
-                return source[..rng.Next(source.Length + 1)];
-            case 1:
-            {
-                byte[] copy = [.. source];
-                int flips = rng.Next(1, 9);
-                for (int i = 0; i < flips && copy.Length > 0; i++)
-                {
-                    copy[rng.Next(copy.Length)] = (byte)rng.Next(256);
-                }
-
-                return copy;
-            }
-
-            case 2:
-            {
-                if (source.Length == 0)
-                {
-                    return source;
-                }
-
-                int start = rng.Next(source.Length);
-                int removeLength = rng.Next(1, Math.Min(64, source.Length - start) + 1);
-                return [.. source.AsSpan(0, start), .. source.AsSpan(start + removeLength)];
-            }
-
-            default:
-            {
-                int at = rng.Next(source.Length + 1);
-                byte[] insert = rng.Next(3) == 0 ? RandomBytes(rng, rng.Next(1, 32)) : Pick(rng, inserts);
-                return [.. source.AsSpan(0, at), .. insert, .. source.AsSpan(at)];
-            }
-        }
+        return TestHelpers.MutateBytes(source, rng, inserts);
     }
 
     private static byte[] RandomBytes(Random rng, int length)
@@ -1698,7 +1727,7 @@ internal static class HtmlFuzz
             TestImage(1, PixelFormat.Rgba32),
         ];
 
-        DocuNet.Core.Codecs.IFormatCodec[] codecs = [new PngCodec(), new JpegCodec(), new BmpCodec(), new TiffCodec()];
+        DocuNet.Core.Codecs.IFormatCodec[] codecs = [new PngCodec(), new JpegCodec(), new BmpCodec(), new TiffCodec(), new DocuNet.Imaging.Gif.GifCodec()];
         foreach (RasterImage raster in rasters)
         {
             foreach (DocuNet.Core.Codecs.IFormatCodec codec in codecs)
@@ -1760,25 +1789,10 @@ internal static class HtmlFuzz
             System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(length, data.Length);
             byte[] typed = [.. Encoding.ASCII.GetBytes(type), .. data];
             byte[] crc = new byte[4];
-            System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(crc, Crc32(typed));
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(crc, TestHelpers.Crc32(typed));
             stream.Write(length);
             stream.Write(typed);
             stream.Write(crc);
-        }
-
-        static uint Crc32(byte[] data)
-        {
-            uint crc = 0xFFFFFFFF;
-            foreach (byte b in data)
-            {
-                crc ^= b;
-                for (int k = 0; k < 8; k++)
-                {
-                    crc = (crc & 1) != 0 ? 0xEDB88320 ^ (crc >> 1) : crc >> 1;
-                }
-            }
-
-            return ~crc;
         }
     }
 

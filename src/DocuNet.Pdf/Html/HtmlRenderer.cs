@@ -205,8 +205,8 @@ internal static class HtmlRenderer
     {
         double pageHeight = page.ContentHeight;
         int pageCount = context.LastPageIndex(bottom) + 1;
-        var buckets = new List<List<DisplayItem>>();
-        void AddToPage(int index, DisplayItem item)
+        var buckets = new List<List<IDisplayItem>>();
+        void AddToPage(int index, IDisplayItem item)
         {
             context.EnsurePageAllowed(index);
             while (buckets.Count <= index)
@@ -217,11 +217,11 @@ internal static class HtmlRenderer
             buckets[index].Add(item);
         }
 
-        foreach (DisplayItem item in context.Items)
+        foreach (IDisplayItem item in context.Items)
         {
             context.ThrowIfCancellationRequested();
-            IEnumerable<DisplayItem> parts = item is BoxDecorationDisplay decoration ? decoration.ToRectangles() : [item];
-            foreach (DisplayItem part in parts)
+            IEnumerable<IDisplayItem> parts = item is BoxDecorationDisplay decoration ? decoration.ToRectangles() : [item];
+            foreach (IDisplayItem part in parts)
             {
                 if (part is RectDisplay rect)
                 {
@@ -245,7 +245,7 @@ internal static class HtmlRenderer
             if (p < buckets.Count)
             {
                 var painter = new PagePainter(builder, page, p * pageHeight, images, options.ImageEncodingOptions);
-                foreach (DisplayItem item in buckets[p])
+                foreach (IDisplayItem item in buckets[p])
                 {
                     context.ThrowIfCancellationRequested(); // a page may hold many items, or images slow to encode
                     painter.Draw(item);
@@ -260,7 +260,7 @@ internal static class HtmlRenderer
     }
 
     /// <summary>Adds the parts of <paramref name="rect"/> that fall on each page it spans.</summary>
-    private static void SliceRectangle(RectDisplay rect, LayoutContext context, double pageHeight, Action<int, DisplayItem> add)
+    private static void SliceRectangle(RectDisplay rect, LayoutContext context, double pageHeight, Action<int, IDisplayItem> add)
     {
         if (rect.Width < PdfPageSize.MinimumDimension || rect.Height < PdfPageSize.MinimumDimension || rect.Color.A == 0)
         {
@@ -313,7 +313,7 @@ internal static class HtmlRenderer
 
         private double Y(double flowY) => page.Size.Height - page.MarginTop - (flowY - pageOffset);
 
-        public void Draw(DisplayItem item)
+        public void Draw(IDisplayItem item)
         {
             ValidateGeometry(item);
             switch (item)
@@ -325,13 +325,7 @@ internal static class HtmlRenderer
                     builder.DrawRectangle(X(rect.X), Y(rect.Y + rect.Height), rect.Width, rect.Height, fillColor: rect.Color);
                     break;
                 case ImageDisplay image:
-                    if (!images.TryGetValue(image.Image, out PdfDocumentBuilder.ImageEntry? entry))
-                    {
-                        entry = PdfDocumentBuilder.EncodeImage(image.Image, encoding);
-                        images[image.Image] = entry;
-                    }
-
-                    builder.DrawImageEntry(entry, X(image.X), Y(image.Y + image.Height), image.Width, image.Height);
+                    builder.DrawImageEntry(image.Image.Jpeg ?? Encode(image.Image.Raster!), X(image.X), Y(image.Y + image.Height), image.Width, image.Height);
                     break;
                 case EllipseDisplay ellipse when ellipse.Radius >= PdfPageSize.MinimumDimension:
                     builder.DrawEllipse(X(ellipse.CenterX), Y(ellipse.CenterY), ellipse.Radius, ellipse.Color, ellipse.Filled);
@@ -339,8 +333,20 @@ internal static class HtmlRenderer
             }
         }
 
+        /// <summary>The encoded form of <paramref name="raster"/>, made once per conversion.</summary>
+        private PdfDocumentBuilder.ImageEntry Encode(RasterImage raster)
+        {
+            if (!images.TryGetValue(raster, out PdfDocumentBuilder.ImageEntry? entry))
+            {
+                entry = PdfDocumentBuilder.EncodeImage(raster, encoding);
+                images[raster] = entry;
+            }
+
+            return entry;
+        }
+
         /// <summary>Rejects items whose layout produced non-finite or absurdly large coordinates or sizes.</summary>
-        private static void ValidateGeometry(DisplayItem item)
+        private static void ValidateGeometry(IDisplayItem item)
         {
             bool valid = item switch
             {

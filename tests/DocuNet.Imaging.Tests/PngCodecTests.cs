@@ -66,23 +66,6 @@ public sealed class PngCodecTests
     }
 
     [Fact]
-    public void RoundTrip_Preserves_Alpha_Channel()
-    {
-        var source = new RasterImage(4, 1, PixelFormat.Rgba32);
-        source.SetPixel(0, 0, new RgbaColor(255, 0, 0, 0));
-        source.SetPixel(1, 0, new RgbaColor(0, 255, 0, 64));
-        source.SetPixel(2, 0, new RgbaColor(0, 0, 255, 200));
-        source.SetPixel(3, 0, new RgbaColor(10, 20, 30, 255));
-
-        RasterImage decoded = DecodeSingle(_codec, Encode(_codec, source));
-
-        Assert.Equal(PixelFormat.Rgba32, decoded.Format);
-        Assert.Equal(new RgbaColor(0, 255, 0, 64), decoded.GetPixel(1, 0));
-        Assert.Equal(new RgbaColor(0, 0, 255, 200), decoded.GetPixel(2, 0));
-        AssertSameImage(source, decoded);
-    }
-
-    [Fact]
     public void Encode_Uses_Vector_Page_Rasterizer_At_RenderDpi()
     {
         double requestedDpi = 0;
@@ -300,6 +283,17 @@ public sealed class PngCodecTests
     }
 
     [Fact]
+    public void Preset_Dictionary_Zlib_Streams_Reject_The_Image_Data_But_Only_Drop_The_Profile()
+    {
+        Assert.Throws<ImageCodecException>(() => new PngCodec().Decode(new MemoryStream(WithIdat(PresetDictionaryZlib))).Dispose());
+
+        byte[] iccp = InsertBefore(WithIdat(TestImages.Zlib([0, 0x80])), "IDAT", ("iCCP", [(byte)'p', 0, 0, .. PresetDictionaryZlib]));
+        using Document doc = new PngCodec().Decode(new MemoryStream(iccp));
+        Assert.Equal(1, doc.PageCount);
+        Assert.False(doc.Pages[0].RenderToRaster().HasIccProfile);
+    }
+
+    [Fact]
     public void Rejects_Duplicate_And_Misplaced_Chunks()
     {
         byte[] palette = [255, 0, 0, 0, 255, 0];
@@ -317,7 +311,7 @@ public sealed class PngCodecTests
         // Another chunk between the two IDAT chunks the test writer emits.
         List<(string Type, byte[] Data)> chunks = SplitChunks(png);
         int secondIdat = chunks.FindLastIndex(c => c.Type == "IDAT");
-        chunks.Insert(secondIdat, ("tEXt", "a b"u8.ToArray()));
+        chunks.Insert(secondIdat, ("tEXt", "a\0b"u8.ToArray()));
         AssertRejected(Assemble(chunks), "consecutive");
 
         // tRNS before PLTE in an indexed image.
@@ -331,6 +325,110 @@ public sealed class PngCodecTests
         chunks = SplitChunks(png);
         chunks.Insert(1, chunks[0]);
         AssertRejected(Assemble(chunks), "IHDR");
+    }
+
+    [Fact]
+    public void Truecolor_Png_Rejects_Trns_Before_Plte_And_Accepts_Plte_Before_Trns()
+    {
+        var codec = new PngCodec();
+
+        // 1x1 Truecolor RGB (color type 2) with 1-entry suggested PLTE and 6-byte tRNS.
+        byte[] ihdr = new byte[13];
+        BinaryPrimitives.WriteUInt32BigEndian(ihdr.AsSpan(0, 4), 1);
+        BinaryPrimitives.WriteUInt32BigEndian(ihdr.AsSpan(4, 4), 1);
+        ihdr[8] = 8; // bit depth
+        ihdr[9] = 2; // color type 2 (Truecolor RGB)
+
+        byte[] plte = [255, 0, 0];
+        byte[] trns = [0, 10, 0, 20, 0, 30];
+        byte[] idat = TestImages.Zlib([0, 10, 20, 30]); // filter 0 + transparent RGB pixel
+
+        // Invalid order: tRNS before PLTE
+        byte[] invalidPng = Assemble([
+            ("IHDR", ihdr),
+            ("tRNS", trns),
+            ("PLTE", plte),
+            ("IDAT", idat),
+            ("IEND", [])]);
+
+        var ex = Assert.Throws<ImageCodecException>(() => codec.Decode(new MemoryStream(invalidPng)));
+        Assert.Contains("PLTE", ex.Message, StringComparison.OrdinalIgnoreCase);
+
+        // Valid order: PLTE before tRNS
+        byte[] validPng = Assemble([
+            ("IHDR", ihdr),
+            ("PLTE", plte),
+            ("tRNS", trns),
+            ("IDAT", idat),
+            ("IEND", [])]);
+
+        Document doc = codec.Decode(new MemoryStream(validPng));
+        RasterImage img = doc.Pages[0].RenderToRaster();
+        Assert.Equal(PixelFormat.Rgba32, img.Format);
+        Assert.Equal(0, img.GetPixel(0, 0).A);
+    }
+
+    [Theory]
+    [InlineData(4)] // gray + alpha
+    [InlineData(6)] // RGBA
+    public void Alpha_Png_Ignores_Duplicate_Or_Misordered_Trns(byte colorType)
+    {
+        var codec = new PngCodec();
+        byte[] ihdr = new byte[13];
+        BinaryPrimitives.WriteUInt32BigEndian(ihdr.AsSpan(0, 4), 1);
+        BinaryPrimitives.WriteUInt32BigEndian(ihdr.AsSpan(4, 4), 1);
+        ihdr[8] = 8;
+        ihdr[9] = colorType;
+
+        byte[] pixel = colorType == 4 ? [0, 200, 128] : [0, 10, 20, 30, 128]; // filter 0 + one pixel, alpha 128
+        byte[] idat = TestImages.Zlib(pixel);
+        byte[] plte = [255, 0, 0];
+        byte[] trns = [0, 1];
+
+        var variants = new List<byte[]>
+        {
+            Assemble([("IHDR", ihdr), ("tRNS", trns), ("tRNS", trns), ("IDAT", idat), ("IEND", [])]), // duplicate
+        };
+        if (colorType == 6)
+        {
+            // A suggested palette is allowed only with truecolor images (PLTE is prohibited for gray + alpha).
+            variants.Add(Assemble([("IHDR", ihdr), ("tRNS", trns), ("PLTE", plte), ("IDAT", idat), ("IEND", [])]));               // before PLTE
+            variants.Add(Assemble([("IHDR", ihdr), ("tRNS", trns), ("PLTE", plte), ("tRNS", trns), ("IDAT", idat), ("IEND", [])])); // both
+        }
+
+        foreach (byte[] png in variants)
+        {
+            RasterImage img = codec.Decode(new MemoryStream(png)).Pages[0].RenderToRaster();
+            Assert.Equal(128, img.GetPixel(0, 0).A);
+        }
+
+        // Still before the image data only.
+        byte[] late = Assemble([("IHDR", ihdr), ("IDAT", idat), ("tRNS", trns), ("IEND", [])]);
+        Assert.Throws<ImageCodecException>(() => codec.Decode(new MemoryStream(late)));
+    }
+
+    [Theory]
+    [InlineData((byte)4)]
+    [InlineData((byte)6)]
+    public void Png_tRNS_In_An_Image_With_An_Alpha_Channel_Is_Ignored(byte colorType)
+    {
+        int channels = colorType == 4 ? 2 : 4;
+        byte[] png = PngTestWriter.Write(3, 2, colorType, 8, (x, y) => [.. Enumerable.Repeat(x * 40 + y, channels - 1), 128],
+            transparency: [0, 0]);
+
+        RasterImage decoded = DecodeSingle(new PngCodec(), png);
+        Assert.Equal(PixelFormat.Rgba32, decoded.Format);
+        Assert.Equal(128, decoded.GetPixel(2, 1).A); // the image's own alpha, untouched
+        Assert.Equal(2 * 40 + 1, decoded.GetPixel(2, 1).R);
+    }
+
+    [Fact]
+    public void Png_Malformed_tRNS_For_Gray_And_Rgb_Is_Still_Rejected()
+    {
+        byte[] gray = PngTestWriter.Write(2, 2, 0, 8, (x, _) => [x], transparency: [0, 0, 0]);
+        Assert.Contains("tRNS", Assert.Throws<ImageCodecException>(() => Decode(new PngCodec(), gray)).Message);
+        byte[] rgb = PngTestWriter.Write(2, 2, 2, 8, (x, _) => [x, x, x], transparency: [0, 0]);
+        Assert.Contains("tRNS", Assert.Throws<ImageCodecException>(() => Decode(new PngCodec(), rgb)).Message);
     }
 
     [Fact]
@@ -369,6 +467,34 @@ public sealed class PngCodecTests
         WriteChunk(output, "ABCD"u8, [1, 2, 3]);
         output.Write(png.AsSpan(33));
         Assert.Throws<ImageCodecException>(() => Decode(_codec, output.ToArray()));
+    }
+
+    [Fact]
+    public void Png_Ancillary_Chunks_With_A_Bad_Crc_Are_Ignored_But_Critical_Ones_Are_Rejected()
+    {
+        var codec = new PngCodec();
+        RasterImage image = Pattern(5, 4, PixelFormat.Rgba32);
+        byte[] png = Encode(codec, image);
+
+        // A damaged tEXt, and a damaged second pHYs (which would otherwise be a duplicate), are discarded as if absent.
+        Assert.True(FindChunk(png, "pHYs") > 0);
+        byte[] phys = [0, 0, 0, 40, 0, 0, 0, 40, 1];
+        byte[] damaged = InsertChunkWithCrc(InsertChunkWithCrc(png, "IDAT", "pHYs", phys, corruptCrc: true), "IEND", "tEXt", "Comment\0hello"u8.ToArray(), corruptCrc: true);
+        RasterImage decoded = DecodeSingle(codec, damaged);
+        AssertSameImage(image, decoded);
+
+        // The same pHYs with a valid CRC is read, and rejected as a duplicate.
+        Assert.Contains("duplicate", Assert.Throws<ImageCodecException>(() => Decode(codec, InsertChunkWithCrc(png, "IDAT", "pHYs", phys, corruptCrc: false))).Message);
+
+        // A damaged critical chunk still rejects the file.
+        byte[] badIdat = (byte[])png.Clone();
+        int idat = FindChunk(badIdat, "IDAT");
+        badIdat[idat + 8] ^= 0x01;
+        Assert.Contains("CRC", Assert.Throws<ImageCodecException>(() => Decode(codec, badIdat)).Message);
+
+        // An ancillary chunk with a bad CRC before IHDR is still a misplaced IHDR, not silently skipped past.
+        byte[] text = InsertChunkWithCrc(png, "IHDR", "tEXt", "a\0b"u8.ToArray(), corruptCrc: true);
+        Assert.Throws<ImageCodecException>(() => Decode(codec, text));
     }
 
     [Fact]
@@ -431,15 +557,31 @@ public sealed class PngCodecTests
         return Assemble(chunks);
     }
 
-    private static void WriteChunk(Stream output, ReadOnlySpan<byte> type, byte[] data)
+    private static void WriteChunk(Stream output, ReadOnlySpan<byte> type, byte[] data) =>
+        PngTestWriter.WriteChunk(output, type, data);
+
+    /// <summary>Inserts a chunk before the first chunk of type <paramref name="before"/>, optionally with a wrong CRC.</summary>
+    private static byte[] InsertChunkWithCrc(byte[] png, string before, string type, byte[] data, bool corruptCrc)
     {
-        byte[] length = new byte[4];
-        BinaryPrimitives.WriteInt32BigEndian(length, data.Length);
-        output.Write(length);
-        output.Write(type);
-        output.Write(data);
-        byte[] crc = new byte[4];
-        BinaryPrimitives.WriteUInt32BigEndian(crc, ReferenceCrc32([.. type, .. data]));
-        output.Write(crc);
+        int at = FindChunk(png, before);
+        byte[] chunk = PngTestWriter.BuildChunk(type, data, corruptCrc);
+        return [.. png[..at], .. chunk, .. png[at..]];
+    }
+
+    private static int FindChunk(byte[] png, string type)
+    {
+        int pos = 8;
+        while (pos + 8 <= png.Length)
+        {
+            int length = (int)BinaryPrimitives.ReadUInt32BigEndian(png.AsSpan(pos));
+            if (System.Text.Encoding.ASCII.GetString(png, pos + 4, 4) == type)
+            {
+                return pos;
+            }
+
+            pos += 12 + length;
+        }
+
+        throw new InvalidOperationException($"No {type} chunk.");
     }
 }

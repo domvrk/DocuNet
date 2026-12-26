@@ -125,7 +125,11 @@ public sealed class HtmlToPdfOptions
     /// </summary>
     public ImageDecodeLimits ImageDecodeLimits { get; set; } = ImageDecodeLimits.Default;
 
-    /// <summary>How images are compressed in the PDF (default lossless Flate).</summary>
+    /// <summary>
+    /// How images are compressed in the PDF. The default (null) is lossless: Flate, except that an intact, upright gray or YCbCr JPEG
+    /// of at most 65500 pixels a side from a <c>data:</c> URI is embedded as it is, without its metadata, instead of being decoded and compressed again.
+    /// Setting any options, even the default ones, compresses every image as they say.
+    /// </summary>
     public PdfImageEncodingOptions? ImageEncodingOptions { get; set; }
 
     /// <summary>Throws if any option is out of range; <paramref name="paramName"/> names the options argument.</summary>

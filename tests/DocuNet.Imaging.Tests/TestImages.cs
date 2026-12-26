@@ -73,6 +73,29 @@ internal static class TestImages
     public static RasterImage DecodeSingle(IFormatCodec codec, byte[] data) =>
         Assert.Single(Decode(codec, data).Pages).RenderToRaster();
 
+    /// <summary><paramref name="image"/> composited over white at 8 bits per channel, or the image itself when it is opaque by format.</summary>
+    public static RasterImage OverWhite(RasterImage image)
+    {
+        if (!image.Format.HasAlpha())
+        {
+            return image;
+        }
+
+        var flat = new RasterImage(image.Width, image.Height, PixelFormat.Rgb24, image.DpiX, image.DpiY);
+        for (int y = 0; y < image.Height; y++)
+        {
+            for (int x = 0; x < image.Width; x++)
+            {
+                RgbaColor c = image.GetPixel(x, y);
+                flat.SetPixel(x, y, new RgbaColor(Blend(c.R, c.A), Blend(c.G, c.A), Blend(c.B, c.A)));
+            }
+        }
+
+        return flat;
+
+        static byte Blend(byte value, byte alpha) => (byte)Math.Round(((value * alpha) + (255.0 * (255 - alpha))) / 255.0);
+    }
+
     /// <summary>Tolerance for DPI comparisons: PNG stores whole pixels per metre, so 96 DPI comes back as 96.012.</summary>
     public const double DpiTolerance = 0.05;
 
@@ -118,6 +141,12 @@ internal static class TestImages
             $"Expected {expected} ± {tolerance}, got {actual}");
     }
 
+    /// <summary>
+    /// A zlib stream whose header has FDICT set: the inflater returns Z_NEED_DICT, which .NET reports as
+    /// System.IO.Compression.ZLibException (an IOException), not InvalidDataException.
+    /// </summary>
+    public static byte[] PresetDictionaryZlib => [0x78, 0xBB, 0x00, 0x00, 0x00, 0x01, 0x63, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01];
+
     public static byte[] Zlib(byte[] data, CompressionLevel level = CompressionLevel.Optimal)
     {
         using var output = new MemoryStream();
@@ -131,72 +160,9 @@ internal static class TestImages
 
     /// <summary>
     /// An independent LZW encoder (9-12 bit codes, MSB first, early change) for building TIFF test strips;
-    /// mirrors the PDF test suite's encoder so the decoder is not only checked against its own encoder.
+    /// shared with the PDF test suite so the decoder is not only checked against its own encoder.
     /// </summary>
-    public static byte[] LzwEncode(byte[] data)
-    {
-        var output = new List<byte>();
-        long bitBuffer = 0;
-        int bitCount = 0;
-        var table = new Dictionary<(int Prefix, byte Suffix), int>();
-        int codesSinceClear = 0;
-
-        void Emit(int code)
-        {
-            int width = 9;
-            while (width < 12 && 258 + codesSinceClear >= 1 << width)
-            {
-                width++;
-            }
-
-            bitBuffer = (bitBuffer << width) | (uint)code;
-            bitCount += width;
-            while (bitCount >= 8)
-            {
-                output.Add((byte)(bitBuffer >> (bitCount - 8)));
-                bitCount -= 8;
-            }
-        }
-
-        Emit(256);
-        int current = -1;
-        foreach (byte b in data)
-        {
-            if (current < 0)
-            {
-                current = b;
-            }
-            else if (table.TryGetValue((current, b), out int code))
-            {
-                current = code;
-            }
-            else
-            {
-                Emit(current);
-                codesSinceClear++;
-                if (258 + table.Count < 4096)
-                {
-                    table[(current, b)] = 258 + table.Count;
-                }
-
-                current = b;
-            }
-        }
-
-        if (current >= 0)
-        {
-            Emit(current);
-            codesSinceClear++;
-        }
-
-        Emit(257);
-        if (bitCount > 0)
-        {
-            output.Add((byte)(bitBuffer << (8 - bitCount)));
-        }
-
-        return [.. output];
-    }
+    public static byte[] LzwEncode(byte[] data) => LzwTestEncoder.Encode(data);
 
     /// <summary>A bitwise reference CRC-32, independent of the codec's table-driven one.</summary>
     public static uint ReferenceCrc32(ReadOnlySpan<byte> data)
@@ -245,4 +211,40 @@ internal static class TestImages
 
         throw new DirectoryNotFoundException("Could not locate test-data above " + AppContext.BaseDirectory);
     }
+}
+
+/// <summary>A read-only, non-seekable stream with synchronous and asynchronous reads, optionally chunked.</summary>
+internal sealed class NonSeekableStream(byte[] data, int maxChunkSize = int.MaxValue) : Stream
+{
+    private readonly MemoryStream _inner = new(data, writable: false);
+
+    public override bool CanRead => true;
+
+    public override bool CanSeek => false;
+
+    public override bool CanWrite => false;
+
+    public override long Length => throw new NotSupportedException();
+
+    public override long Position
+    {
+        get => throw new NotSupportedException();
+        set => throw new NotSupportedException();
+    }
+
+    public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, Math.Min(count, maxChunkSize));
+
+    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+        _inner.ReadAsync(buffer[..Math.Min(buffer.Length, maxChunkSize)], cancellationToken);
+
+    public override void Flush()
+    {
+        // Read-only.
+    }
+
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+    public override void SetLength(long value) => throw new NotSupportedException();
+
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 }

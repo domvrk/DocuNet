@@ -1,3 +1,5 @@
+using DocuNet.Imaging.Internal;
+
 namespace DocuNet.Imaging.Tiff;
 
 /// <summary>TIFF LZW (TIFF 6.0 §13): 9-12 bit codes packed MSB first, 256 = clear table, 257 = end of information.</summary>
@@ -20,8 +22,10 @@ internal static class TiffLzw
     /// <param name="input">The LZW-coded strip.</param>
     /// <param name="output">Receives the decoded bytes.</param>
     /// <param name="scratch">Dictionary buffers, reused across strips to avoid per-strip allocations.</param>
+    /// <param name="cancellationToken">Checked every few thousand codes.</param>
     /// <exception cref="ImageCodecException">The data is corrupt, or a string would run past the end of the output.</exception>
-    public static int Decode(ReadOnlySpan<byte> input, Span<byte> output, Scratch scratch)
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public static int Decode(ReadOnlySpan<byte> input, Span<byte> output, Scratch scratch, CancellationToken cancellationToken = default)
     {
         if (input.Length >= 2 && input[0] == 0 && (input[1] & 1) != 0)
         {
@@ -39,11 +43,17 @@ internal static class TiffLzw
         int width = 9;
         int previous = -1;
         int o = 0;
-        int bitPos = 0;
+        long bitPos = 0;
         long totalBits = input.Length * 8L;
+        uint codes = 0;
 
         while (o < output.Length && bitPos + width <= totalBits)
         {
+            if ((codes++ & 0xFFF) == 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
             int code = ReadCode(input, bitPos, width);
             bitPos += width;
 
@@ -106,10 +116,12 @@ internal static class TiffLzw
         return o;
     }
 
-    private static int ReadCode(ReadOnlySpan<byte> input, int bitPos, int width)
+    internal static int ByteIndexForBit(long bitPos) => (int)(bitPos >> 3);
+
+    internal static int ReadCode(ReadOnlySpan<byte> input, long bitPos, int width)
     {
         // Gather the (at most three) bytes spanned by the code.
-        int byteIndex = bitPos >> 3;
+        int byteIndex = ByteIndexForBit(bitPos);
         int value = input[byteIndex] << 16;
         if (byteIndex + 1 < input.Length)
         {
@@ -121,7 +133,7 @@ internal static class TiffLzw
             value |= input[byteIndex + 2];
         }
 
-        return (value >> (24 - (bitPos & 7) - width)) & ((1 << width) - 1);
+        return (value >> (24 - (int)(bitPos & 7) - width)) & ((1 << width) - 1);
     }
 
     /// <summary>Writes the string for <paramref name="code"/>; returns the new position.</summary>
@@ -145,10 +157,17 @@ internal static class TiffLzw
     }
 
     /// <summary>Encodes <paramref name="data"/> as one LZW stream (clear code first, end-of-information last).</summary>
-    public static byte[] Encode(ReadOnlySpan<byte> data)
+    /// <param name="data">The bytes to encode.</param>
+    /// <param name="scratch">
+    /// The string table and output buffer, reused across strips to avoid per-strip allocations. It carries nothing from one
+    /// strip to the next, but must not be used by two threads at once.
+    /// </param>
+    public static byte[] Encode(ReadOnlySpan<byte> data, EncodeScratch scratch)
     {
-        var writer = new BitWriter();
-        var table = new Dictionary<int, int>();
+        BitWriter writer = scratch.Writer;
+        StringHash table = scratch.Strings;
+        writer.Reset();
+        table.Clear();
         int next = FirstFree;
         int width = 9;
 
@@ -175,14 +194,15 @@ internal static class TiffLzw
             }
 
             int key = (current << 8) | b;
-            if (table.TryGetValue(key, out int code))
+            int slot = table.Find(key, out int code);
+            if (code >= 0)
             {
                 current = code;
                 continue;
             }
 
             Emit(current);
-            table[key] = next++;
+            table.Set(slot, key, next++);
             current = b;
 
             if (next == TableSize - 2)
@@ -205,29 +225,75 @@ internal static class TiffLzw
     }
 
     /// <summary>The decoder's string table, allocated once and reused for every strip of a file.</summary>
-    internal sealed class Scratch
+    internal sealed class Scratch : LzwStringTable
     {
-        public Scratch()
-        {
-            for (int i = 0; i < 256; i++)
-            {
-                Suffix[i] = (byte)i;
-                First[i] = (byte)i;
-                Length[i] = 1;
-            }
-        }
-
-        public short[] Prefix { get; } = new short[TableSize];
-        public byte[] Suffix { get; } = new byte[TableSize];
-        public short[] Length { get; } = new short[TableSize];
-        public byte[] First { get; } = new byte[TableSize];
+        public Scratch() => Initialize(256);
     }
 
-    private sealed class BitWriter
+    /// <summary>The encoder's string table and output buffer, allocated once and reused for every strip of a file.</summary>
+    internal sealed class EncodeScratch
     {
-        private readonly MemoryStream _output = new();
+        internal StringHash Strings { get; } = new();
+        internal BitWriter Writer { get; } = new();
+    }
+
+    /// <summary>
+    /// The encoder's string table: an open-addressing hash from (prefix code, byte) to code. It has twice as many slots as
+    /// there are codes, so it is never more than half full and probing always ends at a free slot.
+    /// </summary>
+    internal sealed class StringHash
+    {
+        private const int SizeBits = 13;
+
+        private readonly int[] _keys = new int[1 << SizeBits]; // key + 1, so that 0 is free
+        private readonly short[] _codes = new short[1 << SizeBits];
+
+        /// <summary>
+        /// Looks up <paramref name="key"/>; returns its slot, or the free one to pass to <see cref="Set"/> when
+        /// <paramref name="code"/> is -1.
+        /// </summary>
+        public int Find(int key, out int code)
+        {
+            int[] keys = _keys;
+            int slot = (int)(((uint)key * 2654435761u) >> (32 - SizeBits));
+            while (keys[slot] != 0)
+            {
+                if (keys[slot] == key + 1)
+                {
+                    code = _codes[slot];
+                    return slot;
+                }
+
+                slot = (slot + 1) & ((1 << SizeBits) - 1);
+            }
+
+            code = -1;
+            return slot;
+        }
+
+        public void Set(int slot, int key, int code)
+        {
+            _keys[slot] = key + 1;
+            _codes[slot] = (short)code;
+        }
+
+        public void Clear() => Array.Clear(_keys);
+    }
+
+    /// <summary>Packs codes MSB first into a growing buffer that is kept between strips.</summary>
+    internal sealed class BitWriter
+    {
+        private byte[] _output = new byte[4096];
+        private int _length;
         private int _buffer;
         private int _count;
+
+        public void Reset()
+        {
+            _length = 0;
+            _buffer = 0;
+            _count = 0;
+        }
 
         public void Write(int code, int width)
         {
@@ -235,22 +301,34 @@ internal static class TiffLzw
             _count += width;
             while (_count >= 8)
             {
-                _output.WriteByte((byte)(_buffer >> (_count - 8)));
+                WriteByte((byte)(_buffer >> (_count - 8)));
                 _count -= 8;
             }
 
             _buffer &= (1 << _count) - 1;
         }
 
+        /// <summary>Pads the last byte with zero bits and returns a copy of the output.</summary>
         public byte[] ToArray()
         {
             if (_count > 0)
             {
-                _output.WriteByte((byte)(_buffer << (8 - _count)));
+                WriteByte((byte)(_buffer << (8 - _count)));
                 _count = 0;
             }
 
-            return _output.ToArray();
+            return _output.AsSpan(0, _length).ToArray();
+        }
+
+        private void WriteByte(byte value)
+        {
+            if (_length == _output.Length)
+            {
+                // Doubles, up to the largest array the runtime allows; beyond that Resize throws as a MemoryStream would.
+                Array.Resize(ref _output, (int)Math.Max(_length + 1L, Math.Min(_length * 2L, Array.MaxLength)));
+            }
+
+            _output[_length++] = value;
         }
     }
 }

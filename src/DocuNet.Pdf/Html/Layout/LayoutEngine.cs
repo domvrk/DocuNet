@@ -19,8 +19,6 @@ internal readonly record struct BoxMetrics(
 {
     public double BorderBoxWidth => BorderLeft + PaddingLeft + ContentWidth + PaddingRight + BorderRight;
 
-    public double MarginBoxWidth => MarginLeft + BorderBoxWidth + MarginRight;
-
     public double Top => BorderTop + PaddingTop;
 
     public double Bottom => PaddingBottom + BorderBottom;
@@ -50,8 +48,6 @@ internal sealed class LayoutEngine
         _inline = new InlineLayout(context, this);
         _tables = new TableLayout(context, this);
     }
-
-    public LayoutContext Context => _context;
 
     /// <summary>Drops a pending <c>break-after: page</c>, so it cannot take effect outside the content that set it (a table cell).</summary>
     public void ClearPendingBreakAfter() => _pendingBreakAfter = false;
@@ -391,11 +387,14 @@ internal sealed class LayoutEngine
             (w, h) = (box.IntrinsicWidth, box.IntrinsicHeight);
         }
 
-        if (style.MaxWidth.IsDefinite && w > style.MaxWidth.Resolve(availableWidth))
+        if (style.MaxWidth.IsDefinite)
         {
-            double max = style.MaxWidth.Resolve(availableWidth);
-            h = height is null ? max * ratio : h;
-            w = max;
+            double max = Math.Max(0, style.MaxWidth.Resolve(availableWidth) - horizontalAdjust);
+            if (w > max)
+            {
+                h = height is null ? max * ratio : h;
+                w = max;
+            }
         }
 
         double maxWidth = Math.Max(1, availableWidth - extras - margins);
@@ -443,7 +442,7 @@ internal sealed class LayoutEngine
     /// Lays out an inline-block (shrink-to-fit width) into a separate fragment positioned with its margin box at the
     /// origin; returns the margin-box size and the fragment's items.
     /// </summary>
-    public (double Width, double Height, List<DisplayItem> Items) LayoutInlineBlock(BlockBox box, double availableWidth)
+    public (double Width, double Height, List<IDisplayItem> Items) LayoutInlineBlock(BlockBox box, double availableWidth)
     {
         ComputedStyle style = box.Style;
         double? fixedWidth = null;
@@ -458,7 +457,7 @@ internal sealed class LayoutEngine
         BoxMetrics m = ResolveHorizontal(style, availableWidth, fixedWidth);
         LayoutContext.IsolationScope scope = _context.Isolate();
         double height;
-        List<DisplayItem> items;
+        List<IDisplayItem> items;
         try
         {
             double top = Math.Max(0, style.Margin.Top.Resolve(availableWidth));
@@ -503,9 +502,8 @@ internal sealed class LayoutEngine
         if (style.Width.Kind == CssLengthKind.Points && box is not TableBox)
         {
             double fixedWidth = style.Width.Value + (style.BorderBox ? 0 : extras);
-            min = box is ImageBox ? fixedWidth : Math.Max(fixedWidth, Math.Min(min, fixedWidth));
+            min = fixedWidth;
             max = fixedWidth;
-            min = Math.Min(min, max);
         }
 
         if (style.MaxWidth.Kind == CssLengthKind.Points)

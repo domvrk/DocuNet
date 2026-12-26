@@ -82,6 +82,9 @@ public sealed class CodecRegistryAsyncTests
         using Document document = Document.FromRaster(new RasterImage(1, 1, PixelFormat.Gray8));
 
         await Assert.ThrowsAsync<ArgumentException>(() => registry.ConvertAsync(stream, stream, DocumentFormat.Png));
+        Assert.Equal(0, stream.Position); // rejected before anything was read
+        await Assert.ThrowsAsync<ArgumentNullException>(() => registry.ConvertAsync(null!, stream, DocumentFormat.Png));
+        await Assert.ThrowsAsync<ArgumentNullException>(() => registry.ConvertAsync(stream, null!, DocumentFormat.Png));
         await Assert.ThrowsAsync<ArgumentNullException>(() => registry.DecodeAsync(null!));
         await Assert.ThrowsAsync<ArgumentNullException>(() => registry.EncodeAsync(null!, DocumentFormat.Png, stream));
         await Assert.ThrowsAsync<NotSupportedException>(() => registry.EncodeAsync(document, DocumentFormat.Pdf, stream));

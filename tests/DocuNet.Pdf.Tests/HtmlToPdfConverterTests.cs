@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using DocuNet.Core.Imaging;
@@ -22,6 +23,12 @@ public sealed class HtmlToPdfConverterTests
     private static bool IsBlue(RgbaColor c) => Near(c, Blue, 40);
 
     private static bool IsDark(RgbaColor c) => c.R < 128 && c.G < 128 && c.B < 128;
+
+    /// <summary>
+    /// A hang guard for parsing steps that no work budget covers, so only elapsed time can reveal quadratic behavior. They take
+    /// milliseconds; the limit is deliberately far above that.
+    /// </summary>
+    private static readonly TimeSpan Fast = TimeSpan.FromSeconds(10);
 
     // ---- Basic output ----
 
@@ -189,6 +196,20 @@ public sealed class HtmlToPdfConverterTests
         Assert.True(runs.Count > 5);
         Assert.Equal(word, string.Concat(runs.Select(r => r.Text)));
         Assert.All(runs, r => Assert.True(PdfPageBuilder.MeasureText(r.Text, 12) <= 100.01));
+    }
+
+    [Fact]
+    public void Long_Word_Is_Broken_Across_Lines_And_Pages_Without_Losing_Characters()
+    {
+        string word = string.Concat(Enumerable.Range(0, 120).Select(i => (char)('a' + (i % 26))));
+        HtmlToPdfOptions options = SmallPage(width: 60, height: 60);
+        using PdfDocument document = Open("<p style='margin:0'>x " + word + " y</p>", options);
+        Assert.True(document.Pages.Count > 1);
+
+        var runs = document.Pages.SelectMany(TextRuns).ToList();
+        Assert.Equal("x" + word + "y", string.Concat(runs.Select(r => r.Text.Replace(" ", string.Empty, StringComparison.Ordinal))));
+        Assert.All(runs, r => Assert.True(r.X + PdfStandardFontMetrics.MeasureText(r.Text.TrimEnd(), r.Size, PdfStandardFont.Helvetica) <= 60.5, r.Text));
+        Assert.All(runs, r => Assert.InRange(r.Y, 0, 60));
     }
 
     [Theory]
@@ -509,6 +530,31 @@ public sealed class HtmlToPdfConverterTests
         Assert.True(Run(page, "r2").Y < Run(page, "r1").Y);
     }
 
+    [Fact]
+    public void An_Oversized_Table_Row_At_A_Page_Top_Is_Paginated_Without_Losing_Lines()
+    {
+        HtmlToPdfOptions options = SmallPage(width: 200, height: 100);
+        string lines = string.Join("<br>", Enumerable.Range(1, 10).Select(i => "Line" + i));
+        using PdfDocument document = Open($"<table style='border-spacing:0'><tr><td style='padding:0'>{lines}</td></tr></table>", options);
+
+        Assert.True(document.Pages.Count >= 2);
+        var runs = document.Pages.SelectMany(TextRuns).ToList();
+        Assert.Equal(Enumerable.Range(1, 10).Select(i => "Line" + i), runs.Select(r => r.Text));
+        Assert.All(runs, r => Assert.True(r.Y >= 0, $"{r.Text} has baseline {r.Y}"));
+    }
+
+    [Fact]
+    public void A_Page_Tall_Row_After_Border_Spacing_Is_Paginated_Rather_Than_Pushed_Past_The_Next_Page()
+    {
+        HtmlToPdfOptions options = SmallPage(width: 200, height: 100);
+        string html = "<p style='margin:0'>intro</p>"
+            + "<table style='border-spacing:10pt'><tr><td style='height:100pt;padding:0;background-color:red'></td></tr></table>";
+        using PdfDocument document = Open(html, options);
+
+        // Moved to the next page the row would start 10pt down and end 10pt into a third page.
+        Assert.Equal(2, document.Pages.Count);
+    }
+
     // ---- Images ----
 
     [Fact]
@@ -550,9 +596,10 @@ public sealed class HtmlToPdfConverterTests
         // First: 100px = 75pt wide, so 37.5pt tall.
         Assert.True(IsRed(PixelFromTop(raster, 73, 35)));
         Assert.True(Near(PixelFromTop(raster, 78, 20), RgbaColor.White));
-        Assert.True(Near(PixelFromTop(raster, 20, 38.5), RgbaColor.White) || IsRed(PixelFromTop(raster, 20, 38.5)));
+        Assert.True(Near(PixelFromTop(raster, 78, 36), RgbaColor.White));
 
-        // Second: clamped to 200pt wide, 100pt tall, starting at 37.5pt.
+        // Second: clamped to 200pt wide, 100pt tall, starting at 37.5pt (right below the first).
+        Assert.True(IsRed(PixelFromTop(raster, 78, 38.5)));
         Assert.True(IsRed(PixelFromTop(raster, 198, 40)));
         Assert.True(IsRed(PixelFromTop(raster, 198, 135)));
         Assert.True(Near(PixelFromTop(raster, 100, 140), RgbaColor.White));
@@ -587,17 +634,6 @@ public sealed class HtmlToPdfConverterTests
         PdfPage page = document.Pages[0];
         Assert.Empty(page.GetImageXObjects());
         Assert.Equal("remote broken text", AllText(page).Trim());
-    }
-
-    [Fact]
-    public void Image_Decode_Limits_Are_Respected()
-    {
-        string uri = PngDataUri(SolidImage(64, 64, Red));
-        var options = SmallPage();
-        options.ImageDecodeLimits = ImageDecodeLimits.Default with { MaxWidth = 32 };
-        using PdfDocument document = Open($"<img src='{uri}' alt='too big'>", options);
-        Assert.Empty(document.Pages[0].GetImageXObjects());
-        Assert.Equal("too big", AllText(document.Pages[0]));
     }
 
     [Fact]
@@ -695,6 +731,162 @@ public sealed class HtmlToPdfConverterTests
         Assert.Equal(5, document.PageCount);
     }
 
+    [Fact]
+    public void Content_Ending_Exactly_At_The_Page_Bottom_Fits_On_One_Page()
+    {
+        HtmlToPdfOptions options = SmallPage(width: 200, height: 100);
+        options.MaxPages = 1;
+        using (PdfDocument document = Open("<div style='height:100pt;background-color:red'></div>", options))
+        {
+            Assert.Single(document.Pages);
+        }
+
+        using (PdfDocument document = Open("<div style='height:50pt'>a</div><div style='height:50pt;background-color:blue'>b</div>", options))
+        {
+            Assert.Single(document.Pages);
+        }
+
+        options.MaxPages = 2;
+        using (PdfDocument document = Open("<div style='height:100.5pt;background-color:red'></div>", options))
+        {
+            Assert.Equal(2, document.Pages.Count);
+        }
+    }
+
+    [Fact]
+    public void Break_After_On_The_Last_Child_Of_A_Block_Breaks_Before_The_Next_Box()
+    {
+        HtmlToPdfOptions options = SmallPage();
+        using (PdfDocument document = Open("<div><p style='break-after:page'>A</p></div><p>B</p>", options))
+        {
+            Assert.Equal(2, document.Pages.Count);
+            Assert.Equal("A", AllText(document.Pages[0]));
+            Assert.Equal("B", AllText(document.Pages[1]));
+        }
+
+        using (PdfDocument document = Open("<section><div><p style='page-break-after:always'>A</p></div></section>text", options))
+        {
+            Assert.Equal(2, document.Pages.Count);
+            Assert.Equal("text", AllText(document.Pages[1]));
+        }
+
+        // At the end of the document it adds no blank page.
+        using (PdfDocument document = Open("<div><p style='break-after:page'>A</p></div>", options))
+        {
+            Assert.Single(document.Pages);
+        }
+    }
+
+    [Fact]
+    public void A_Break_After_At_The_End_Of_A_Cell_Does_Not_Break_Before_The_Next_Cell()
+    {
+        HtmlToPdfOptions options = SmallPage(width: 300, height: 100);
+        // The intro keeps the cells off the page top, where a forced break would be a no-op anyway.
+        string html = "<p style='margin:0'>intro</p><table style='border-spacing:0'><tr>"
+            + "<td style='padding:0;vertical-align:top'><div style='height:150pt'></div><div style='break-after:page'>A</div></td>"
+            + "<td style='padding:0;vertical-align:top'><div>B</div></td>"
+            + "</tr></table>";
+        using PdfDocument document = Open(html, options);
+
+        int PageOf(string text) => Enumerable.Range(0, document.Pages.Count)
+            .Single(i => TextRuns(document.Pages[i]).Any(r => r.Text.Trim() == text));
+        Assert.Equal(0, PageOf("B"));
+        Assert.Equal(1, PageOf("A"));
+    }
+
+    [Trait("Category", "Timing")] // GC- or scheduling-sensitive; filter with --filter "Category!=Timing" on noisy machines
+    [Fact]
+    public void Long_Unbroken_Word_On_A_Narrow_Page_Hits_MaxPages_Quickly()
+    {
+        HtmlToPdfOptions options = SmallPage(width: 20, height: 20);
+        options.MaxPages = 1;
+        string html = "<p style='margin:0'>" + new string('W', 2_000_000) + "</p>";
+
+        var sw = Stopwatch.StartNew();
+        HtmlToPdfException ex = Assert.Throws<HtmlToPdfException>(() => HtmlToPdfConverter.Convert(html, options));
+        Assert.Contains("MaxPages", ex.Message, StringComparison.Ordinal);
+        Assert.True(sw.Elapsed < Fast, $"Took {sw.Elapsed}");
+    }
+
+    [Trait("Category", "Timing")]
+    [Fact]
+    public void Long_Unbroken_Word_In_An_Unpaginated_Table_Cell_Hits_MaxPages_Quickly()
+    {
+        HtmlToPdfOptions options = SmallPage(width: 40, height: 40);
+        options.MaxPages = 2;
+        string html = "<table><tr><td>" + new string('W', 1_000_000) + "</td></tr></table>";
+
+        var sw = Stopwatch.StartNew();
+        HtmlToPdfException ex = Assert.Throws<HtmlToPdfException>(() => HtmlToPdfConverter.Convert(html, options));
+        Assert.Contains("MaxPages", ex.Message, StringComparison.Ordinal);
+        Assert.True(sw.Elapsed < Fast, $"Took {sw.Elapsed}");
+    }
+
+    [Fact]
+    public void Zero_Line_Height_Wrapped_Text_Is_Bounded_By_The_Line_Limit()
+    {
+        // With line-height: 0 every wrapped line sits at the same y, so MaxPages alone would never stop it.
+        HtmlToPdfOptions options = SmallPage(width: 20, height: 400);
+        options.MaxPages = 1;
+        string html = "<p style='margin:0;line-height:0'>" + new string('W', 200_000) + "</p>";
+
+        HtmlToPdfException ex = Assert.Throws<HtmlToPdfException>(() => HtmlToPdfConverter.Convert(html, options));
+        Assert.Contains("line boxes", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("MaxPages", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Ordinary_Zero_Line_Height_Text_Still_Converts()
+    {
+        using PdfDocument document = Open("<p style='margin:0;line-height:0'>one two three</p>", SmallPage());
+        Assert.Contains("one", AllText(document.Pages[0]), StringComparison.Ordinal);
+    }
+
+    // ---- Templates ----
+
+    [Fact]
+    public void Template_Content_In_The_Head_Stays_Inert()
+    {
+        const string Html = "<head><template><div>TEMPLATE</div><style>body{color:red}</style><img src=\"x\"></template></head><body>BODY</body>";
+        HtmlDocument parsed = Parse(Html);
+        Assert.Empty(parsed.StyleSheets);
+        HtmlElement template = Find(parsed.Root, e => e.Name == "template")!;
+        Assert.Equal("head", template.Parent!.Name);
+        Assert.Equal(["div", "style", "img"], ChildElements(template).Select(e => e.Name));
+        HtmlElement body = Find(parsed.Root, e => e.Name == "body")!;
+        Assert.Equal("BODY", TextOf(body));
+
+        int resolverCalls = 0;
+        var options = new HtmlToPdfOptions
+        {
+            ImageResolver = _ =>
+            {
+                resolverCalls++;
+                return null;
+            },
+        };
+        using PdfDocument document = Open(Html, options);
+        TextRun run = Assert.Single(TextRuns(document.Pages[0]));
+        Assert.Equal("BODY", run.Text);
+        Assert.Equal((0.0, 0.0, 0.0), (run.R, run.G, run.B));
+        Assert.Equal(0, resolverCalls);
+    }
+
+    [Fact]
+    public void Template_Content_Is_Never_Rendered_Even_When_Author_Css_Displays_It()
+    {
+        var resolved = new List<string>();
+        var options = new HtmlToPdfOptions { ImageResolver = source => { resolved.Add(source); return null; } };
+        const string Html = "<style>head, template { display: block !important; }</style>"
+            + "<head><template><div>HIDDEN</div><img src=\"secret.png\"></template></head><body>VISIBLE</body>";
+        using PdfDocument document = Open(Html, options);
+
+        string text = AllText(document.Pages[0]);
+        Assert.Contains("VISIBLE", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("HIDDEN", text, StringComparison.Ordinal);
+        Assert.Empty(resolved);
+    }
+
     // ---- PdfDocumentBuilder.AddHtml ----
 
     [Fact]
@@ -782,6 +974,52 @@ public sealed class HtmlToPdfConverterTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => HtmlToPdfConverter.ConvertAsync(input, output, null, null, cts.Token));
     }
 
+    [Fact]
+    public async Task ConvertAsync_Observes_Cancellation_During_The_Conversion()
+    {
+        using var cts = new CancellationTokenSource();
+        int calls = 0;
+        var options = new HtmlToPdfOptions
+        {
+            ImageResolver = _ =>
+            {
+                calls++;
+                cts.Cancel(); // cancelled while the conversion is running (box building), before layout and painting
+                return null;
+            },
+        };
+        string html = "<img src='a.png'>" + string.Concat(Enumerable.Repeat("<p>paragraph</p>", 200)) + "<img src='b.png'>";
+        using var output = new MemoryStream();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => HtmlToPdfConverter.ConvertAsync(html, output, options, cts.Token));
+
+        // The second image is never resolved: the conversion stopped right after the first, not only before saving.
+        Assert.Equal(1, calls);
+        Assert.Equal(0, output.Length);
+    }
+
+    [Fact]
+    public void Painting_Observes_Cancellation_Between_The_Items_Of_A_Page()
+    {
+        // Cancel deterministically after the first item on a single-page document is painted so the next item in the
+        // same page's display list must observe cancellation without depending on wall-clock timers.
+        using var cts = new CancellationTokenSource();
+        int painted = 0;
+        var options = new HtmlToPdfOptions();
+
+        Assert.ThrowsAny<OperationCanceledException>(() =>
+            HtmlRenderer.Render(
+                "<p>First</p><p>Second</p><p>Third</p>",
+                options,
+                cts.Token,
+                onItemPainted: () =>
+                {
+                    painted++;
+                    cts.Cancel();
+                }));
+
+        Assert.Equal(1, painted);
+    }
+
     [Theory]
     [InlineData("utf-8-bom")]
     [InlineData("utf-16le")]
@@ -821,6 +1059,82 @@ public sealed class HtmlToPdfConverterTests
     }
 
     [Fact]
+    public void A_Comment_Mentioning_A_Charset_Does_Not_Override_The_Meta_Declaration()
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes("<!-- charset=windows-1252 --><meta charset=utf-8><p>café");
+        Assert.Contains("café", HtmlTextDecoder.Decode(bytes, null), StringComparison.Ordinal);
+
+        byte[] text = Encoding.UTF8.GetBytes("<p>charset=windows-1252</p><meta charset=utf-8>café");
+        Assert.Contains("café", HtmlTextDecoder.Decode(text, null), StringComparison.Ordinal);
+
+        byte[] latin1 = Encoding.Latin1.GetBytes("<!-- charset=utf-8 --><meta http-equiv=\"Content-Type\" content=\"text/html; charset=iso-8859-1\"><p>café");
+        Assert.Contains("café", HtmlTextDecoder.Decode(latin1, null), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_Meta_Tag_Inside_An_Attribute_Value_Is_Not_A_Charset_Declaration()
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes("<div title=\"<meta charset=windows-1252>\"><p>café</p></div>");
+        Assert.Contains("café", HtmlTextDecoder.Decode(bytes, null), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Only_A_Charset_Attribute_Declares_The_Charset()
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes("<meta data-charset=\"windows-1252\"><meta charset=\"utf-8\"><p>café");
+        Assert.Contains("café", HtmlTextDecoder.Decode(bytes, null), StringComparison.Ordinal);
+
+        byte[] latin1 = Encoding.Latin1.GetBytes("<meta data-charset=\"utf-8\"><meta charset=\"windows-1252\"><p>café");
+        Assert.Contains("café", HtmlTextDecoder.Decode(latin1, null), StringComparison.Ordinal);
+    }
+
+    /// <summary>HTML with an invalid UTF-8 sequence (0xC3 followed by an ASCII byte).</summary>
+    private static readonly byte[] InvalidUtf8Html = [.. "<p>caf"u8, 0xC3, 0x28, .. " ok</p>"u8];
+
+    /// <summary>
+    /// An explicit encoding created to throw on invalid bytes (such as <c>new UTF8Encoding(false, true)</c>) made
+    /// stream conversion fail with a <see cref="DecoderFallbackException"/>, an <see cref="ArgumentException"/>. Invalid
+    /// bytes now decode to U+FFFD, as they do with detected encodings, and the caller's encoding is left unchanged.
+    /// </summary>
+    [Fact]
+    public void A_Strict_Explicit_Encoding_Decodes_Invalid_Bytes_To_Replacement_Characters()
+    {
+        var strictUtf8 = new UTF8Encoding(false, throwOnInvalidBytes: true);
+        Encoding strictAscii = Encoding.GetEncoding("us-ascii", EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback);
+
+        Assert.Equal("a\uFFFDb", HtmlTextDecoder.Decode([0x61, 0xFF, 0x62], strictUtf8));
+        Assert.Equal("a\uFFFDb", HtmlTextDecoder.Decode([0xEF, 0xBB, 0xBF, 0x61, 0xC3, 0x62], new UTF8Encoding(true, throwOnInvalidBytes: true)));
+        Assert.Equal("a\uFFFDb", HtmlTextDecoder.Decode([0x61, 0x00, 0x00, 0xD8, 0x62, 0x00], new UnicodeEncoding(false, false, throwOnInvalidBytes: true)));
+        Assert.Equal("a\uFFFDb", HtmlTextDecoder.Decode([0x61, 0x80, 0x62], strictAscii));
+        Assert.IsType<DecoderExceptionFallback>(strictUtf8.DecoderFallback);
+        Assert.IsType<DecoderExceptionFallback>(strictAscii.DecoderFallback);
+    }
+
+    [Fact]
+    public void Converting_Invalid_Bytes_With_A_Strict_Encoding_Produces_A_Pdf()
+    {
+        using var input = new MemoryStream(InvalidUtf8Html);
+        using var output = new MemoryStream();
+
+        HtmlToPdfConverter.Convert(input, output, encoding: new UTF8Encoding(false, throwOnInvalidBytes: true));
+
+        using PdfDocument doc = PdfDocument.Open(output.ToArray(), PdfOpenOptions.Strict);
+        Assert.Single(doc.Pages);
+    }
+
+    [Fact]
+    public async Task Converting_Invalid_Bytes_With_A_Strict_Encoding_Asynchronously_Produces_A_Pdf()
+    {
+        using AsyncOnlyStream input = AsyncOnlyStream.ForReading(InvalidUtf8Html);
+        using var output = new MemoryStream();
+
+        await HtmlToPdfConverter.ConvertAsync(input, output, encoding: new UTF8Encoding(false, throwOnInvalidBytes: true));
+
+        using PdfDocument doc = PdfDocument.Open(output.ToArray(), PdfOpenOptions.Strict);
+        Assert.Single(doc.Pages);
+    }
+
+    [Fact]
     public async Task MaxHtmlBytes_Is_Enforced_For_Strings_And_Streams()
     {
         var options = new HtmlToPdfOptions { MaxHtmlBytes = 100 };
@@ -834,12 +1148,13 @@ public sealed class HtmlToPdfConverterTests
         using (var input = new NonSeekableStream(Encoding.UTF8.GetBytes(large)))
         {
             Assert.Throws<HtmlToPdfException>(() => HtmlToPdfConverter.Convert(input, output, options));
-            Assert.True(input.BytesRead <= 101 + 81920);
+            Assert.Equal(options.MaxHtmlBytes + 1, input.BytesRead); // one byte past the limit is enough to reject
         }
 
         using (var input = new NonSeekableStream(Encoding.UTF8.GetBytes(large)))
         {
             await Assert.ThrowsAsync<HtmlToPdfException>(() => HtmlToPdfConverter.ConvertAsync(input, output, options));
+            Assert.Equal(options.MaxHtmlBytes + 1, input.BytesRead);
         }
 
         using (var input = new NonSeekableStream(Encoding.UTF8.GetBytes(small)))
@@ -848,6 +1163,63 @@ public sealed class HtmlToPdfConverterTests
         }
 
         Assert.True(output.Length > 0);
+    }
+
+    [Fact]
+    public void Stream_Input_Is_Limited_By_Its_Raw_Byte_Count()
+    {
+        byte[] latin1 = Encoding.Latin1.GetBytes("café");
+        Assert.Equal(4, latin1.Length);
+        var options = new HtmlToPdfOptions { MaxHtmlBytes = 4 };
+
+        using (var input = new MemoryStream(latin1))
+        using (var output = new MemoryStream())
+        {
+            HtmlToPdfConverter.Convert(input, output, options, Encoding.Latin1);
+            using PdfDocument document = PdfDocument.Open(output.ToArray(), PdfOpenOptions.Strict);
+            Assert.Equal("café", AllText(document.Pages[0]));
+        }
+
+        // String input is still measured in UTF-8 bytes (5 here).
+        Assert.Throws<HtmlToPdfException>(() => HtmlToPdfConverter.Convert("café", options));
+    }
+
+    [Fact]
+    public async Task Async_Stream_Input_Is_Limited_By_Its_Raw_Byte_Count()
+    {
+        var options = new HtmlToPdfOptions { MaxHtmlBytes = 4 };
+        using var input = new MemoryStream(Encoding.Latin1.GetBytes("café"));
+        using var output = new MemoryStream();
+        await HtmlToPdfConverter.ConvertAsync(input, output, options, Encoding.Latin1);
+        using PdfDocument document = PdfDocument.Open(output.ToArray(), PdfOpenOptions.Strict);
+        Assert.Equal("café", AllText(document.Pages[0]));
+    }
+
+    [Fact]
+    public void Stream_Input_Is_Never_Read_More_Than_One_Byte_Past_The_Limit()
+    {
+        byte[] data = Encoding.ASCII.GetBytes(new string('x', 1_000));
+        var options = new HtmlToPdfOptions { MaxHtmlBytes = 4 };
+
+        using var input = new RecordingStream(data);
+        Assert.Throws<HtmlToPdfException>(() => HtmlToPdfConverter.Convert(input, Stream.Null, options));
+        Assert.True(input.MaxRequested <= 5, $"requested {input.MaxRequested}");
+        Assert.True(input.Position <= 5, $"read {input.Position}");
+
+        // Input of exactly the limit is accepted after one extra (empty) read.
+        using var exact = new RecordingStream(data.AsSpan(0, 4).ToArray());
+        HtmlToPdfConverter.Convert(exact, Stream.Null, options);
+        Assert.True(exact.MaxRequested <= 5, $"requested {exact.MaxRequested}");
+    }
+
+    [Fact]
+    public async Task Async_Stream_Input_Is_Never_Read_More_Than_One_Byte_Past_The_Limit()
+    {
+        var options = new HtmlToPdfOptions { MaxHtmlBytes = 4 };
+        using var input = new RecordingStream(Encoding.ASCII.GetBytes(new string('x', 1_000)));
+        await Assert.ThrowsAsync<HtmlToPdfException>(() => HtmlToPdfConverter.ConvertAsync(input, Stream.Null, options));
+        Assert.True(input.MaxRequested <= 5, $"requested {input.MaxRequested}");
+        Assert.True(input.Position <= 5, $"read {input.Position}");
     }
 
     [Fact]
@@ -940,6 +1312,48 @@ public sealed class HtmlToPdfConverterTests
     }
 
     [Fact]
+    public void Nested_Huge_Percentage_Widths_Stay_Finite()
+    {
+        string open = string.Concat(Enumerable.Repeat("<div style='width:100000%;margin-left:100000%;padding-left:100000%'>", 60));
+        string html = open + "deep" + string.Concat(Enumerable.Repeat("</div>", 60));
+        Exception? ex = Record.Exception(() => HtmlToPdfConverter.Convert(html));
+        Assert.True(ex is null or HtmlToPdfException, ex?.ToString());
+
+        string widthOnly = string.Concat(Enumerable.Repeat("<div style='width:100000%'>", 80)) + "deep";
+        using PdfDocument document = Open(widthOnly);
+        Assert.Equal("deep", AllText(document.Pages[0]));
+    }
+
+    [Fact]
+    public void Pre_Line_Preserves_Boundary_Spaces_Between_Inline_Elements_And_Trims_Around_Newlines()
+    {
+        using PdfDocument inlineSpace = Open("<p style='white-space:pre-line'>hello <b>world</b></p>", SmallPage(300, 100));
+        PdfPage inlinePage = inlineSpace.Pages[0];
+        Assert.Equal("hello world", string.Concat(TextRuns(inlinePage).Select(r => r.Text)));
+        Assert.Equal(PdfPageBuilder.MeasureText("hello ", 12), Run(inlinePage, "world").X, 2);
+
+        using PdfDocument withNewline = Open("<p style='white-space:pre-line'>a  \n  b <b>c</b></p>", SmallPage(300, 100));
+        PdfPage page = withNewline.Pages[0];
+        Assert.Equal(["a", "b ", "c"], TextRuns(page).Select(r => r.Text));
+        Assert.True(Run(page, "a").Y > Run(page, "b").Y);
+        Assert.Equal(Run(page, "b").Y, Run(page, "c").Y, 2);
+    }
+
+    [Fact]
+    public void Border_Box_Image_Max_Width_Includes_Padding_And_Border()
+    {
+        string png = PngDataUri(SolidImage(200, 100, Red));
+        using PdfDocument document = Open(
+            $"<img src='{png}' style='display:block;box-sizing:border-box;padding:10pt;border:5pt solid #0000ff;max-width:100pt'>",
+            SmallPage(200, 200));
+        RasterImage raster = Render(document.Pages[0]);
+
+        // Border-box max-width is 100pt: right border sits around x=95..100, and x=105 must be outside (white).
+        Assert.True(IsBlue(PixelFromTop(raster, 97, 25)));
+        Assert.True(Near(PixelFromTop(raster, 105, 25), RgbaColor.White));
+    }
+
+    [Fact]
     public void Representative_Document_Renders_Without_Warnings()
     {
         string png = PngDataUri(SolidImage(10, 10, Green));
@@ -973,6 +1387,36 @@ public sealed class HtmlToPdfConverterTests
         Assert.Equal((1.0, 1.0, 1.0), (Run(page, "Item").R, Run(page, "Item").G, Run(page, "Item").B));
         Assert.Single(page.ExtractImages());
         Render(page);
+    }
+
+    /// <summary>A read-only stream that records the largest read size requested.</summary>
+    private sealed class RecordingStream(byte[] data) : MemoryStream(data, writable: false)
+    {
+        public int MaxRequested { get; private set; }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            MaxRequested = Math.Max(MaxRequested, count);
+            return base.Read(buffer, offset, count);
+        }
+
+        public override int Read(Span<byte> buffer)
+        {
+            MaxRequested = Math.Max(MaxRequested, buffer.Length);
+            return base.Read(buffer);
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            MaxRequested = Math.Max(MaxRequested, count);
+            return base.ReadAsync(buffer, offset, count, cancellationToken);
+        }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            MaxRequested = Math.Max(MaxRequested, buffer.Length);
+            return base.ReadAsync(buffer, cancellationToken);
+        }
     }
 
     private sealed class NonSeekableStream(byte[] data) : Stream

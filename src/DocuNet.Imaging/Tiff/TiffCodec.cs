@@ -20,9 +20,19 @@ namespace DocuNet.Imaging.Tiff;
 /// <para>
 /// Encoding writes all pages of the document (vector pages rendered at <see cref="EncodeOptions.RenderDpi"/>)
 /// into one little-endian file, each page in its native pixel format with its DPI, using the configured
-/// compression (Deflate with the horizontal predictor by default). With <see cref="TiffCompression.CcittGroup4"/>,
+/// compression (Deflate with the horizontal predictor by default for 8-bit samples). <c>Rgb48</c>, <c>Rgba64</c> and
+/// <c>Gray16</c> are written with 16-bit samples, <c>GrayAlpha16</c> as BlackIsZero gray with an unassociated alpha
+/// sample, and <c>Bgra32</c>/<c>Bgr24</c> as RGB (decoding returns 8-bit pixels, 16-bit samples keeping their high byte). With <see cref="TiffCompression.CcittGroup4"/>,
 /// <see cref="TiffCompression.CcittGroup3"/> or <see cref="TiffCompression.CcittRle"/> every page is thresholded to
 /// 1 bit and written as a WhiteIsZero fax page in one strip.
+/// </para>
+/// <para>
+/// Metadata: the <c>Orientation</c> tag (274) of each page is exposed as a minimal EXIF profile (so
+/// <see cref="Core.Imaging.RasterImage.Orientation"/>, <see cref="Core.Imaging.RasterImage.AutoOrient"/> and
+/// <see cref="Core.Documents.DocumentInfo.Orientation"/> work as for JPEG and PNG), and the <c>XMP</c> tag (700) is
+/// kept within <see cref="ImageDecodeLimits.MaxXmpProfileBytes"/>, read only when the page is rendered. Encoding writes
+/// the page's EXIF orientation as tag 274 (1 after an auto-orientation or rotation) and its XMP packet as tag 700; other
+/// EXIF tags are not written to TIFF.
 /// </para>
 /// </remarks>
 public sealed class TiffCodec : IFormatCodec
@@ -65,7 +75,7 @@ public sealed class TiffCodec : IFormatCodec
     /// The header, the IFD chain and the structure of every requested page are validated (and the pixel budgets
     /// charged) here; each page's strips are read and decompressed only when the page is rendered, so a conversion
     /// holds one page's pixels at a time. Corrupt compressed strip data is therefore reported by
-    /// <see cref="DocumentPage.RenderToRaster"/>, not by this method.
+    /// <see cref="DocumentPage.RenderToRaster(double)"/>, not by this method.
     /// </para>
     /// <para>
     /// A seekable <paramref name="input"/> is read in place, starting at its current position: it must stay open
@@ -73,6 +83,14 @@ public sealed class TiffCodec : IFormatCodec
     /// copied first, into memory up to 4 MiB and into a temporary file (deleted on close) beyond that; that copy is
     /// owned by the document. Dispose the document to release it; rendering a page afterwards throws
     /// <see cref="ObjectDisposedException"/>.
+    /// </para>
+    /// <para>
+    /// The pages of the returned document may be rendered on several threads at the same time, for example with
+    /// <c>Parallel.ForEach</c>. The decoder reads <paramref name="input"/> on one thread at a time, but nothing else may
+    /// use that stream meanwhile. Each running render holds the memory of its own page (the pixel limits apply to each),
+    /// so limit the number of threads for large pages. Disposing the document waits for the running renders.
+    /// If <paramref name="input"/> itself disposes it while being read, that call does not wait; the running renders then
+    /// fail with <see cref="ObjectDisposedException"/> as soon as they need another read.
     /// </para>
     /// </remarks>
     /// <exception cref="ImageCodecException">The data is not a supported TIFF, or exceeds the decode limits.</exception>
@@ -116,8 +134,8 @@ public sealed class TiffCodec : IFormatCodec
 
     /// <inheritdoc />
     /// <remarks>
-    /// Produces the same bytes as <see cref="Encode"/>, written with asynchronous writes only: each page is rendered,
-    /// compressed and written before the next is rendered, and cancellation is checked between pages.
+    /// Produces the same bytes as <see cref="Encode"/>, written with asynchronous writes only. Cancellation is checked
+    /// between pages and while a page is decoded and compressed.
     /// </remarks>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
     public ValueTask EncodeAsync(Document document, Stream output, EncodeOptions? options = null, CancellationToken cancellationToken = default)
@@ -125,5 +143,33 @@ public sealed class TiffCodec : IFormatCodec
         ArgumentNullException.ThrowIfNull(output);
         options ??= EncodeOptions.Default;
         return TiffEncoder.EncodeAsync(document, output, options.RenderDpi, _compression, cancellationToken);
+    }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// Walks the IFD chain to count the pages and reads the tags of the first one; strips are neither read nor validated.
+    /// A seekable <paramref name="input"/> is read in place. The directories may be anywhere in the file, so a non-seekable
+    /// one is copied first (to memory, then to a temporary file, as by <see cref="Decode"/>), and the copy released before
+    /// returning. The dimension, page count and input size limits apply; the pixel buffer limits do not.
+    /// </remarks>
+    /// <exception cref="ImageCodecException">The headers are not those of a supported TIFF, or exceed the decode limits.</exception>
+    public DocumentInfo Identify(Stream input)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        return TiffDecoder.Identify(input, _limits);
+    }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// Like <see cref="Identify"/>, but reads only a <see cref="MemoryStream"/> or <see cref="FileStream"/> in place; any
+    /// other input is copied first with asynchronous reads only, as by <see cref="DecodeAsync"/>. Of a seekable one of 128 MiB
+    /// or more the end and the start are read before that, and it is not copied when all directories are there.
+    /// </remarks>
+    /// <exception cref="ImageCodecException">The headers are not those of a supported TIFF, or exceed the decode limits.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public ValueTask<DocumentInfo> IdentifyAsync(Stream input, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        return TiffDecoder.IdentifyAsync(input, _limits, cancellationToken);
     }
 }

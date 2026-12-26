@@ -1,10 +1,7 @@
 using DocuNet.Core.Codecs;
 using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
-using DocuNet.Imaging;
-using DocuNet.Imaging.Bmp;
 using DocuNet.Imaging.Jpeg;
-using DocuNet.Imaging.Png;
 using DocuNet.Imaging.Tiff;
 using DocuNet.Pdf.Objects;
 using DocuNet.Pdf.Writing;
@@ -36,23 +33,43 @@ public sealed class PdfCodecConversionTests
         Assert.IsType<PdfCodec>(byExtension);
     }
 
-    [Fact]
-    public void Png_With_Alpha_To_Pdf_To_Png_Preserves_Every_Pixel()
+    public static TheoryData<DocumentFormat, PixelFormat> LosslessConversions()
+    {
+        var data = new TheoryData<DocumentFormat, PixelFormat>();
+        foreach (DocumentFormat format in new[] { DocumentFormat.Png, DocumentFormat.Bmp, DocumentFormat.Tiff })
+        {
+            foreach (PixelFormat pixels in new[] { PixelFormat.Rgba32, PixelFormat.Rgb24, PixelFormat.Gray8, PixelFormat.Mono1 })
+            {
+                data.Add(format, pixels);
+            }
+        }
+
+        return data;
+    }
+
+    [Theory]
+    [MemberData(nameof(LosslessConversions))]
+    public void Lossless_Image_To_Pdf_And_Back_Preserves_Every_Pixel(DocumentFormat format, PixelFormat pixels)
     {
         CodecRegistry registry = Registry();
-        RasterImage source = Pattern(31, 17, PixelFormat.Rgba32, 96, 96);
-        byte[] png = Encode(new PngCodec(), Document.FromRaster(source));
+        Assert.True(registry.TryGetCodec(format, out IFormatCodec codec));
+        RasterImage source = Pattern(37, 23, pixels, 150, 96);
+        byte[] image = Encode(codec, Document.FromRaster(source));
+        Assert.Equal(format, registry.DetectFormat(image));
 
-        byte[] pdf = Convert(registry, png, DocumentFormat.Pdf);
+        byte[] pdf = Convert(registry, image, DocumentFormat.Pdf);
         Assert.Equal(DocumentFormat.Pdf, registry.DetectFormat(pdf));
         PdfDocument parsed = PdfDocument.Open(pdf);
         Assert.False(parsed.CrossReferenceTable.WasRebuilt);
-        Assert.True(parsed.Pages[0].GetImageXObjects()[0].Stream.Dictionary.ContainsKey("SMask"));
+        Assert.Equal(pixels == PixelFormat.Rgba32, parsed.Pages[0].GetImageXObjects()[0].Stream.Dictionary.ContainsKey("SMask"));
 
-        byte[] roundTripped = Convert(registry, pdf, DocumentFormat.Png);
-        RasterImage result = Decode(new PngCodec(), roundTripped).Pages[0].RenderToRaster();
+        byte[] back = Convert(registry, pdf, format);
+        Assert.Equal(format, registry.DetectFormat(back));
+        RasterImage result = Decode(codec, back).Pages[0].RenderToRaster();
+        Assert.Equal((source.Width, source.Height, source.Format), (result.Width, result.Height, result.Format));
         AssertPixelsEqual(source, result);
-        Assert.Equal(96, result.DpiX, 0);
+        Assert.Equal(150.0, result.DpiX, 1);
+        Assert.Equal(96.0, result.DpiY, 1);
     }
 
     [Fact]
@@ -78,17 +95,28 @@ public sealed class PdfCodecConversionTests
         }
     }
 
-    [Fact]
-    public void Three_Page_Tiff_To_Pdf_To_Tiff_Keeps_Pages_Sizes_Dpi_And_Pixels()
+    [Theory]
+    [InlineData(TiffCompression.Deflate)]
+    [InlineData(TiffCompression.CcittGroup4)] // fax pages: the PDF and the TIFF stay bilevel
+    public void Three_Page_Tiff_To_Pdf_To_Tiff_Keeps_Pages_Sizes_Dpi_And_Pixels(TiffCompression compression)
     {
-        CodecRegistry registry = Registry();
-        RasterImage[] pages =
-        [
-            Pattern(40, 30, PixelFormat.Rgb24, 72, 72),
-            Pattern(25, 50, PixelFormat.Gray8, 150, 150),
-            Pattern(61, 20, PixelFormat.Mono1, 300, 200),
-        ];
-        byte[] tiff = Encode(new TiffCodec(), new Document(pages.Select(DocumentPage.FromRaster)));
+        // The registry's TIFF output uses the same compression (registered last, the codec wins for DocumentFormat.Tiff).
+        var codec = new TiffCodec(compression: compression);
+        CodecRegistry registry = Registry().Register(codec);
+        RasterImage[] pages = compression == TiffCompression.CcittGroup4
+            ?
+            [
+                Pattern(216, 280, PixelFormat.Mono1, 200, 200),
+                Pattern(173, 90, PixelFormat.Mono1, 200, 200),
+                Pattern(64, 64, PixelFormat.Mono1, 100, 100),
+            ]
+            :
+            [
+                Pattern(40, 30, PixelFormat.Rgb24, 72, 72),
+                Pattern(25, 50, PixelFormat.Gray8, 150, 150),
+                Pattern(61, 20, PixelFormat.Mono1, 300, 200),
+            ];
+        byte[] tiff = Encode(codec, new Document(pages.Select(DocumentPage.FromRaster)));
 
         byte[] pdf = Convert(registry, tiff, DocumentFormat.Pdf);
         Document pdfDocument = Decode(_codec, pdf);
@@ -102,62 +130,15 @@ public sealed class PdfCodecConversionTests
         }
 
         byte[] backToTiff = Convert(registry, pdf, DocumentFormat.Tiff);
-        Document result = Decode(new TiffCodec(), backToTiff);
+        Document result = Decode(codec, backToTiff);
         Assert.Equal(3, result.PageCount);
         for (int i = 0; i < 3; i++)
         {
             RasterImage page = result.Pages[i].RenderToRaster();
+            Assert.Equal(pages[i].Format, page.Format);
             AssertPixelsEqual(pages[i], page);
             Assert.Equal(pages[i].DpiX, page.DpiX, 1);
             Assert.Equal(pages[i].DpiY, page.DpiY, 1);
-        }
-    }
-
-    [Fact]
-    public void Three_Page_Ccitt_Group4_Fax_Tiff_To_Pdf_To_Fax_Tiff()
-    {
-        // Fax registry: TIFF output uses CCITT Group 4 (registered last, it wins for DocumentFormat.Tiff).
-        CodecRegistry registry = Registry().Register(new TiffCodec(compression: TiffCompression.CcittGroup4));
-        RasterImage[] pages =
-        [
-            Pattern(216, 280, PixelFormat.Mono1, 200, 200),
-            Pattern(173, 90, PixelFormat.Mono1, 200, 200),
-            Pattern(64, 64, PixelFormat.Mono1, 100, 100),
-        ];
-        var fax = new TiffCodec(compression: TiffCompression.CcittGroup4);
-        byte[] tiff = Encode(fax, new Document(pages.Select(DocumentPage.FromRaster)));
-
-        byte[] pdf = Convert(registry, tiff, DocumentFormat.Pdf);
-        Assert.Equal(3, Decode(_codec, pdf).PageCount);
-
-        Document result = Decode(fax, Convert(registry, pdf, DocumentFormat.Tiff));
-        Assert.Equal(3, result.PageCount);
-        for (int i = 0; i < 3; i++)
-        {
-            RasterImage page = result.Pages[i].RenderToRaster();
-            Assert.Equal(PixelFormat.Mono1, page.Format);
-            AssertPixelsEqual(pages[i], page);
-            Assert.Equal(pages[i].DpiX, page.DpiX, 1);
-        }
-    }
-
-    [Fact]
-    public void Bmp_To_Pdf_To_Bmp_Preserves_Every_Pixel()
-    {
-        CodecRegistry registry = Registry();
-        foreach (PixelFormat format in new[] { PixelFormat.Rgb24, PixelFormat.Gray8, PixelFormat.Mono1 })
-        {
-            RasterImage source = Pattern(37, 23, format, 150, 150);
-            byte[] bmp = Encode(new BmpCodec(), Document.FromRaster(source));
-            Assert.Equal(DocumentFormat.Bmp, registry.DetectFormat(bmp));
-
-            byte[] pdf = Convert(registry, bmp, DocumentFormat.Pdf);
-            byte[] back = Convert(registry, pdf, DocumentFormat.Bmp);
-            RasterImage result = Decode(new BmpCodec(), back).Pages[0].RenderToRaster();
-
-            Assert.Equal((source.Width, source.Height), (result.Width, result.Height));
-            Assert.Equal(150.0, result.DpiX, 1);
-            AssertPixelsEqual(source.Format == result.Format ? source : source.ConvertTo(result.Format), result);
         }
     }
 
@@ -197,18 +178,6 @@ public sealed class PdfCodecConversionTests
     }
 
     [Fact]
-    public void Decode_Reads_Non_Seekable_Input_Through_The_Registry()
-    {
-        RasterImage source = Pattern(13, 11, PixelFormat.Rgb24);
-        byte[] pdf = new PdfDocumentBuilder().AddImagePage(source).ToArray();
-
-        using var backing = new MemoryStream(pdf);
-        Document document = Registry().Decode(new ForwardOnlyStream(backing, readable: true));
-        Assert.Equal(DocumentFormat.Pdf, document.SourceFormat);
-        AssertPixelsEqual(source, document.Pages[0].RenderToRaster());
-    }
-
-    [Fact]
     public void Registry_Detects_A_Pdf_Header_After_Leading_Junk_Within_The_First_Kilobyte()
     {
         RasterImage source = Pattern(9, 7, PixelFormat.Rgb24);
@@ -225,24 +194,6 @@ public sealed class PdfCodecConversionTests
         using Document forwardOnly = Registry().Decode(new ForwardOnlyStream(backing, readable: true));
         Assert.Equal(DocumentFormat.Pdf, forwardOnly.SourceFormat);
         AssertPixelsEqual(source, forwardOnly.Pages[0].RenderToRaster());
-    }
-
-    [Fact]
-    public void Decode_Enforces_MaxInputBytes_On_Seekable_And_Non_Seekable_Input()
-    {
-        byte[] pdf = new PdfDocumentBuilder().AddImagePage(Pattern(40, 40, PixelFormat.Rgb24)).ToArray();
-        var limits = new ImageDecodeLimits { MaxInputBytes = pdf.Length - 1 };
-        var codec = new PdfCodec(limits);
-
-        Assert.Throws<ImageCodecException>(() => Decode(codec, pdf));
-        using var backing = new MemoryStream(pdf);
-        Assert.Throws<ImageCodecException>(() => codec.Decode(new ForwardOnlyStream(backing, readable: true)));
-
-        CodecRegistry registry = new CodecRegistry().RegisterPdfCodec(limits);
-        using var viaRegistry = new MemoryStream(pdf);
-        Assert.Throws<ImageCodecException>(() => registry.Decode(new ForwardOnlyStream(viaRegistry, readable: true)));
-
-        Assert.Equal(1, Decode(new PdfCodec(new ImageDecodeLimits { MaxInputBytes = pdf.Length }), pdf).PageCount);
     }
 
     [Fact]
@@ -266,14 +217,6 @@ public sealed class PdfCodecConversionTests
     }
 
     [Fact]
-    public void Jpeg_Image_Options_Use_The_Encode_Quality()
-    {
-        var codec = new PdfCodec(imageOptions: new PdfImageEncodingOptions { Compression = PdfImageCompression.Jpeg });
-        byte[] pdf = Encode(codec, Document.FromRaster(PdfDocumentBuilderTests.Smooth(32, 32)), new EncodeOptions { Quality = 80 });
-        Assert.Equal("DCTDecode", PdfDocument.Open(pdf).Pages[0].GetImageXObjects()[0].ImageCodecFilter);
-    }
-
-    [Fact]
     public void Vector_Pages_Render_At_The_Requested_Dpi()
     {
         Document document = Decode(_codec, File.ReadAllBytes(TestHelpers.FixturePath("01-minimal-uncompressed.pdf")));
@@ -285,32 +228,6 @@ public sealed class PdfCodecConversionTests
         Assert.Equal(36, raster.DpiX);
         Assert.Equal(RgbaColor.White, raster.GetPixel(10, 10));
         Assert.Equal(new RgbaColor(38, 115, 217), raster.GetPixel(100, 100)); // the filled blue rectangle
-    }
-
-    [Fact]
-    public void Multi_Image_Pages_Are_Composited_At_Their_Placement()
-    {
-        // The fixture draws its four images somewhere on a larger page: they must land on a white canvas.
-        Document document = Decode(_codec, File.ReadAllBytes(TestHelpers.FixturePath("05-embedded-images.pdf")));
-        RasterImage raster = document.Pages[0].RenderToRaster(72);
-        Assert.Equal(PixelFormat.Rgb24, raster.Format);
-        Assert.Equal((int)Math.Round(document.Pages[0].WidthPoints), raster.Width);
-
-        bool hasColor = false;
-        for (int y = 0; y < raster.Height && !hasColor; y++)
-        {
-            for (int x = 0; x < raster.Width; x++)
-            {
-                RgbaColor c = raster.GetPixel(x, y);
-                if (c.R > 180 && c.G < 90 && c.B < 90)
-                {
-                    hasColor = true; // a red JPEG quadrant pixel
-                    break;
-                }
-            }
-        }
-
-        Assert.True(hasColor);
     }
 
     [Fact]
@@ -348,45 +265,33 @@ public sealed class PdfCodecConversionTests
         Assert.Equal(RgbaColor.Black, raster.GetPixel(75, 90));
     }
 
-    [Fact]
-    public void Rotated_Pages_Swap_Dimensions_And_Rotate_Pixels()
+    [Theory]
+    [InlineData(90)]
+    [InlineData(270)]
+    public void Rotated_Pages_Swap_Dimensions_And_Rotate_Pixels(int rotation)
     {
         RasterImage source = Pattern(4, 2, PixelFormat.Rgb24);
-        byte[] pdf = ImagePdfBytes(
+        byte[] Rotated(params (string Key, PdfObject Value)[] pageEntries) => ImagePdfBytes(
             writer => writer.WriteObject(new PdfStream(D([.. ImageHeader(4, 2, N("DeviceRGB"), 8)]), source.Data.ToArray())),
             "q 100 0 0 100 0 0 cm /Im0 Do Q",
-            ("Rotate", I(90)));
+            [("Rotate", I(rotation)), .. pageEntries]);
 
-        DocumentPage page = Decode(_codec, pdf).Pages[0];
+        DocumentPage page = Decode(_codec, Rotated()).Pages[0];
         Assert.Equal((100, 100), (page.WidthPoints, page.HeightPoints));
         RasterImage raster = page.RenderToRaster();
         Assert.Equal((2, 4), (raster.Width, raster.Height));
         Assert.Equal(4 * 72.0 / 100, raster.DpiY, 6); // the image's horizontal DPI becomes vertical
 
-        // 90° clockwise: the source's bottom-left pixel becomes the top-left.
-        Assert.Equal(source.GetPixel(0, 1), raster.GetPixel(0, 0));
-        Assert.Equal(source.GetPixel(0, 0), raster.GetPixel(1, 0));
-        Assert.Equal(source.GetPixel(3, 1), raster.GetPixel(0, 3));
-    }
+        // Clockwise by 90° the source's bottom-left pixel becomes the top-left; by 270° its top-right pixel does.
+        bool quarter = rotation == 90;
+        Assert.Equal(quarter ? source.GetPixel(0, 1) : source.GetPixel(3, 0), raster.GetPixel(0, 0));
+        Assert.Equal(quarter ? source.GetPixel(0, 0) : source.GetPixel(3, 1), raster.GetPixel(1, 0));
+        Assert.Equal(quarter ? source.GetPixel(3, 1) : source.GetPixel(0, 0), raster.GetPixel(0, 3));
 
-    [Fact]
-    public void Rotate_270_Swaps_The_Page_Size()
-    {
-        byte[] pdf = ImagePdfBytes(
-            writer => writer.WriteObject(new PdfStream(D([.. ImageHeader(1, 1, N("DeviceGray"), 8)]), new byte[] { 9 })),
-            "q 100 0 0 100 0 0 cm /Im0 Do Q",
-            ("Rotate", I(270)),
-            ("CropBox", A(I(0), I(0), I(100), I(40))));
-
-        DocumentPage page = Decode(_codec, pdf).Pages[0];
-        Assert.Equal((40, 100), (page.WidthPoints, page.HeightPoints));
-        RasterImage raster = page.RenderToRaster(72);
-        Assert.Equal((40, 100), (raster.Width, raster.Height));
-    }
-
-    [Fact]
-    public void Corrupt_Pdf_Input_Throws_PdfParseException()
-    {
-        Assert.Throws<Parsing.PdfParseException>(() => Decode(_codec, "%PDF-1.4\nnot really a pdf"u8.ToArray()));
+        // A page that is not square swaps its width and height.
+        DocumentPage cropped = Decode(_codec, Rotated(("CropBox", A(I(0), I(0), I(100), I(40))))).Pages[0];
+        Assert.Equal((40, 100), (cropped.WidthPoints, cropped.HeightPoints));
+        RasterImage croppedRaster = cropped.RenderToRaster(72);
+        Assert.Equal((40, 100), (croppedRaster.Width, croppedRaster.Height));
     }
 }

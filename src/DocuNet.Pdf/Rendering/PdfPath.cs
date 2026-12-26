@@ -38,12 +38,6 @@ internal sealed class PdfPath
     /// <summary>The number of commands (the size the interpreter bounds).</summary>
     public int CommandCount => _verbs.Count;
 
-    /// <summary>True when the path has a current point (after <c>m</c>, <c>re</c>, ...).</summary>
-    public bool HasCurrentPoint => _hasCurrentPoint;
-
-    /// <summary>The current point (meaningful only when <see cref="HasCurrentPoint"/> is true).</summary>
-    public (double X, double Y) CurrentPoint => (_currentX, _currentY);
-
     /// <summary>Removes every subpath.</summary>
     public void Clear()
     {
@@ -307,7 +301,8 @@ internal sealed class PdfPath
     /// <summary>Clamps a transformed coordinate to ±<see cref="MaxCoordinate"/> (NaN becomes 0).</summary>
     public static double ClampCoordinate(double value) => double.IsNaN(value) ? 0 : Math.Clamp(value, -MaxCoordinate, MaxCoordinate);
 
-    private static (double X, double Y) Transform(PdfMatrix m, double x, double y)
+    /// <summary>Applies <paramref name="m"/> to a point and clamps the result (see <see cref="ClampCoordinate"/>).</summary>
+    public static (double X, double Y) Transform(PdfMatrix m, double x, double y)
     {
         (double tx, double ty) = m.Apply(x, y);
         return (ClampCoordinate(tx), ClampCoordinate(ty));
@@ -338,7 +333,18 @@ internal sealed class PdfPath
 /// <summary>A flattened subpath: a list of points, optionally closed.</summary>
 internal sealed class Polyline
 {
-    private readonly List<double> _xy = [];
+    private readonly List<double> _xy;
+
+    public Polyline()
+    {
+        _xy = [];
+    }
+
+    /// <summary>An empty polyline with room for <paramref name="capacity"/> points.</summary>
+    private Polyline(int capacity)
+    {
+        _xy = new List<double>(2 * capacity);
+    }
 
     /// <summary>The number of points.</summary>
     public int Count => _xy.Count / 2;
@@ -359,14 +365,33 @@ internal sealed class Polyline
     /// <summary>Returns a copy with every point transformed.</summary>
     public Polyline Transform(PdfMatrix m)
     {
-        var result = new Polyline { Closed = Closed };
+        var result = new Polyline(Count) { Closed = Closed };
         for (int i = 0; i < Count; i++)
         {
-            (double x, double y) = m.Apply(X(i), Y(i));
-            result.Add(PdfPath.ClampCoordinate(x), PdfPath.ClampCoordinate(y));
+            (double x, double y) = PdfPath.Transform(m, X(i), Y(i));
+            result.Add(x, y);
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// True when the points are a rectangle with exactly horizontal and vertical sides, whose coverage is the same in every
+    /// row between the first and the last. Even a slight slant is refused.
+    /// </summary>
+    public bool TryGetRectangle(out double minX, out double minY, out double maxX, out double maxY)
+    {
+        minX = minY = maxX = maxY = 0;
+        if (Count is not (4 or 5) || (Count == 5 && !(X(4).Equals(X(0)) && Y(4).Equals(Y(0)))))
+        {
+            return false;
+        }
+
+        (minX, maxX) = (Math.Min(X(0), X(2)), Math.Max(X(0), X(2)));
+        (minY, maxY) = (Math.Min(Y(0), Y(2)), Math.Max(Y(0), Y(2)));
+        bool startsVertical = X(0).Equals(X(1)) && Y(1).Equals(Y(2)) && X(2).Equals(X(3)) && Y(3).Equals(Y(0));
+        bool startsHorizontal = Y(0).Equals(Y(1)) && X(1).Equals(X(2)) && Y(2).Equals(Y(3)) && X(3).Equals(X(0));
+        return startsVertical || startsHorizontal;
     }
 
     /// <summary>The signed area (positive when counter-clockwise in a y-up system).</summary>

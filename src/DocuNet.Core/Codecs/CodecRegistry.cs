@@ -224,6 +224,103 @@ public sealed class CodecRegistry
     }
 
     /// <summary>
+    /// Reads the format, page count and first page's size, resolution and pixel format of <paramref name="input"/>
+    /// without decoding its pixels.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The format is sniffed as by <see cref="Decode"/>, then the codec's <see cref="IFormatCodec.Identify"/> reads the
+    /// headers. Being cheap, this only checks the headers: a file that is identified may still fail to decode.
+    /// </para>
+    /// <para>
+    /// Only the leading signature bytes are read when a codec recognizes them, and up to 1 KiB when none does, so a live
+    /// stream that delivers an image's headers and then pauses is not waited on for more.
+    /// </para>
+    /// <para>
+    /// A seekable stream is put back where it started (also on failure), so it can be passed to <see cref="Decode"/>
+    /// next. The bytes read from a non-seekable stream are gone.
+    /// </para>
+    /// </remarks>
+    /// <param name="input">The encoded input, read from its current position.</param>
+    /// <returns>The document's description.</returns>
+    /// <exception cref="NotSupportedException">No registered codec recognizes the input.</exception>
+    public DocumentInfo Identify(Stream input)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+
+        long startPos = input.CanSeek ? input.Position : 0;
+        try
+        {
+            byte[] header = new byte[HeaderSniffLength];
+            int bytesRead = ReadUpTo(input, header.AsSpan(0, LeadingSignatureLength));
+            if (!TryFindLeadingDecoder(header.AsSpan(0, bytesRead), out IFormatCodec? codec))
+            {
+                bytesRead += ReadUpTo(input, header.AsSpan(bytesRead));
+                codec = FindDecoder(header.AsSpan(0, bytesRead));
+            }
+
+            if (input.CanSeek)
+            {
+                input.Position = startPos;
+                return codec.Identify(input);
+            }
+
+            using var replay = new PrefixedReadStream(header.AsMemory(0, bytesRead), input);
+            return codec.Identify(replay);
+        }
+        finally
+        {
+            TryRewind(input, startPos);
+        }
+    }
+
+    /// <summary>
+    /// Asynchronous counterpart of <see cref="Identify"/>: reads the format, page count and first page's size, resolution
+    /// and pixel format of <paramref name="input"/> without decoding its pixels, with asynchronous I/O only.
+    /// </summary>
+    /// <remarks>
+    /// The single-image formats read just the headers of any stream; a GIF is walked to its end to count the frames. TIFF and PDF need random access, so they read only a
+    /// <see cref="MemoryStream"/> or <see cref="FileStream"/> in place and copy any other stream first, as described for
+    /// <see cref="DecodeAsync"/> (unless the start and the end of a large seekable one are enough); nothing is decoded from that copy, and it is deleted before this method returns. A
+    /// seekable stream is put back where it started (also on failure or cancellation).
+    /// </remarks>
+    /// <param name="input">The encoded input, read from its current position.</param>
+    /// <param name="cancellationToken">Cancels the operation.</param>
+    /// <returns>The document's description.</returns>
+    /// <exception cref="NotSupportedException">No registered codec recognizes the input.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public async Task<DocumentInfo> IdentifyAsync(Stream input, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        long startPos = input.CanSeek ? input.Position : 0;
+        try
+        {
+            byte[] header = new byte[HeaderSniffLength];
+            int bytesRead = await ReadUpToAsync(input, header.AsMemory(0, LeadingSignatureLength), cancellationToken).ConfigureAwait(false);
+            if (!TryFindLeadingDecoder(header.AsSpan(0, bytesRead), out IFormatCodec? codec))
+            {
+                bytesRead += await ReadUpToAsync(input, header.AsMemory(bytesRead), cancellationToken).ConfigureAwait(false);
+                codec = FindDecoder(header.AsSpan(0, bytesRead));
+            }
+
+            if (input.CanSeek)
+            {
+                input.Position = startPos;
+                return await codec.IdentifyAsync(input, cancellationToken).ConfigureAwait(false);
+            }
+
+            using var replay = new PrefixedReadStream(header.AsMemory(0, bytesRead), input);
+            return await codec.IdentifyAsync(replay, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            TryRewind(input, startPos);
+        }
+    }
+
+    /// <summary>
     /// Asynchronously encodes a <see cref="Document"/> into the requested <paramref name="targetFormat"/>, writing
     /// <paramref name="output"/> with asynchronous I/O only (for the built-in codecs).
     /// </summary>
@@ -308,8 +405,8 @@ public sealed class CodecRegistry
     /// <para>
     /// Pages are encoded in order. For page <c>i</c> (0-based), <paramref name="pageOutputFactory"/> is called with
     /// <c>i</c> to open its output; the page is wrapped in a single-page <see cref="Document"/> (keeping
-    /// <see cref="Document.SourceFormat"/>) and encoded by the target codec. Lazily decoded pages are rendered one at a
-    /// time, so memory stays bounded by one page.
+    /// <see cref="Document.SourceFormat"/> and <see cref="Document.Animation"/>) and encoded by the target codec. Lazily
+    /// decoded pages are rendered one at a time, so memory stays bounded by one page.
     /// </para>
     /// <para>
     /// Unless <paramref name="leaveOpen"/> is true, each stream the factory returned is disposed as soon as its page is
@@ -488,7 +585,7 @@ public sealed class CodecRegistry
     /// <see cref="Document.Rotate(RotationAngle)"/> and encoded by the codec registered for
     /// <see cref="Document.SourceFormat"/> (with its own encoder settings, such as a <c>TiffCodec</c>'s compression).
     /// Raster pages are re-encoded losslessly by the lossless formats (PNG, TIFF, BMP); JPEG is re-encoded. Lazily
-    /// decoded pages (TIFF, PDF) are rendered and rotated one at a time while the decoded document stays open.
+    /// decoded pages (TIFF, PDF) are rendered and rotated as they are written, while the decoded document stays open.
     /// </remarks>
     /// <param name="input">The document to rotate.</param>
     /// <param name="output">Receives the rotated document. Must not be <paramref name="input"/>.</param>
@@ -506,13 +603,7 @@ public sealed class CodecRegistry
         EncodeOptions? encodeOptions = null)
     {
         CheckRotateArguments(input, output, angle);
-
-        // The source document owns the backing resource the rotated document's lazy pages read from: it stays open
-        // until the rotated document is fully encoded.
-        using Document doc = Decode(input, decodeOptions);
-        IFormatCodec codec = FindEncoder(doc.SourceFormat);
-        using Document rotated = doc.Rotate(angle);
-        codec.Encode(rotated, output, encodeOptions ?? EncodeOptions.Default);
+        Reencode(input, output, doc => doc.Rotate(angle), decodeOptions, encodeOptions);
     }
 
     /// <summary>
@@ -539,12 +630,7 @@ public sealed class CodecRegistry
         CancellationToken cancellationToken = default)
     {
         CheckRotateArguments(input, output, angle);
-
-        using Document doc = await DecodeAsync(input, decodeOptions, cancellationToken).ConfigureAwait(false);
-        IFormatCodec codec = FindEncoder(doc.SourceFormat);
-        using Document rotated = doc.Rotate(angle);
-        cancellationToken.ThrowIfCancellationRequested();
-        await codec.EncodeAsync(rotated, output, encodeOptions ?? EncodeOptions.Default, cancellationToken).ConfigureAwait(false);
+        await ReencodeAsync(input, output, doc => doc.Rotate(angle), decodeOptions, encodeOptions, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -574,11 +660,7 @@ public sealed class CodecRegistry
     {
         CheckRotateArguments(input, output, angle);
         ArgumentOutOfRangeException.ThrowIfNegative(pageIndex);
-
-        using Document doc = Decode(input, decodeOptions);
-        IFormatCodec codec = FindEncoder(doc.SourceFormat);
-        using Document rotated = doc.RotatePage(pageIndex, angle);
-        codec.Encode(rotated, output, encodeOptions ?? EncodeOptions.Default);
+        Reencode(input, output, doc => doc.RotatePage(pageIndex, angle), decodeOptions, encodeOptions);
     }
 
     /// <summary>Asynchronous counterpart of <see cref="RotatePage"/> (see <see cref="RotateAsync"/>).</summary>
@@ -607,15 +689,135 @@ public sealed class CodecRegistry
     {
         CheckRotateArguments(input, output, angle);
         ArgumentOutOfRangeException.ThrowIfNegative(pageIndex);
-
-        using Document doc = await DecodeAsync(input, decodeOptions, cancellationToken).ConfigureAwait(false);
-        IFormatCodec codec = FindEncoder(doc.SourceFormat);
-        using Document rotated = doc.RotatePage(pageIndex, angle);
-        cancellationToken.ThrowIfCancellationRequested();
-        await codec.EncodeAsync(rotated, output, encodeOptions ?? EncodeOptions.Default, cancellationToken).ConfigureAwait(false);
+        await ReencodeAsync(input, output, doc => doc.RotatePage(pageIndex, angle), decodeOptions, encodeOptions, cancellationToken).ConfigureAwait(false);
     }
 
-    private static void CheckRotateArguments(Stream input, Stream output, RotationAngle angle)
+    /// <summary>
+    /// Mirrors every page of a document along <paramref name="mode"/> and writes it back in the same format it was read
+    /// in, as <see cref="Rotate"/> does for rotations.
+    /// </summary>
+    /// <remarks>
+    /// The pages are flipped with <see cref="Document.Flip(FlipMode)"/> and encoded by the codec registered for
+    /// <see cref="Document.SourceFormat"/>; lazily decoded pages are rendered and flipped as they are written.
+    /// </remarks>
+    /// <param name="input">The document to flip.</param>
+    /// <param name="output">Receives the flipped document. Must not be <paramref name="input"/>.</param>
+    /// <param name="mode">The mirror axis.</param>
+    /// <param name="decodeOptions">Decoder options (a page range keeps only those pages).</param>
+    /// <param name="encodeOptions">Encoder options.</param>
+    /// <exception cref="ArgumentException"><paramref name="input"/> and <paramref name="output"/> are the same stream, or <paramref name="output"/> is not writable.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="mode"/> is not a defined <see cref="FlipMode"/>.</exception>
+    /// <exception cref="NotSupportedException">The input format is not recognised, or its codec cannot encode.</exception>
+    public void Flip(
+        Stream input,
+        Stream output,
+        FlipMode mode,
+        DecodeOptions? decodeOptions = null,
+        EncodeOptions? encodeOptions = null)
+    {
+        CheckReencodeStreams(input, output);
+        FlipModeHelpers.ThrowIfUndefined(mode);
+        Reencode(input, output, doc => doc.Flip(mode), decodeOptions, encodeOptions);
+    }
+
+    /// <summary>Asynchronous counterpart of <see cref="Flip"/> (see <see cref="RotateAsync"/>).</summary>
+    /// <param name="input">The document to flip.</param>
+    /// <param name="output">Receives the flipped document. Must not be <paramref name="input"/>.</param>
+    /// <param name="mode">The mirror axis.</param>
+    /// <param name="decodeOptions">Decoder options.</param>
+    /// <param name="encodeOptions">Encoder options.</param>
+    /// <param name="cancellationToken">Cancels the operation.</param>
+    /// <exception cref="ArgumentException"><paramref name="input"/> and <paramref name="output"/> are the same stream, or <paramref name="output"/> is not writable.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="mode"/> is not a defined <see cref="FlipMode"/>.</exception>
+    /// <exception cref="NotSupportedException">The input format is not recognised, or its codec cannot encode.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public Task FlipAsync(
+        Stream input,
+        Stream output,
+        FlipMode mode,
+        DecodeOptions? decodeOptions = null,
+        EncodeOptions? encodeOptions = null,
+        CancellationToken cancellationToken = default)
+    {
+        CheckReencodeStreams(input, output);
+        FlipModeHelpers.ThrowIfUndefined(mode);
+        return ReencodeAsync(input, output, doc => doc.Flip(mode), decodeOptions, encodeOptions, cancellationToken);
+    }
+
+    /// <summary>
+    /// Stores every page of a document upright according to its EXIF orientation (see <see cref="Document.AutoOrient"/>)
+    /// and writes it back in the same format it was read in, with the orientation reset to 1, so that the output
+    /// displays the same in viewers that honor the orientation and in those that ignore it.
+    /// </summary>
+    /// <remarks>
+    /// The orientation comes from a JPEG <c>APP1</c> EXIF segment, a PNG <c>eXIf</c> chunk or a TIFF
+    /// <c>Orientation</c> tag; pages without one are re-encoded unchanged. Lazily decoded pages are rendered and
+    /// reoriented as they are written.
+    /// </remarks>
+    /// <param name="input">The document to reorient.</param>
+    /// <param name="output">Receives the upright document. Must not be <paramref name="input"/>.</param>
+    /// <param name="decodeOptions">Decoder options (a page range keeps only those pages).</param>
+    /// <param name="encodeOptions">Encoder options.</param>
+    /// <exception cref="ArgumentException"><paramref name="input"/> and <paramref name="output"/> are the same stream, or <paramref name="output"/> is not writable.</exception>
+    /// <exception cref="NotSupportedException">The input format is not recognised, or its codec cannot encode.</exception>
+    public void AutoOrient(
+        Stream input,
+        Stream output,
+        DecodeOptions? decodeOptions = null,
+        EncodeOptions? encodeOptions = null)
+    {
+        CheckReencodeStreams(input, output);
+        Reencode(input, output, doc => doc.AutoOrient(), decodeOptions, encodeOptions);
+    }
+
+    /// <summary>Asynchronous counterpart of <see cref="AutoOrient"/> (see <see cref="RotateAsync"/>).</summary>
+    /// <param name="input">The document to reorient.</param>
+    /// <param name="output">Receives the upright document. Must not be <paramref name="input"/>.</param>
+    /// <param name="decodeOptions">Decoder options.</param>
+    /// <param name="encodeOptions">Encoder options.</param>
+    /// <param name="cancellationToken">Cancels the operation.</param>
+    /// <exception cref="ArgumentException"><paramref name="input"/> and <paramref name="output"/> are the same stream, or <paramref name="output"/> is not writable.</exception>
+    /// <exception cref="NotSupportedException">The input format is not recognised, or its codec cannot encode.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public Task AutoOrientAsync(
+        Stream input,
+        Stream output,
+        DecodeOptions? decodeOptions = null,
+        EncodeOptions? encodeOptions = null,
+        CancellationToken cancellationToken = default)
+    {
+        CheckReencodeStreams(input, output);
+        return ReencodeAsync(input, output, doc => doc.AutoOrient(), decodeOptions, encodeOptions, cancellationToken);
+    }
+
+    /// <summary>Decodes <paramref name="input"/>, maps the document and encodes it in its source format.</summary>
+    private void Reencode(
+        Stream input, Stream output, Func<Document, Document> map, DecodeOptions? decodeOptions, EncodeOptions? encodeOptions)
+    {
+        // The source document owns the backing resource the mapped document's lazy pages read from: it stays open
+        // until the mapped document is fully encoded.
+        using Document doc = Decode(input, decodeOptions);
+        IFormatCodec codec = FindEncoder(doc.SourceFormat);
+        using Document mapped = map(doc);
+        codec.Encode(mapped, output, encodeOptions ?? EncodeOptions.Default);
+    }
+
+    private async Task ReencodeAsync(
+        Stream input,
+        Stream output,
+        Func<Document, Document> map,
+        DecodeOptions? decodeOptions,
+        EncodeOptions? encodeOptions,
+        CancellationToken cancellationToken)
+    {
+        using Document doc = await DecodeAsync(input, decodeOptions, cancellationToken).ConfigureAwait(false);
+        IFormatCodec codec = FindEncoder(doc.SourceFormat);
+        using Document mapped = map(doc);
+        cancellationToken.ThrowIfCancellationRequested();
+        await codec.EncodeAsync(mapped, output, encodeOptions ?? EncodeOptions.Default, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static void CheckReencodeStreams(Stream input, Stream output)
     {
         ArgumentNullException.ThrowIfNull(input);
         ArgumentNullException.ThrowIfNull(output);
@@ -628,7 +830,11 @@ public sealed class CodecRegistry
         {
             throw new ArgumentException("Output stream must be writable.", nameof(output));
         }
+    }
 
+    private static void CheckRotateArguments(Stream input, Stream output, RotationAngle angle)
+    {
+        CheckReencodeStreams(input, output);
         RotationAngleHelpers.ThrowIfUndefined(angle);
     }
 
@@ -653,7 +859,7 @@ public sealed class CodecRegistry
 
     /// <summary>A document holding only page <paramref name="pageIndex"/> of <paramref name="document"/> (no backing resource of its own).</summary>
     private static Document SinglePage(Document document, int pageIndex) =>
-        new([document.Pages[pageIndex]], document.SourceFormat);
+        new([document.Pages[pageIndex]], document.SourceFormat, backingResource: null, document.Animation);
 
     private IFormatCodec FindDecoder(ReadOnlySpan<byte> header) =>
         TryFindDecoder(header, out IFormatCodec? codec)
@@ -667,23 +873,35 @@ public sealed class CodecRegistry
     /// </summary>
     private bool TryFindDecoder(ReadOnlySpan<byte> header, [NotNullWhen(true)] out IFormatCodec? codec)
     {
-        ReadOnlySpan<byte> leading = header[..Math.Min(LeadingSignatureLength, header.Length)];
-        foreach (IFormatCodec candidate in _codecs)
+        if (TryFindLeadingDecoder(header, out codec))
         {
-            bool matched = candidate is ILeadingSignatureCodec leadingCodec
-                ? leadingCodec.CanDecodeLeading(header)
-                : candidate.CanDecode(leading);
-            if (matched)
-            {
-                codec = candidate;
-                return true;
-            }
+            return true;
         }
 
         foreach (IFormatCodec candidate in _codecs)
         {
             if ((header.Length > LeadingSignatureLength || candidate is ILeadingSignatureCodec)
                 && candidate.CanDecode(header))
+            {
+                codec = candidate;
+                return true;
+            }
+        }
+
+        codec = null;
+        return false;
+    }
+
+    /// <summary>The first sniffing pass: finds the codec that claims the first <see cref="LeadingSignatureLength"/> bytes.</summary>
+    private bool TryFindLeadingDecoder(ReadOnlySpan<byte> header, [NotNullWhen(true)] out IFormatCodec? codec)
+    {
+        ReadOnlySpan<byte> leading = header[..Math.Min(LeadingSignatureLength, header.Length)];
+        foreach (IFormatCodec candidate in _codecs)
+        {
+            bool matched = candidate is ILeadingSignatureCodec leadingCodec
+                ? leadingCodec.CanDecodeLeading(leading)
+                : candidate.CanDecode(leading);
+            if (matched)
             {
                 codec = candidate;
                 return true;
@@ -710,8 +928,8 @@ public sealed class CodecRegistry
     }
 
     /// <summary>
-    /// After a sniff that failed or was cancelled, puts a seekable <paramref name="input"/> back where it started, so the
-    /// caller can retry or read it otherwise. Best effort: a stream that cannot be repositioned (it was closed, say) is
+    /// Puts a seekable <paramref name="input"/> back where it started, so the caller can retry or read it otherwise, after a
+    /// sniff that failed or was cancelled, or after identifying it. Best effort: a stream that cannot be repositioned (it was closed, say) is
     /// left alone, so the original exception is the one that propagates.
     /// </summary>
     private static void TryRewind(Stream input, long startPos)

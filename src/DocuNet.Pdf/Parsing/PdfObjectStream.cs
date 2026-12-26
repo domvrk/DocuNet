@@ -23,15 +23,22 @@ internal sealed class PdfObjectStream
     /// <summary>The shortest possible header pair, e.g. <c>"1 0 "</c> (the last pair may omit the separator).</summary>
     private const int MinBytesPerHeaderPair = 4;
 
+    /// <summary>An <see cref="_index"/> pair and an <see cref="_ends"/> value.</summary>
+    private const int IndexBytesPerMember = 12;
+
+    /// <summary>A <see cref="_positions"/> entry (16 bytes) and bucket (4 bytes), with the dictionary's rounding up of its capacity.</summary>
+    private const int PositionBytesPerMember = 24;
+
     private readonly byte[] _data;
     private readonly int _first;
     private readonly (int ObjectNumber, int Offset)[] _index;
     private readonly int[] _ends; // exclusive end offset of each member, relative to _first
+    private Dictionary<int, int>? _positions; // object number -> first index, built when an xref index is wrong
 
     /// <summary>Decodes <paramref name="stream"/> and parses its header.</summary>
     /// <exception cref="PdfParseException">The stream is not a valid object stream.</exception>
     /// <exception cref="PdfFilterException">The stream data cannot be decoded.</exception>
-    public PdfObjectStream(PdfStream stream, PdfFilterPipeline filters, IPdfObjectResolver? resolver = null)
+    public PdfObjectStream(PdfStream stream, PdfFilterPipeline filters, IPdfObjectResolver? resolver = null, PdfDecodeMeter? meter = null)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(filters);
@@ -42,7 +49,7 @@ internal sealed class PdfObjectStream
             throw new PdfParseException("Object stream is missing /N or /First");
         }
 
-        _data = filters.DecodeStructural(stream, resolver);
+        _data = filters.DecodeStructural(stream, resolver, meter, tolerateChecksum: meter?.TolerateObjectStreamChecksums == true);
         if (first > _data.Length)
         {
             throw new PdfParseException($"Object stream /First {first} is beyond its {_data.Length} decoded bytes");
@@ -81,8 +88,11 @@ internal sealed class PdfObjectStream
         _ends = ComputeEnds(_index, bodyLength);
     }
 
-    /// <summary>The size of the decoded data held by this instance.</summary>
-    internal int DecodedLength => _data.Length;
+    /// <summary>
+    /// The approximate memory held by this instance: the decoded data, the member index and ends, and the lookup by
+    /// object number. That lookup is only built when needed, but always counted, so the size never changes while cached.
+    /// </summary>
+    internal long RetainedBytes => _data.Length + ((long)_index.Length * (IndexBytesPerMember + PositionBytesPerMember));
 
     /// <summary>The number of objects in the stream (<c>/N</c>).</summary>
     public int Count => _index.Length;
@@ -108,27 +118,43 @@ internal sealed class PdfObjectStream
 
     /// <summary>
     /// Finds and parses object <paramref name="objectNumber"/>. <paramref name="indexHint"/> (from the xref entry)
-    /// is tried first; a linear search covers writers that got the index wrong.
+    /// is tried first; a search by number covers writers that got the index wrong.
     /// </summary>
     public bool TryGetObject(int objectNumber, int indexHint, out PdfObject value)
     {
+        int index = IndexOf(objectNumber, indexHint);
+        value = index >= 0 ? GetObject(index) : PdfNull.Instance;
+        return index >= 0;
+    }
+
+    /// <summary>
+    /// The position <see cref="TryGetObject"/> reads object <paramref name="objectNumber"/> from: <paramref name="indexHint"/>
+    /// when it holds that object, else its first occurrence; -1 when the stream does not contain it.
+    /// </summary>
+    internal int IndexOf(int objectNumber, int indexHint)
+    {
         if ((uint)indexHint < (uint)_index.Length && _index[indexHint].ObjectNumber == objectNumber)
         {
-            value = GetObject(indexHint);
-            return true;
+            return indexHint;
         }
 
-        for (int i = 0; i < _index.Length; i++)
+        if (_positions is null)
         {
-            if (_index[i].ObjectNumber == objectNumber)
+            _positions = new Dictionary<int, int>(_index.Length);
+            for (int i = 0; i < _index.Length; i++)
             {
-                value = GetObject(i);
-                return true;
+                _positions.TryAdd(_index[i].ObjectNumber, i);
             }
         }
 
-        value = PdfNull.Instance;
-        return false;
+        return _positions.GetValueOrDefault(objectNumber, -1);
+    }
+
+    /// <summary>The length of the member at <paramref name="index"/> without the whitespace around it.</summary>
+    internal int MemberLength(int index)
+    {
+        ReadOnlySpan<byte> member = _data.AsSpan(_first + _index[index].Offset, _ends[index] - _index[index].Offset);
+        return member.Trim("\0\t\n\f\r "u8).Length;
     }
 
     /// <summary>

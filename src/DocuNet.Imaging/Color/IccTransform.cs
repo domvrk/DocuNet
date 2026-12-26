@@ -1,3 +1,6 @@
+using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
 using DocuNet.Core.Imaging;
 
 namespace DocuNet.Imaging.Color;
@@ -11,6 +14,7 @@ namespace DocuNet.Imaging.Color;
 /// <para>
 /// The three linear stages are folded into one 3×3 matrix; the curves become 256-entry tables for 8-bit pixels, and
 /// the sRGB encoding a 16K-entry table, so a pixel costs three lookups, nine multiplies and three more lookups.
+/// For larger images the products come from tables too, and are added with SIMD (<see cref="ConvertLargeRgb"/>).
 /// </para>
 /// <para>
 /// The profile's own curves (whose <c>curv</c> tables may hold up to millions of entries) are not retained: each
@@ -21,6 +25,12 @@ namespace DocuNet.Imaging.Color;
 internal sealed class IccTransform
 {
     private const int EncodeLutSize = 16384;
+
+    /// <summary>
+    /// The pixels from which <see cref="ConvertLargeRgb"/> is used: about where even the first conversion of a process
+    /// gains more from it than its compilation takes (some 3 ms).
+    /// </summary>
+    private const int LargeImagePixels = 100_000;
 
     /// <summary>Points of the resampled curve kept per channel for <see cref="ToSrgb"/>.</summary>
     internal const int SampleCount = 1024;
@@ -114,11 +124,38 @@ internal sealed class IccTransform
     }
 
     /// <summary>
-    /// Returns a new image with the pixels converted to sRGB and no ICC profile. Supports <c>Rgb24</c> and
-    /// <c>Rgba32</c> (alpha copied unchanged) for RGB transforms, <c>Gray8</c> for gray ones.
+    /// Returns a new image with the pixels converted to sRGB and no ICC profile; the EXIF and XMP profiles, which do not
+    /// depend on the color space, are kept. Supports <c>Rgb24</c> and
+    /// <c>Rgba32</c> (alpha copied unchanged) for RGB transforms, <c>Gray8</c> and <c>GrayAlpha16</c> for gray ones; the
+    /// other formats of the same family keep their format but are converted at 8-bit precision (BGR through RGB, 16-bit
+    /// channels rounded to 8 bits and widened back).
     /// </summary>
     public RasterImage Apply(RasterImage source)
     {
+        if (source.Format == PixelFormat.GrayAlpha16 && IsGray)
+        {
+            return ApplyGrayAlpha(source);
+        }
+
+        if (source.Format.IsExtended())
+        {
+            // The transform works on 8-bit samples: BGR is swapped through RGB (lossless), and 16-bit channels are
+            // rounded to 8 bits, converted, and widened back (× 257) so the result keeps the source's format.
+            PixelFormat working = source.Format switch
+            {
+                PixelFormat.Bgra32 or PixelFormat.Rgba64 => PixelFormat.Rgba32,
+                PixelFormat.Gray16 => PixelFormat.Gray8,
+                _ => PixelFormat.Rgb24,
+            };
+            RasterImage converted = Apply(source.ConvertTo(working)).ConvertTo(source.Format);
+            if (source.Format == PixelFormat.Rgba64)
+            {
+                CopyAlpha64(source, converted);
+            }
+
+            return converted;
+        }
+
         var result = new RasterImage(source.Width, source.Height, source.Format, source.DpiX, source.DpiY);
         if (IsGray)
         {
@@ -133,28 +170,60 @@ internal sealed class IccTransform
                 }
             }
 
-            return result;
+            return KeepMetadata(source, result);
         }
 
-        int bpp = source.Format == PixelFormat.Rgba32 ? 4 : 3;
+        if ((long)source.Width * source.Height >= LargeImagePixels)
+        {
+            ConvertLargeRgb(source, result, Vector256.IsHardwareAccelerated);
+        }
+        else
+        {
+            ConvertRgbRows(source, result, 0, source.Height);
+        }
+
+        return KeepMetadata(source, result);
+    }
+
+    /// <summary>The freshly converted <paramref name="result"/> with the EXIF and XMP profiles (not the ICC one) of <paramref name="source"/>.</summary>
+    private static RasterImage KeepMetadata(RasterImage source, RasterImage result) =>
+        result.WithMetadataSharingBuffer(source.GetExifProfileBytes(), source.GetXmpProfileBytes());
+
+    /// <summary>Converts the gray samples of a <c>GrayAlpha16</c> image through this gray transform; alpha is copied.</summary>
+    private RasterImage ApplyGrayAlpha(RasterImage source)
+    {
+        var result = new RasterImage(source.Width, source.Height, source.Format, source.DpiX, source.DpiY);
+        byte[] table = GrayTable();
         for (int y = 0; y < source.Height; y++)
         {
-            ConvertRgbRow(source.GetReadOnlyRowSpan(y), result.GetRowSpan(y), source.Width, bpp);
+            ReadOnlySpan<byte> src = source.GetReadOnlyRowSpan(y);
+            Span<byte> dst = result.GetRowSpan(y);
+            for (int i = 0; i < source.Width * 2; i += 2)
+            {
+                dst[i] = table[src[i]];
+                dst[i + 1] = src[i + 1];
+            }
         }
 
-        return result;
+        return KeepMetadata(source, result);
     }
 
     /// <summary>
-    /// Converts, in place, an <c>Rgb24</c> or <c>Rgba32</c> image whose color channels all hold the same gray value
-    /// (gray samples expanded to RGB, e.g. for an alpha channel) through this gray transform; alpha is untouched.
-    /// For callers that own a freshly decoded image.
+    /// Converts, in place, an <c>Rgb24</c> or <c>Rgba32</c> image (or, at 16 bits, <c>Rgb48</c>/<c>Rgba64</c>) whose color
+    /// channels all hold the same gray value (gray samples expanded to RGB, e.g. for an alpha channel) through this gray
+    /// transform; alpha is untouched. For callers that own a freshly decoded image.
     /// </summary>
-    public void ApplyGrayToExpandedRgbInPlace(RasterImage image)
+    public void ApplyGrayToExpandedRgbInPlace(RasterImage image, IccCurve? exactGrayCurve = null)
     {
-        if (!IsGray || image.Format is not (PixelFormat.Rgb24 or PixelFormat.Rgba32))
+        if (!IsGray || image.Format is not (PixelFormat.Rgb24 or PixelFormat.Rgba32 or PixelFormat.Rgb48 or PixelFormat.Rgba64))
         {
             throw new InvalidOperationException("Only a gray transform applies to gray samples expanded to RGB.");
+        }
+
+        if (image.Format.Is16Bit())
+        {
+            ApplyGrayToExpandedRgb16InPlace(image, exactGrayCurve);
+            return;
         }
 
         byte[] table = GrayTable();
@@ -167,6 +236,58 @@ internal sealed class IccTransform
                 row[i] = table[row[i]];
                 row[i + 1] = table[row[i + 1]];
                 row[i + 2] = table[row[i + 2]];
+            }
+        }
+    }
+
+    /// <summary>
+    /// The 16-bit variant of <see cref="ApplyGrayToExpandedRgbInPlace"/> for <c>Rgb48</c>/<c>Rgba64</c>: each gray sample
+    /// goes directly through the profile's gray curve (when provided) and the sRGB encoding at full precision; 16-bit
+    /// alpha is untouched.
+    /// </summary>
+    private void ApplyGrayToExpandedRgb16InPlace(RasterImage image, IccCurve? exactGrayCurve)
+    {
+        int bpp = image.Format.GetBytesPerPixel();
+        ushort[] table = new ushort[65536];
+        for (int v = 0; v < table.Length; v++)
+        {
+            table[v] = Gray16ToSrgb16((ushort)v, exactGrayCurve);
+        }
+
+        for (int y = 0; y < image.Height; y++)
+        {
+            Span<byte> row = image.GetRowSpan(y);
+            for (int x = 0, i = 0; x < image.Width; x++, i += bpp)
+            {
+                for (int c = i; c < i + 6; c += 2)
+                {
+                    Span<byte> sample = row.Slice(c, 2);
+                    BinaryPrimitives.WriteUInt16LittleEndian(sample, table[BinaryPrimitives.ReadUInt16LittleEndian(sample)]);
+                }
+            }
+        }
+    }
+
+    /// <summary>One 16-bit gray sample through this gray transform to a 16-bit sRGB value, at full precision.</summary>
+    private ushort Gray16ToSrgb16(ushort value, IccCurve? exactGrayCurve)
+    {
+        double input = value / 65535.0;
+        double raw = exactGrayCurve is not null ? exactGrayCurve.Evaluate(input) : Evaluate(_samples[0], input);
+        double v = Encode(GrayToLuminance(raw));
+        return (ushort)((v * 65535.0) + 0.5);
+    }
+
+    /// <summary>Copies the 16-bit alpha samples of an <c>Rgba64</c> image into another of the same size, bit-exactly.</summary>
+    private static void CopyAlpha64(RasterImage source, RasterImage destination)
+    {
+        for (int y = 0; y < source.Height; y++)
+        {
+            ReadOnlySpan<byte> src = source.GetReadOnlyRowSpan(y);
+            Span<byte> dst = destination.GetRowSpan(y);
+            for (int i = 6; i < source.Width * 8; i += 8)
+            {
+                dst[i] = src[i];
+                dst[i + 1] = src[i + 1];
             }
         }
     }
@@ -204,6 +325,36 @@ internal sealed class IccTransform
         return (samples[i] * (1 - fraction)) + (samples[i + 1] * fraction);
     }
 
+    /// <summary>
+    /// Converts an <c>Rgb24</c> or <c>Rgba32</c> image into <paramref name="result"/> with bands of rows in parallel, by
+    /// <see cref="ConvertRgbRowsSimd"/> when <paramref name="simd"/> and by <see cref="ConvertRgbRows"/> otherwise. Both
+    /// give the same bytes.
+    /// </summary>
+    internal void ConvertLargeRgb(RasterImage source, RasterImage result, bool simd)
+    {
+        Vector256<double>[]? products = simd ? BuildProducts() : null;
+        ParallelRows.ForRange(source.Width, source.Height, (startY, endY) =>
+        {
+            if (products is not null)
+            {
+                ConvertRgbRowsSimd(source, result, startY, endY, products, EncodeLut);
+            }
+            else
+            {
+                ConvertRgbRows(source, result, startY, endY);
+            }
+        });
+    }
+
+    private void ConvertRgbRows(RasterImage source, RasterImage result, int startY, int endY)
+    {
+        int bpp = source.Format == PixelFormat.Rgba32 ? 4 : 3;
+        for (int y = startY; y < endY; y++)
+        {
+            ConvertRgbRow(source.GetReadOnlyRowSpan(y), result.GetRowSpan(y), source.Width, bpp);
+        }
+    }
+
     private void ConvertRgbRow(ReadOnlySpan<byte> src, Span<byte> dst, int width, int bpp)
     {
         float[] lr = _luts[0], lg = _luts[1], lb = _luts[2];
@@ -219,6 +370,65 @@ internal sealed class IccTransform
             if (bpp == 4)
             {
                 dst[i + 3] = src[i + 3];
+            }
+        }
+    }
+
+    /// <summary>
+    /// What each sample value of each channel adds to a pixel's linear sRGB (R, G, B, 0): its curve value times its
+    /// column of the matrix. The 256 vectors of red come first, then those of green and blue.
+    /// </summary>
+    private Vector256<double>[] BuildProducts()
+    {
+        var products = new Vector256<double>[3 * 256];
+        for (int channel = 0; channel < 3; channel++)
+        {
+            Vector256<double> column = Vector256.Create(_matrix[channel], _matrix[channel + 3], _matrix[channel + 6], 0);
+            float[] lut = _luts[channel];
+            for (int value = 0; value < lut.Length; value++)
+            {
+                products[(channel * 256) + value] = column * Vector256.Create((double)lut[value]);
+            }
+        }
+
+        return products;
+    }
+
+    /// <summary>
+    /// <see cref="ConvertRgbRows"/> with the three channels of a pixel computed together: the same products, added in the
+    /// same order, so the result is identical. Compiled fully optimized from the first call, because a process may
+    /// convert just one large photo.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void ConvertRgbRowsSimd(
+        RasterImage source, RasterImage result, int startY, int endY, Vector256<double>[] products, byte[] encodeLut)
+    {
+        int bpp = source.Format == PixelFormat.Rgba32 ? 4 : 3;
+        ReadOnlySpan<Vector256<double>> red = products.AsSpan(0, 256);
+        ReadOnlySpan<Vector256<double>> green = products.AsSpan(256, 256);
+        ReadOnlySpan<Vector256<double>> blue = products.AsSpan(512, 256);
+        Vector256<double> scale = Vector256.Create((double)(EncodeLutSize - 1));
+        Vector256<double> half = Vector256.Create(0.5);
+
+        // 2^52: added to a smaller non-negative integer, it leaves that integer in the low bits of the double.
+        Vector256<double> toInteger = Vector256.Create(4503599627370496.0);
+        for (int y = startY; y < endY; y++)
+        {
+            ReadOnlySpan<byte> src = source.GetReadOnlyRowSpan(y);
+            Span<byte> dst = result.GetRowSpan(y);
+            for (int i = 0; i + bpp <= src.Length; i += bpp)
+            {
+                Vector256<double> linear = red[src[i]] + green[src[i + 1]] + blue[src[i + 2]];
+                linear &= Vector256.GreaterThan(linear, Vector256<double>.Zero); // negative and NaN → 0
+                linear = Vector256.Min(linear, Vector256<double>.One);
+                Vector256<ulong> index = (Vector256.Floor((linear * scale) + half) + toInteger).AsUInt64();
+                dst[i] = encodeLut[(ushort)index.GetElement(0)];
+                dst[i + 1] = encodeLut[(ushort)index.GetElement(1)];
+                dst[i + 2] = encodeLut[(ushort)index.GetElement(2)];
+                if (bpp == 4)
+                {
+                    dst[i + 3] = src[i + 3];
+                }
             }
         }
     }
@@ -241,7 +451,7 @@ internal sealed class IccTransform
     {
         if (double.IsNaN(linear) || linear <= 0)
         {
-            return 0; // also NaN
+            return 0;
         }
 
         return linear >= 1 ? (byte)255 : EncodeLut[(int)((linear * (EncodeLutSize - 1)) + 0.5)];
@@ -260,7 +470,7 @@ internal sealed class IccTransform
             return 1;
         }
 
-        return linear <= 0.0031308 ? 12.92 * linear : (1.055 * Math.Pow(linear, 1 / 2.4)) - 0.055;
+        return ColorSpaceConverter.LinearToSrgb(linear);
     }
 
     private static byte[] BuildEncodeLut()
@@ -286,7 +496,7 @@ internal static class Matrix3
         0.0389, -0.0685, 1.0296,
     ];
 
-    private static readonly double[] BradfordConeInverse = Invert(BradfordCone)!;
+    private static readonly double[] BradfordConeInverse = ColorSpaceConverter.Invert3x3(BradfordCone)!;
 
     /// <summary>The Bradford chromatic adaptation matrix mapping XYZ under <paramref name="source"/> white to <paramref name="target"/> white.</summary>
     public static double[] Bradford(IccXyz source, IccXyz target)
@@ -317,27 +527,6 @@ internal static class Matrix3
         (m[3] * x) + (m[4] * y) + (m[5] * z),
         (m[6] * x) + (m[7] * y) + (m[8] * z),
     ];
-
-    /// <summary>The inverse matrix, or null when the matrix is singular.</summary>
-    public static double[]? Invert(double[] m)
-    {
-        double c00 = (m[4] * m[8]) - (m[5] * m[7]);
-        double c01 = (m[5] * m[6]) - (m[3] * m[8]);
-        double c02 = (m[3] * m[7]) - (m[4] * m[6]);
-        double det = (m[0] * c00) + (m[1] * c01) + (m[2] * c02);
-        if (Math.Abs(det) < 1e-12 || !double.IsFinite(det))
-        {
-            return null;
-        }
-
-        double inv = 1 / det;
-        return
-        [
-            c00 * inv, ((m[2] * m[7]) - (m[1] * m[8])) * inv, ((m[1] * m[5]) - (m[2] * m[4])) * inv,
-            c01 * inv, ((m[0] * m[8]) - (m[2] * m[6])) * inv, ((m[2] * m[3]) - (m[0] * m[5])) * inv,
-            c02 * inv, ((m[1] * m[6]) - (m[0] * m[7])) * inv, ((m[0] * m[4]) - (m[1] * m[3])) * inv,
-        ];
-    }
 
     public static bool IsFinite(double[] m) => Array.TrueForAll(m, double.IsFinite);
 }

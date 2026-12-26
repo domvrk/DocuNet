@@ -80,96 +80,118 @@ internal static class TestHelpers
     /// for the given <paramref name="earlyChange"/>. Starts with a clear-table code, ends with end-of-data, and
     /// optionally emits an extra clear-table code in front of byte <paramref name="clearBefore"/>.
     /// </summary>
-    public static byte[] LzwEncode(byte[] data, int earlyChange, int clearBefore = -1)
+    public static byte[] LzwEncode(byte[] data, int earlyChange, int clearBefore = -1) =>
+        DocuNet.Imaging.Tests.LzwTestEncoder.Encode(data, earlyChange, clearBefore);
+
+    /// <summary>IEEE 802.3 CRC-32 (polynomial 0xEDB88320), for synthetic PNG chunks in PDF tests.</summary>
+    public static uint Crc32(ReadOnlySpan<byte> data)
     {
-        var output = new List<byte>();
-        long bitBuffer = 0;
-        int bitCount = 0;
-        var table = new Dictionary<(int Prefix, byte Suffix), int>();
-        int codesSinceClear = 0;
-
-        void Emit(int code)
+        uint crc = 0xFFFFFFFF;
+        foreach (byte b in data)
         {
-            // The decoder reads the n-th code after a clear with the smallest width w where 257 + n + early < 2^w.
-            int width = 9;
-            while (width < 12 && 257 + codesSinceClear + earlyChange >= 1 << width)
+            crc ^= b;
+            for (int k = 0; k < 8; k++)
             {
-                width++;
-            }
-
-            bitBuffer = (bitBuffer << width) | (uint)code;
-            bitCount += width;
-            while (bitCount >= 8)
-            {
-                output.Add((byte)(bitBuffer >> (bitCount - 8)));
-                bitCount -= 8;
+                crc = (crc & 1) != 0 ? 0xEDB88320 ^ (crc >> 1) : crc >> 1;
             }
         }
 
-        Emit(256);
-        int current = -1;
-        for (int i = 0; i < data.Length; i++)
-        {
-            if (i == clearBefore && current >= 0)
-            {
-                Emit(current);
-                codesSinceClear++;
-                Emit(256);
-                table.Clear();
-                codesSinceClear = 0;
-                current = -1;
-            }
-
-            byte b = data[i];
-            if (current < 0)
-            {
-                current = b;
-            }
-            else if (table.TryGetValue((current, b), out int code))
-            {
-                current = code;
-            }
-            else
-            {
-                Emit(current);
-                codesSinceClear++;
-                if (258 + table.Count < 4096)
-                {
-                    table[(current, b)] = 258 + table.Count;
-                }
-
-                current = b;
-            }
-        }
-
-        if (current >= 0)
-        {
-            Emit(current);
-            codesSinceClear++;
-        }
-
-        Emit(257);
-        if (bitCount > 0)
-        {
-            output.Add((byte)(bitBuffer << (8 - bitCount)));
-        }
-
-        return [.. output];
+        return ~crc;
     }
 
-    private static string FindPdfDirectory()
+    /// <summary>
+    /// Mutates a byte buffer by truncating, flipping 1..8 bytes, deleting a slice up to 64 bytes, or inserting random
+    /// bytes (and, when <paramref name="extraInsertions"/> is supplied, domain-specific byte sequences).
+    /// </summary>
+    public static byte[] MutateBytes(byte[] source, Random rng, byte[][]? extraInsertions = null)
+    {
+        int strategy = rng.Next(extraInsertions is null ? 4 : 5);
+        switch (strategy)
+        {
+            case 0:
+            {
+                if (extraInsertions is null)
+                {
+                    return source.Length == 0 ? source : source[..rng.Next(source.Length)];
+                }
+
+                return source[..rng.Next(source.Length + 1)];
+            }
+            case 1:
+            {
+                byte[] copy = [.. source];
+                int flips = rng.Next(1, 9);
+                for (int i = 0; i < flips && copy.Length > 0; i++)
+                {
+                    copy[rng.Next(copy.Length)] = (byte)rng.Next(256);
+                }
+
+                return copy;
+            }
+
+            case 2:
+            {
+                if (source.Length == 0)
+                {
+                    return source;
+                }
+
+                int start = rng.Next(source.Length);
+                int removeLength = rng.Next(1, Math.Min(64, source.Length - start) + 1);
+                return [.. source.AsSpan(0, start), .. source.AsSpan(start + removeLength)];
+            }
+
+            default:
+            {
+                int at = rng.Next(source.Length + 1);
+                byte[] insert;
+                if (extraInsertions is not null && rng.Next(3) != 0)
+                {
+                    insert = extraInsertions[rng.Next(extraInsertions.Length)];
+                }
+                else
+                {
+                    insert = new byte[rng.Next(1, 32)];
+                    rng.NextBytes(insert);
+                }
+
+                return [.. source.AsSpan(0, at), .. insert, .. source.AsSpan(at)];
+            }
+        }
+    }
+
+    /// <summary>Builds a synthetic PDF containing a <paramref name="chainLength"/>-object acyclic chain of indirect <c>/Length</c> references.</summary>
+    public static byte[] BuildIndirectLengthChainPdf(int chainLength = 3000)
+    {
+        var pdf = new PdfTestBuilder();
+        pdf.Object(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        pdf.Object(2, "<< /Type /Pages /Kids [] /Count 0 >>");
+        for (int n = 3; n < 3 + chainLength; n++)
+        {
+            pdf.RawStream(n, $"<< /Length {n + 1} 0 R >>", Latin1("data"));
+        }
+
+        pdf.Object(3 + chainLength, "4");
+        pdf.XrefTable(4 + chainLength, "/Root 1 0 R");
+        return pdf.ToArray();
+    }
+
+    /// <summary>Locates <c>test-data/<paramref name="subDirectory"/></c> by walking up from <see cref="AppContext.BaseDirectory"/>.</summary>
+    public static string FindTestDataDirectory(string subDirectory)
     {
         for (DirectoryInfo? dir = new(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
         {
-            string candidate = Path.Combine(dir.FullName, "test-data", "pdfs");
+            string candidate = Path.Combine(dir.FullName, "test-data", subDirectory);
             if (Directory.Exists(candidate))
             {
                 return candidate;
             }
         }
 
-        throw new DirectoryNotFoundException("Could not locate test-data/pdfs above " + AppContext.BaseDirectory);
+        throw new DirectoryNotFoundException($"Could not locate test-data/{subDirectory} above {AppContext.BaseDirectory}");
     }
+
+    private static string FindPdfDirectory() => FindTestDataDirectory("pdfs");
 }
 
 /// <summary>Builds small synthetic PDFs with correct byte offsets, for xref edge-case tests.</summary>

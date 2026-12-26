@@ -23,7 +23,7 @@
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageIcon>icon.png</PackageIcon>
-    <PackageTags>pdf;html;tiff;png;jpeg;bmp;ccitt;image;codec;render;convert;merge;aot;trimming</PackageTags>
+    <PackageTags>pdf;html;tiff;png;jpeg;bmp;gif;webp;ccitt;image;codec;render;convert;merge;aot;trimming</PackageTags>
     <RepositoryType>git</RepositoryType>
     <RepositoryUrl>https://github.com/domvrk/DocuNet</RepositoryUrl>
     <PackageProjectUrl>https://github.com/domvrk/DocuNet</PackageProjectUrl>
