@@ -1,4 +1,3 @@
-using System.Globalization;
 using DocuNet.Imaging;
 using DocuNet.Pdf.Objects;
 using DocuNet.Pdf.Parsing;
@@ -236,7 +235,7 @@ public static class PdfMerger
             }
 
             pages += documentPages.Count;
-            if (IsValidVersion(document.Version) && IsNewerVersion(document.Version, version))
+            if (IsValidVersion(document.Version) && PdfDocument.IsNewerVersion(document.Version, version))
             {
                 version = document.Version;
             }
@@ -318,7 +317,7 @@ public static class PdfMerger
                     throw PageLimitExceeded(options);
                 }
 
-                if (pages.Count > 0 && IsValidVersion(document.Version) && IsNewerVersion(document.Version, version))
+                if (pages.Count > 0 && IsValidVersion(document.Version) && PdfDocument.IsNewerVersion(document.Version, version))
                 {
                     version = document.Version;
                 }
@@ -372,7 +371,7 @@ public static class PdfMerger
                 new("Type", new PdfName("Catalog")),
                 new("Pages", pagesRoot),
             };
-            if (IsNewerVersion(version, headerVersion))
+            if (PdfDocument.IsNewerVersion(version, headerVersion))
             {
                 catalog.Add(new("Version", new PdfName(version)));
             }
@@ -384,7 +383,8 @@ public static class PdfMerger
 
             PdfIndirectReference catalogReference = writer.Allocate();
             await io.WriteAsync(writer, catalogReference, new PdfDictionary(catalog)).ConfigureAwait(false);
-            PdfDictionary? info = BuildInfo(options);
+            PdfDictionary? info = PdfDocumentBuilder.BuildInfo(
+                options.Title, options.Author, options.Subject, options.Creator, options.Producer, options.CreationDate);
             PdfIndirectReference? infoReference = null;
             if (info is not null)
             {
@@ -396,41 +396,12 @@ public static class PdfMerger
         }
     }
 
-    private static PdfDictionary? BuildInfo(PdfMergeOptions options)
-    {
-        var entries = new List<KeyValuePair<string, PdfObject>>();
-        AddText(entries, "Title", options.Title);
-        AddText(entries, "Author", options.Author);
-        AddText(entries, "Subject", options.Subject);
-        AddText(entries, "Creator", options.Creator);
-        AddText(entries, "Producer", options.Producer);
-        if (options.CreationDate is { } date)
-        {
-            entries.Add(new("CreationDate", new PdfString(System.Text.Encoding.ASCII.GetBytes(PdfDocumentBuilder.FormatDate(date)))));
-        }
-
-        return entries.Count == 0 ? null : new PdfDictionary(entries);
-    }
-
-    private static void AddText(List<KeyValuePair<string, PdfObject>> entries, string key, string? value)
-    {
-        if (!string.IsNullOrEmpty(value))
-        {
-            entries.Add(new(key, PdfDocumentBuilder.TextString(value)));
-        }
-    }
-
     private static ImageCodecException PageLimitExceeded(PdfMergeOptions options) =>
         ImageCodecException.LimitExceeded($"PDF merge: the inputs have more than the {options.MaxPages} page limit");
 
     /// <summary>True for a well-formed PDF version: <c>1.0</c> to <c>1.7</c>, or <c>2.0</c>.</summary>
     internal static bool IsValidVersion(string version) =>
         version is ['1', '.', >= '0' and <= '7'] or "2.0";
-
-    private static bool IsNewerVersion(string candidate, string current) =>
-        double.TryParse(candidate, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out double a)
-        && double.TryParse(current, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out double b)
-        && a > b;
 
     /// <summary>An input: a stream to open (and dispose) or a caller-owned document.</summary>
     private readonly record struct InputSource(Stream? Stream, PdfDocument? Document)

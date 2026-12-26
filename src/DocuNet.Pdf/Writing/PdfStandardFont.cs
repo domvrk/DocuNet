@@ -73,8 +73,8 @@ public static class PdfStandardFontMetrics
     /// <summary>The replacement for characters a font cannot encode.</summary>
     private const byte Replacement = (byte)'?';
 
-    /// <summary>Unicode values of WinAnsiEncoding codes <c>0x80</c>–<c>0x9F</c>; <c>'\0'</c> marks the five unused codes.</summary>
-    private static readonly char[] WinAnsiHigh =
+    /// <summary>Unicode values of WinAnsiEncoding / Windows-1252 codes <c>0x80</c>–<c>0x9F</c>; <c>'\0'</c> marks the five unused codes.</summary>
+    internal static ReadOnlySpan<char> WinAnsiHigh =>
     [
         '€', '\0', '‚', 'ƒ', '„', '…', '†', '‡',
         'ˆ', '‰', 'Š', '‹', 'Œ', '\0', 'Ž', '\0',

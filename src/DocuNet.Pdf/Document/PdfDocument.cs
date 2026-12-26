@@ -1231,7 +1231,7 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
         return index;
     }
 
-    private static bool IsNewerVersion(string candidate, string current) =>
+    internal static bool IsNewerVersion(string candidate, string current) =>
         double.TryParse(candidate, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out double a)
         && double.TryParse(current, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out double b)
         && a > b;

@@ -1,6 +1,7 @@
 using DocuNet.Pdf.Filters;
 using DocuNet.Pdf.Objects;
 using DocuNet.Pdf.Parsing;
+using DocuNet.Pdf.Writing;
 
 namespace DocuNet.Pdf.Rendering;
 
@@ -18,11 +19,6 @@ internal sealed class PdfFont
 {
     private const int MaxCMapBytes = 1 << 20;
     private const int MaxMappings = 65_536;
-
-    /// <summary>WinAnsiEncoding <c>0x80</c>–<c>0x9F</c> (Annex D), as Unicode.</summary>
-    private const string WinAnsiHigh =
-        "€�‚ƒ„…†‡ˆ‰Š‹Œ�Ž�" +
-        "�‘’“”•–—˜™š›œ�žŸ";
 
     /// <summary>ASCII stand-ins for Latin-1 letters <c>U+00C0</c>–<c>U+00FF</c> (accents dropped).</summary>
     private const string LatinBase = "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYPsaaaaaaaceeeeiiiidnooooo/ouuuuypy";
@@ -141,7 +137,13 @@ internal sealed class PdfFont
             return '�';
         }
 
-        return code is >= 0x80 and <= 0x9F ? WinAnsiHigh[code - 0x80] : (char)code;
+        if (code is >= 0x80 and <= 0x9F)
+        {
+            char c = PdfStandardFontMetrics.WinAnsiHigh[code - 0x80];
+            return c == '\0' ? '\uFFFD' : c;
+        }
+
+        return (char)code;
     }
 
     /// <summary>The character whose built-in glyph draws <paramref name="code"/> (an ASCII look-alike, or a box).</summary>

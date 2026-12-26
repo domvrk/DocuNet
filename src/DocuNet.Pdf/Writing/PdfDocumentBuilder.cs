@@ -784,15 +784,24 @@ public sealed class PdfDocumentBuilder
         return reference;
     }
 
-    private PdfDictionary? BuildInfo()
+    private PdfDictionary? BuildInfo() =>
+        BuildInfo(Title, Author, Subject, Creator, Producer, CreationDate);
+
+    internal static PdfDictionary? BuildInfo(
+        string? title,
+        string? author,
+        string? subject,
+        string? creator,
+        string? producer,
+        DateTimeOffset? creationDate)
     {
         var entries = new List<KeyValuePair<string, PdfObject>>();
-        AddText(entries, "Title", Title);
-        AddText(entries, "Author", Author);
-        AddText(entries, "Subject", Subject);
-        AddText(entries, "Creator", Creator);
-        AddText(entries, "Producer", Producer);
-        if (CreationDate is { } date)
+        AddText(entries, "Title", title);
+        AddText(entries, "Author", author);
+        AddText(entries, "Subject", subject);
+        AddText(entries, "Creator", creator);
+        AddText(entries, "Producer", producer);
+        if (creationDate is { } date)
         {
             entries.Add(new("CreationDate", new PdfString(Encoding.ASCII.GetBytes(FormatDate(date)))));
         }

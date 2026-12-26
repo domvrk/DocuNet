@@ -428,14 +428,8 @@ internal sealed class PdfColorSpace
         double r = (3.2406 * x) - (1.5372 * y) - (0.4986 * z);
         double g = (-0.9689 * x) + (1.8758 * y) + (0.0415 * z);
         double bl = (0.0557 * x) - (0.2040 * y) + (1.0570 * z);
-        return RgbColor.FromUnit(Gamma(r), Gamma(g), Gamma(bl));
+        return RgbColor.FromUnit(IccTransform.Encode(r), IccTransform.Encode(g), IccTransform.Encode(bl));
     }
 
     private static double LabInverse(double t) => t > 6.0 / 29 ? t * t * t : 3 * (6.0 / 29) * (6.0 / 29) * (t - (4.0 / 29));
-
-    private static double Gamma(double linear)
-    {
-        linear = Math.Clamp(linear, 0, 1);
-        return linear <= 0.0031308 ? 12.92 * linear : (1.055 * Math.Pow(linear, 1 / 2.4)) - 0.055;
-    }
 }
