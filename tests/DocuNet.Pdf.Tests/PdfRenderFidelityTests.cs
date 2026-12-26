@@ -518,6 +518,7 @@ public class PdfRenderFidelityTests
     }
 
     [Fact]
+    [Trait("Category", "Timing")] // GC- or scheduling-sensitive; filter with --filter "Category!=Timing" on noisy machines
     public void Drawing_A_Large_Image_Small_Many_Times_Is_Fast()
     {
         // 2,000 draws of 4 million samples each would read 8 billion samples without a reduced copy.

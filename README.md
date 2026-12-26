@@ -727,6 +727,15 @@ dotnet test DocuNet.slnx -c Release
 dotnet pack DocuNet.slnx -c Release
 ```
 
+To verify a change with a single build, run `tools/verify.ps1` (Windows PowerShell 5.1+ or `pwsh`). It builds the solution
+once and runs the three test projects in parallel with `--no-build`:
+
+```powershell
+./tools/verify.ps1 -SkipPerformance              # the same test selection as CI
+./tools/verify.ps1 -SkipPerformance -SkipTiming  # on a busy machine: also skip the wall-clock and GC-sensitive tests
+./tools/verify.ps1 -SkipPerformance -IncludeAot  # also publish and run the Native AOT smoke test
+```
+
 ## License
 
 Licensed under the [MIT License](https://github.com/domvrk/DocuNet/blob/main/LICENSE.md).

@@ -151,6 +151,7 @@ public class PdfSecurityRegressionTests
     // ---------------------------------------------------------------- H2: cross-reference rebuild
 
     [Theory]
+    [Trait("Category", "Timing")] // GC- or scheduling-sensitive; filter with --filter "Category!=Timing" on noisy machines
     [InlineData("1 0 obj(", false)]
     [InlineData("1 0 obj(", true)]
     [InlineData("1 0 obj%", false)]
@@ -285,6 +286,7 @@ public class PdfSecurityRegressionTests
     // ---------------------------------------------------------------- H3: object streams decoded once
 
     [Theory]
+    [Trait("Category", "Timing")] // GC- or scheduling-sensitive; filter with --filter "Category!=Timing" on noisy machines
     [InlineData(false)]
     [InlineData(true)]
     public void A_Broken_Object_Stream_Is_Decoded_Once(bool streaming)
@@ -331,6 +333,7 @@ public class PdfSecurityRegressionTests
     // ---------------------------------------------------------------- H4: color spaces and cancellation
 
     [Theory]
+    [Trait("Category", "Timing")] // GC- or scheduling-sensitive; filter with --filter "Category!=Timing" on noisy machines
     [InlineData("cs")]
     [InlineData("CS")]
     public void Repeated_Color_Space_Operators_Resolve_It_Once(string op)
@@ -419,6 +422,7 @@ public class PdfSecurityRegressionTests
     }
 
     [Fact]
+    [Trait("Category", "Timing")] // GC- or scheduling-sensitive; filter with --filter "Category!=Timing" on noisy machines
     public void Render_Stops_Promptly_When_Cancelled()
     {
         using var cancellation = new CancellationTokenSource();
@@ -432,6 +436,7 @@ public class PdfSecurityRegressionTests
     }
 
     [Theory]
+    [Trait("Category", "Timing")] // GC- or scheduling-sensitive; filter with --filter "Category!=Timing" on noisy machines
     [InlineData(DocumentFormat.Png)]
     [InlineData(DocumentFormat.Tiff)]
     public async Task ConvertAsync_Stops_Promptly_When_Cancelled(DocumentFormat target)
