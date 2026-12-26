@@ -154,6 +154,13 @@ internal sealed class CssCompound
 }
 
 /// <summary>
+/// The outcome of a walk over earlier siblings for a <c>~</c>: those from <see cref="First"/> back to, but not including,
+/// <see cref="Next"/> do not match, and finding that out takes <see cref="Steps"/> matching steps. <see cref="Next"/> is
+/// null when no siblings are left.
+/// </summary>
+internal readonly record struct SiblingWalk(HtmlElement? First, int Steps, HtmlElement? Next);
+
+/// <summary>
 /// A complex selector stored right to left: <see cref="Compounds"/>[0] is the subject and
 /// <see cref="Combinators"/>[i] relates compound i to compound i + 1 (to its left in the source).
 /// </summary>
@@ -164,6 +171,9 @@ internal sealed class CssSelector
 
     /// <summary>Bounds the backtracking work of one match so adversarial selectors cannot be exponential.</summary>
     private const int MatchBudget = 4096;
+
+    /// <summary>How many siblings a <c>~</c> tests before it looks up the last walk; short lists never need the lookup.</summary>
+    private const int NearSiblings = 16;
 
     public CssSelector(List<CssCompound> compounds, List<CssCombinator> combinators)
     {
@@ -216,15 +226,7 @@ internal sealed class CssSelector
             case CssCombinator.Adjacent:
                 return element.PreviousElementSibling is { } previous && MatchFrom(index + 1, previous, ref budget, cssBudget);
             case CssCombinator.Sibling:
-                for (HtmlElement? sibling = element.PreviousElementSibling; sibling is not null && budget > 0; sibling = sibling.PreviousElementSibling)
-                {
-                    if (MatchFrom(index + 1, sibling, ref budget, cssBudget))
-                    {
-                        return true;
-                    }
-                }
-
-                return false;
+                return MatchEarlierSibling(index, element, ref budget, cssBudget);
             default:
                 for (HtmlElement? ancestor = element.Parent; ancestor is not null && budget > 0; ancestor = ancestor.Parent)
                 {
@@ -236,6 +238,67 @@ internal sealed class CssSelector
 
                 return false;
         }
+    }
+
+    /// <summary>Whether some earlier sibling of <paramref name="element"/>, nearest first, matches from compound <paramref name="index"/> + 1 on.</summary>
+    private bool MatchEarlierSibling(int index, HtmlElement element, ref int budget, HtmlConversionBudget? cssBudget)
+    {
+        HtmlElement? sibling = element.PreviousElementSibling;
+        int tested = 0;
+        while (sibling is not null && budget > 0)
+        {
+            if (tested++ == NearSiblings && cssBudget is not null)
+            {
+                return MatchFarSibling(index, sibling, ref budget, cssBudget);
+            }
+
+            if (MatchFrom(index + 1, sibling, ref budget, cssBudget))
+            {
+                return true;
+            }
+
+            sibling = sibling.PreviousElementSibling;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Continues <see cref="MatchEarlierSibling"/> at <paramref name="first"/>. Once the walk meets the siblings that the
+    /// last such walk found not to match, it skips them: it takes the steps they cost from <paramref name="budget"/>, so
+    /// the result is that of the full walk, but only the steps really taken are charged to <paramref name="cssBudget"/>.
+    /// </summary>
+    private bool MatchFarSibling(int index, HtmlElement first, ref int budget, HtmlConversionBudget cssBudget)
+    {
+        cssBudget.SiblingWalks.TryGetValue((this, index), out SiblingWalk known);
+        HtmlElement? sibling = first;
+        int steps = 0;
+        bool matches = false;
+        while (sibling is not null && budget > 0)
+        {
+            if (ReferenceEquals(sibling, known.First))
+            {
+                steps += known.Steps;
+                budget -= known.Steps;
+                sibling = known.Next;
+                known = default;
+                continue;
+            }
+
+            int before = budget;
+            matches = MatchFrom(index + 1, sibling, ref budget, cssBudget);
+            if (matches || budget <= 0)
+            {
+                break; // Without budget left the test may have been cut short, so it does not show that the sibling fails.
+            }
+
+            steps += before - budget;
+            sibling = sibling.PreviousElementSibling;
+        }
+
+        // No match has more than MatchBudget steps to spend, so a larger count need not be kept.
+        cssBudget.SiblingWalks[(this, index)] = new SiblingWalk(first, Math.Min(steps, MatchBudget), sibling);
+        return matches;
     }
 
     /// <summary>Parses a comma-separated selector list; null if any selector is invalid or unsupported (the rule is dropped, as in CSS).</summary>
