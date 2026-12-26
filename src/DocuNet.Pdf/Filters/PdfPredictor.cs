@@ -1,5 +1,6 @@
 using System.Runtime.Intrinsics;
 using DocuNet.Imaging.Internal;
+using DocuNet.Imaging.Png;
 using DocuNet.Pdf.Objects;
 
 namespace DocuNet.Pdf.Filters;
@@ -217,7 +218,7 @@ internal static class PdfPredictor
         }
     }
 
-    /// <summary>Reverses PNG Paeth: the prediction is the left, above or upper-left byte (see <see cref="Paeth"/>).</summary>
+    /// <summary>Reverses PNG Paeth: the prediction is the left, above or upper-left byte (see <see cref="PngDecoder.Paeth"/>).</summary>
     private static void UndoPaeth(Span<byte> row, ReadOnlySpan<byte> previous, int bytesPerPixel)
     {
         // For the first pixel left and upper-left are zero, for which Paeth always selects the byte above.
@@ -228,7 +229,7 @@ internal static class PdfPredictor
 
         for (int i = bytesPerPixel; i < row.Length; i++)
         {
-            row[i] += (byte)Paeth(row[i - bytesPerPixel], previous[i], previous[i - bytesPerPixel]);
+            row[i] += (byte)PngDecoder.Paeth(row[i - bytesPerPixel], previous[i], previous[i - bytesPerPixel]);
         }
     }
 
@@ -320,21 +321,5 @@ internal static class PdfPredictor
         return decodeParms.TryGetInt(key, out int value)
             ? value
             : throw new PdfFilterException($"Predictor: /{key} is not an integer");
-    }
-
-    /// <summary>The PNG Paeth predictor: whichever of left/up/upper-left is closest to <c>left + up − upLeft</c>.</summary>
-    private static int Paeth(int left, int up, int upLeft)
-    {
-        int estimate = left + up - upLeft;
-        int distanceLeft = Math.Abs(estimate - left);
-        int distanceUp = Math.Abs(estimate - up);
-        int distanceUpLeft = Math.Abs(estimate - upLeft);
-
-        if (distanceLeft <= distanceUp && distanceLeft <= distanceUpLeft)
-        {
-            return left;
-        }
-
-        return distanceUp <= distanceUpLeft ? up : upLeft;
     }
 }

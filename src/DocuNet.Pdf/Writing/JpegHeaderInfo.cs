@@ -84,8 +84,15 @@ internal readonly record struct JpegHeaderInfo(
 
             switch (marker)
             {
-                case 0xE0 when segment.Length >= 12 && segment.StartsWith("JFIF\0"u8):
-                    ReadJfifDensity(segment, ref dpiX, ref dpiY);
+                case 0xE0:
+                    double jfifDpiX = 0;
+                    double jfifDpiY = 0;
+                    if (JpegDecoder.ReadJfif(segment, ref jfifDpiX, ref jfifDpiY))
+                    {
+                        dpiX = jfifDpiX;
+                        dpiY = jfifDpiY;
+                    }
+
                     break;
                 case 0xE1 when !sawExif && JpegDecoder.TryGetExifPayload(segment, int.MaxValue, out ReadOnlySpan<byte> exif):
                     sawExif = true;
@@ -142,30 +149,8 @@ internal readonly record struct JpegHeaderInfo(
 
     private static Frame ReadFrame(ReadOnlySpan<byte> segment, bool progressive)
     {
-        if (segment.Length < 6)
-        {
-            throw new ImageCodecException("JPEG: truncated frame header");
-        }
-
-        int precision = segment[0];
-        int height = BinaryPrimitives.ReadUInt16BigEndian(segment[1..]);
-        int width = BinaryPrimitives.ReadUInt16BigEndian(segment[3..]);
-        int components = segment[5];
-
-        if (precision != 8)
-        {
-            throw new ImageCodecException($"JPEG: {precision}-bit samples cannot be embedded with /DCTDecode (8-bit only)");
-        }
-
-        if (width == 0 || height == 0)
-        {
-            throw new ImageCodecException($"JPEG: invalid frame size {width}x{height}");
-        }
-
-        if (components is not (1 or 3 or 4))
-        {
-            throw new ImageCodecException($"JPEG: unsupported component count {components} (1, 3 or 4 supported)");
-        }
+        // The decoder's own checks, so nothing is embedded that cannot be extracted again.
+        (int width, int height, int components) = JpegDecoder.ValidateFrameHeader(segment);
 
         // Width, height and components are read from the file: a tiny one can claim 65535 x 65535 pixels. The default
         // decode limits are not applied, because large photos exceed them and can be read back with higher ones; what
@@ -175,31 +160,6 @@ internal readonly record struct JpegHeaderInfo(
         {
             throw ImageCodecException.PixelLimitExceeded(
                 $"JPEG: a {width}x{height} image with {components} component(s) needs {decodedBytes} bytes, more than can be decoded");
-        }
-
-        if (segment.Length < 6 + (3 * components))
-        {
-            throw new ImageCodecException("JPEG: truncated frame header");
-        }
-
-        // The same per-component checks as the decoder, so nothing is embedded that cannot be extracted again.
-        for (int i = 0; i < components; i++)
-        {
-            ReadOnlySpan<byte> c = segment.Slice(6 + (i * 3), 3);
-            int h = c[1] >> 4;
-            int v = c[1] & 15;
-            if (h is < 1 or > 4 || v is < 1 or > 4 || c[2] > 3)
-            {
-                throw new ImageCodecException("JPEG: invalid component sampling factors or quantization table id");
-            }
-
-            for (int j = 0; j < i; j++)
-            {
-                if (segment[6 + (j * 3)] == c[0])
-                {
-                    throw new ImageCodecException("JPEG: duplicate component id");
-                }
-            }
         }
 
         return new Frame(width, height, components, progressive);
@@ -285,30 +245,6 @@ internal readonly record struct JpegHeaderInfo(
         }
 
         return false;
-    }
-
-    private static void ReadJfifDensity(ReadOnlySpan<byte> segment, ref double? dpiX, ref double? dpiY)
-    {
-        byte units = segment[7];
-        int x = BinaryPrimitives.ReadUInt16BigEndian(segment[8..]);
-        int y = BinaryPrimitives.ReadUInt16BigEndian(segment[10..]);
-        if (x == 0 || y == 0)
-        {
-            return;
-        }
-
-        double scale = units switch
-        {
-            1 => 1.0,  // dots per inch
-            2 => 2.54, // dots per centimetre
-            _ => 0.0,  // aspect ratio only
-        };
-
-        if (scale > 0)
-        {
-            dpiX = x * scale;
-            dpiY = y * scale;
-        }
     }
 
     private readonly record struct Frame(int Width, int Height, int Components, bool Progressive);
