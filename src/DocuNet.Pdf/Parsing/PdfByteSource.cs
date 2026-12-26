@@ -395,9 +395,16 @@ internal sealed class PdfStreamBackend : IDisposable
     };
 
     private readonly Lock _sync = new();
-    private readonly WindowedByteSource _source;
+    private WindowedByteSource _source; // replaced by TakeOver only
 
-    private PdfStreamBackend(WindowedByteSource source) => _source = source;
+    private PdfStreamBackend(WindowedByteSource source, bool isSparse = false)
+    {
+        _source = source;
+        IsSparse = isSparse;
+    }
+
+    /// <summary>True while reading from a <see cref="DocuNet.Imaging.Internal.SparseReadStream"/>.</summary>
+    internal bool IsSparse { get; private set; }
 
     /// <summary>The length of the PDF in bytes.</summary>
     public long Length => _source.Length;
@@ -438,7 +445,9 @@ internal sealed class PdfStreamBackend : IDisposable
         ArgumentNullException.ThrowIfNull(input);
         ArgumentOutOfRangeException.ThrowIfNegative(maxBytes);
         maxBytes = Math.Min(maxBytes, Array.MaxLength);
-        return new PdfStreamBackend(WindowedByteSource.Open(input, maxBytes, Profile, TestTempFileCreated.Value));
+        return new PdfStreamBackend(
+            WindowedByteSource.Open(input, maxBytes, Profile, TestTempFileCreated.Value),
+            input is DocuNet.Imaging.Internal.SparseReadStream);
     }
 
     /// <summary>
@@ -458,6 +467,28 @@ internal sealed class PdfStreamBackend : IDisposable
             .OpenAsync(input, maxBytes, Profile, cancellationToken, TestTempFileCreated.Value)
             .ConfigureAwait(false);
         return new PdfStreamBackend(source);
+    }
+
+    /// <summary>
+    /// Goes on reading from <paramref name="copy"/>, a copy of the same bytes, whose source this backend owns from now on:
+    /// <paramref name="copy"/> itself must not be used or disposed any more. Positions, and views of this backend, stay valid.
+    /// </summary>
+    /// <exception cref="ArgumentException">The copy has another length.</exception>
+    /// <exception cref="ObjectDisposedException">This backend is closed.</exception>
+    public void TakeOver(PdfStreamBackend copy)
+    {
+        lock (_sync)
+        {
+            ObjectDisposedException.ThrowIf(_source.IsDisposed, this);
+            if (copy.Length != Length)
+            {
+                throw new ArgumentException("The copy has another length.", nameof(copy));
+            }
+
+            _source.Dispose();
+            _source = copy._source;
+            IsSparse = copy.IsSparse;
+        }
     }
 
     /// <summary>

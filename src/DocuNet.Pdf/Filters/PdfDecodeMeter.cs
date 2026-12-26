@@ -22,6 +22,9 @@ internal sealed class PdfDecodeMeter(long limit, CancellationToken cancellationT
     /// <summary>True once data with a wrong or missing checksum was accepted (see <see cref="PdfFilterContext.TolerateChecksum"/>).</summary>
     public bool ChecksumMismatchFound { get; set; }
 
+    /// <summary>Keeps the results of a caller's filters while a document that may have to be opened twice is opened, else null.</summary>
+    public PdfDecodeMemo? Memo { get; set; }
+
     /// <summary>Notes that data with a wrong or missing checksum was accepted.</summary>
     public void ReportChecksumMismatch() => ChecksumMismatchFound = true;
 

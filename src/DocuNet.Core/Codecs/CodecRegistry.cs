@@ -281,7 +281,7 @@ public sealed class CodecRegistry
     /// <remarks>
     /// The single-image formats read just the headers of any stream; a GIF is walked to its end to count the frames. TIFF and PDF need random access, so they read only a
     /// <see cref="MemoryStream"/> or <see cref="FileStream"/> in place and copy any other stream first, as described for
-    /// <see cref="DecodeAsync"/>; nothing is decoded from that copy, and it is deleted before this method returns. A
+    /// <see cref="DecodeAsync"/> (unless the start and the end of a large seekable one are enough); nothing is decoded from that copy, and it is deleted before this method returns. A
     /// seekable stream is put back where it started (also on failure or cancellation).
     /// </remarks>
     /// <param name="input">The encoded input, read from its current position.</param>
