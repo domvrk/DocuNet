@@ -513,6 +513,75 @@ public sealed class HtmlCssTests
         Assert.InRange(work, options.MaxCssWork + 1, options.MaxCssWork + 10);
     }
 
+    [Fact]
+    public void StripComments_Respects_Escaped_Quotes_Inside_Strings()
+    {
+        string stripped = CssParser.StripComments("p { content: \"a\\\" /* keep */\"; } /* drop */");
+        Assert.Contains("/* keep */", stripped, StringComparison.Ordinal);
+        Assert.DoesNotContain("/* drop */", stripped, StringComparison.Ordinal);
+
+        string escapedBackslash = CssParser.StripComments("p { content: \"a\\\\\"; /* drop */ color: red; }");
+        Assert.DoesNotContain("/* drop */", escapedBackslash, StringComparison.Ordinal);
+        Assert.Contains("color: red;", escapedBackslash, StringComparison.Ordinal);
+
+        ComputedStyle style = StyleOf("<style>a { content: \"x\\\" /* keep */\"; } #t { color: #ff0000; }</style><p id=t>x</p>", "t");
+        Assert.Equal(new RgbaColor(255, 0, 0), style.Color);
+    }
+
+    [Fact]
+    public void Only_Child_Has_Single_Pseudo_Class_Specificity()
+    {
+        CssSelector onlyChild = Assert.Single(CssSelector.ParseList(":only-child")!);
+        CssSelector doubleOnlyChild = Assert.Single(CssSelector.ParseList(":only-child:only-child")!);
+        CssSelector singleClass = Assert.Single(CssSelector.ParseList(".foo")!);
+        CssSelector firstAndLast = Assert.Single(CssSelector.ParseList(":first-child:last-child")!);
+
+        Assert.Equal(singleClass.Specificity, onlyChild.Specificity);
+        Assert.Equal(firstAndLast.Specificity, doubleOnlyChild.Specificity);
+        Assert.True(firstAndLast.Specificity > onlyChild.Specificity);
+
+        // Same specificity: later .foo must beat earlier :only-child.
+        ComputedStyle winsByOrder = StyleOf(
+            "<style>:only-child { color: #ff0000 } .foo { color: #0000ff }</style><div><p id=t class=foo>x</p></div>",
+            "t");
+        Assert.Equal(new RgbaColor(0, 0, 255), winsByOrder.Color);
+
+        // Matching behavior: matches only when there are no element siblings.
+        ComputedStyle matched = StyleOf("<style>p:only-child { color: #ff0000 }</style><div><p id=t>x</p></div>", "t");
+        ComputedStyle notMatched = StyleOf("<style>p:only-child { color: #ff0000 }</style><div><p id=t>x</p><p>y</p></div>", "t");
+        Assert.Equal(new RgbaColor(255, 0, 0), matched.Color);
+        Assert.Equal(RgbaColor.Black, notMatched.Color);
+    }
+
+    [Fact]
+    public void Attribute_Selector_Allows_Brackets_And_Escaped_Quotes_Inside_Quoted_Value()
+    {
+        ComputedStyle style = StyleOf(
+            "<style>[name=\"items[0]\"] { color: #ff0000 } [data-x='a]b'] { font-weight: bold }</style>"
+            + "<p id=t name=\"items[0]\" data-x=\"a]b\">x</p>",
+            "t");
+        Assert.Equal(new RgbaColor(255, 0, 0), style.Color);
+        Assert.True(style.Bold);
+
+        ComputedStyle escapedMatch = StyleOf(
+            "<style>[data-q=\"a\\\"b]c\"] { color: #00ff00 }</style><p id=t data-q='a\"b]c'>x</p>",
+            "t");
+        Assert.Equal(new RgbaColor(0, 255, 0), escapedMatch.Color);
+    }
+
+    [Fact]
+    public void Root_Element_Rem_Lengths_Use_Its_Own_Computed_Font_Size()
+    {
+        HtmlDocument document = Parse("<style>html { font-size: 20pt; padding-top: 1rem; margin-left: 2rem; }</style><p>x</p>");
+        var options = new HtmlToPdfOptions();
+        var resolver = new StyleResolver(document, options, new HtmlConversionBudget(options));
+        ComputedStyle rootStyle = resolver.Compute(document.Root, resolver.RootParent);
+
+        Assert.Equal(20, rootStyle.FontSize, 6);
+        Assert.Equal(20, rootStyle.Padding.Top.Value, 6);
+        Assert.Equal(40, rootStyle.Margin.Left.Value, 6);
+    }
+
     /// <summary>Computes the style of the element <c>t</c>, which must exceed the CSS budget; returns the work charged by then.</summary>
     private static long ComputeUntilBudgetExceeded(string html, HtmlToPdfOptions options)
     {

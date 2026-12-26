@@ -92,7 +92,7 @@ internal sealed class HtmlImageLoader(HtmlToPdfOptions options, HtmlConversionBu
         // pixel limit means the image does not fit in what is left of the budget. The other limits (dimensions, pages,
         // input size) are never capped: violating one concerns that image only.
         long remaining = budget.RemainingImageBytes;
-        bool capped = remaining < limits.MaxPixelBufferBytes || remaining < limits.MaxTotalPixelBytes;
+        bool capped = remaining < limits.MaxPixelBufferBytes;
         ImageDecodeLimits decodeLimits = limits with
         {
             MaxPixelBufferBytes = Math.Max(1, Math.Min(limits.MaxPixelBufferBytes, remaining)),

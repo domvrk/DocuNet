@@ -363,11 +363,22 @@ internal static class CssParser
                 continue;
             }
 
-            if (quote != '\0' && c == quote)
+            if (quote != '\0')
             {
-                quote = '\0';
+                if (c == '\\' && i + 1 < css.Length)
+                {
+                    builder.Append(c);
+                    builder.Append(css[i + 1]);
+                    i += 2;
+                    continue;
+                }
+
+                if (c == quote)
+                {
+                    quote = '\0';
+                }
             }
-            else if (quote == '\0' && c is '"' or '\'')
+            else if (c is '"' or '\'')
             {
                 quote = c;
             }

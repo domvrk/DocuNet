@@ -162,6 +162,11 @@ internal sealed class StyleResolver
         // font-size first: em lengths of every other property depend on it; then color, which currentColor in
         // background-color and the border colors refers to.
         ApplyFirst(style, parent, FontSizeProperty);
+        if (element.Parent is null)
+        {
+            _rootFontSize = style.FontSize;
+        }
+
         ApplyFirst(style, parent, ColorProperty);
         for (int i = _entries.Count - 1; i >= 0; i--)
         {
@@ -175,11 +180,6 @@ internal sealed class StyleResolver
         // Text decorations propagate to descendants and cannot be removed by them.
         style.Underline |= parent.Underline;
         style.LineThrough |= parent.LineThrough;
-        if (element.Parent is null)
-        {
-            _rootFontSize = style.FontSize;
-        }
-
         return style;
     }
 
@@ -362,8 +362,7 @@ internal sealed class StyleResolver
 
                 return width is not null;
             case "style":
-                style.BorderVisible = style.BorderVisible.With(side, value is not (None or "hidden"));
-                return true;
+                return ApplyKeyword(value, ParseBorderStyle, visible => style.BorderVisible = style.BorderVisible.With(side, visible));
             case "color":
                 if (value == "currentcolor")
                 {
@@ -386,7 +385,14 @@ internal sealed class StyleResolver
         _ => null,
     };
 
-    private static double? ParseBorderWidth(ComputedStyle style, string value)
+    private static bool? ParseBorderStyle(string value) => value switch
+    {
+        None or "hidden" => false,
+        "dotted" or "dashed" or "solid" or "double" or "groove" or "ridge" or "inset" or "outset" => true,
+        _ => null,
+    };
+
+    private double? ParseBorderWidth(ComputedStyle style, string value)
     {
         switch (value)
         {
@@ -398,7 +404,7 @@ internal sealed class StyleResolver
                 return 3.75;
         }
 
-        return CssValues.TryParseLength(value, style.FontSize, style.FontSize, out CssLength length)
+        return CssValues.TryParseLength(value, style.FontSize, _rootFontSize, out CssLength length)
             && length.Kind == CssLengthKind.Points && length.Value >= 0
             ? length.Value
             : null;
@@ -632,6 +638,13 @@ internal sealed class StyleResolver
         if (tokens.Count is < 1 or > 2
             || !CssValues.TryParseLength(tokens[0], style.FontSize, _rootFontSize, out CssLength length)
             || length.Kind != CssLengthKind.Points || length.Value < 0)
+        {
+            return false;
+        }
+
+        if (tokens.Count == 2
+            && (!CssValues.TryParseLength(tokens[1], style.FontSize, _rootFontSize, out CssLength vertical)
+                || vertical.Kind != CssLengthKind.Points || vertical.Value < 0))
         {
             return false;
         }

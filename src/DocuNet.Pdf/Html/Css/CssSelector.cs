@@ -63,6 +63,8 @@ internal sealed class CssCompound
 
     public bool LastChild { get; set; }
 
+    public bool OnlyChild { get; set; }
+
     public bool Root { get; set; }
 
     public bool Link { get; set; }
@@ -72,14 +74,14 @@ internal sealed class CssCompound
     /// <summary>True when the compound was written with <c>*</c>.</summary>
     public bool Universal { get; set; }
 
-    public bool IsEmpty => !Universal && Tag is null && Ids.Count == 0 && Classes.Count == 0 && Attributes.Count == 0 && !FirstChild && !LastChild && !Root && !Link && !Empty;
+    public bool IsEmpty => !Universal && Tag is null && Ids.Count == 0 && Classes.Count == 0 && Attributes.Count == 0 && !FirstChild && !LastChild && !OnlyChild && !Root && !Link && !Empty;
+
+    public int PseudoCount { get; set; }
 
     public int Specificity =>
         (Math.Min(Ids.Count, 255) << 16)
         + (Math.Min(Classes.Count + Attributes.Count + PseudoCount, 255) << 8)
         + (Tag is null ? 0 : 1);
-
-    private int PseudoCount => (FirstChild ? 1 : 0) + (LastChild ? 1 : 0) + (Root ? 1 : 0) + (Link ? 1 : 0) + (Empty ? 1 : 0);
 
     /// <summary>
     /// Whether the compound matches <paramref name="element"/>. Class and attribute tests are charged to
@@ -127,12 +129,12 @@ internal sealed class CssCompound
 
     private bool MatchesPseudoClasses(HtmlElement element)
     {
-        if (FirstChild && (element.Parent is null || element.PreviousElementSibling is not null))
+        if ((FirstChild || OnlyChild) && (element.Parent is null || element.PreviousElementSibling is not null))
         {
             return false;
         }
 
-        if (LastChild && (element.Parent is null || element.NextElementSibling is not null))
+        if ((LastChild || OnlyChild) && (element.Parent is null || element.NextElementSibling is not null))
         {
             return false;
         }
@@ -452,31 +454,33 @@ internal sealed class CssSelector
             {
                 case "first-child":
                     compound.FirstChild = true;
-                    return true;
+                    break;
                 case "last-child":
                     compound.LastChild = true;
-                    return true;
+                    break;
                 case "only-child":
-                    compound.FirstChild = true;
-                    compound.LastChild = true;
-                    return true;
+                    compound.OnlyChild = true;
+                    break;
                 case "root":
                     compound.Root = true;
-                    return true;
+                    break;
                 case "link" or "any-link":
                     compound.Link = true;
-                    return true;
+                    break;
                 case "empty":
                     compound.Empty = true;
-                    return true;
+                    break;
                 default:
                     return false;
             }
+
+            compound.PseudoCount++;
+            return true;
         }
 
         private bool ReadAttribute(CssCompound compound)
         {
-            int close = text.IndexOf(']', _position);
+            int close = FindAttributeClose();
             if (close < 0)
             {
                 return false;
@@ -526,11 +530,72 @@ internal sealed class CssSelector
 
             if (value.Length >= 2 && (value[0] is '"' or '\'') && value[^1] == value[0])
             {
-                value = value[1..^1];
+                value = UnescapeQuotedValue(value[1..^1]);
             }
 
             compound.Attributes.Add(new CssAttributeSelector(name, op, value, ignoreCase));
             return name.Length > 0;
+        }
+
+        private static string UnescapeQuotedValue(string raw)
+        {
+            if (!raw.Contains('\\'))
+            {
+                return raw;
+            }
+
+            var sb = new System.Text.StringBuilder(raw.Length);
+            int i = 0;
+            while (i < raw.Length)
+            {
+                if (raw[i] == '\\' && i + 1 < raw.Length)
+                {
+                    sb.Append(raw[i + 1]);
+                    i += 2;
+                }
+                else
+                {
+                    sb.Append(raw[i]);
+                    i++;
+                }
+            }
+
+            return sb.ToString();
+        }
+
+        private int FindAttributeClose()
+        {
+            char quote = '\0';
+            int i = _position + 1;
+            while (i < text.Length)
+            {
+                char c = text[i];
+                if (quote != '\0')
+                {
+                    if (c == '\\')
+                    {
+                        i += 2;
+                        continue;
+                    }
+
+                    if (c == quote)
+                    {
+                        quote = '\0';
+                    }
+                }
+                else if (c is '"' or '\'')
+                {
+                    quote = c;
+                }
+                else if (c == ']')
+                {
+                    return i;
+                }
+
+                i++;
+            }
+
+            return -1;
         }
 
         private string ReadIdentifier()

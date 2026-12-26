@@ -391,11 +391,14 @@ internal sealed class LayoutEngine
             (w, h) = (box.IntrinsicWidth, box.IntrinsicHeight);
         }
 
-        if (style.MaxWidth.IsDefinite && w > style.MaxWidth.Resolve(availableWidth))
+        if (style.MaxWidth.IsDefinite)
         {
-            double max = style.MaxWidth.Resolve(availableWidth);
-            h = height is null ? max * ratio : h;
-            w = max;
+            double max = Math.Max(0, style.MaxWidth.Resolve(availableWidth) - horizontalAdjust);
+            if (w > max)
+            {
+                h = height is null ? max * ratio : h;
+                w = max;
+            }
         }
 
         double maxWidth = Math.Max(1, availableWidth - extras - margins);

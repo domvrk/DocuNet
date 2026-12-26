@@ -156,6 +156,22 @@ public sealed class HtmlImageBudgetTests
         Assert.Equal("fallback", AllText(document.Pages[0]));
     }
 
+    [Fact]
+    public void An_Image_Over_Per_Image_Limit_Still_Falls_Back_To_Alt_Text_After_A_Prior_Image()
+    {
+        // Remaining budget after the first 10x10 PNG (300 bytes) is 49,700 bytes, still well above MaxPixelBufferBytes (1,000).
+        // The second 100x100 PNG (30,000 bytes) exceeds only the per-image limit and must fall back to alt text instead of throwing.
+        var options = new HtmlToPdfOptions
+        {
+            ImageDecodeLimits = new ImageDecodeLimits { MaxPixelBufferBytes = 1_000, MaxTotalPixelBytes = 50_000 },
+        };
+        string html = $"<img src='{PngDataUri(SolidImage(10, 10, Red))}'><img src='{DataUri("png", Gradient(100, 100))}' alt=fallback>";
+
+        using PdfDocument document = Open(html, options);
+        Assert.Single(document.Pages[0].GetImageXObjects());
+        Assert.Equal("fallback", AllText(document.Pages[0]).Trim());
+    }
+
     /// <summary>The same limits as the last rows above: 1700 of 2000 bytes are left, so a rejected image must not be mistaken for an exhausted budget.</summary>
     [Theory]
     [InlineData("png", nameof(ImageDecodeLimits.MaxWidth))]
