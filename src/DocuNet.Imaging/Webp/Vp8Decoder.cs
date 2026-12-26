@@ -54,14 +54,17 @@ internal sealed class Vp8Decoder
     private uint _nzLeft;
     private int _nzDcLeft;
 
+    // The coefficients of the current macroblock, and what NzCodeBits says about each of its blocks (2 bits a block).
     private readonly short[] _coefficients = new short[384];
+    private uint _nonZeroY;
+    private uint _nonZeroUv;
     private readonly byte[] _yWork = new byte[Bps * 17];
     private readonly byte[] _uWork = new byte[Bps * 9];
     private readonly byte[] _vWork = new byte[Bps * 9];
     private readonly byte[] _subModes = new byte[16];
     private readonly FilterInfo[] _filters;
 
-    private Vp8Decoder(byte[] data, int offset, int length, int width, int height, ImageDecodeLimits limits)
+    private Vp8Decoder(byte[] data, int offset, int length, int width, int height, ImageDecodeLimits limits, bool? useVectors)
     {
         _data = data;
         _end = offset + length;
@@ -71,7 +74,7 @@ internal sealed class Vp8Decoder
         int uvStride = _mbWidth * 8;
         long lumaBytes = (long)yStride * _mbHeight * 16;
         ImageIO.CheckBuffer(lumaBytes, limits, WebpContainer.Fmt, "VP8 luma plane");
-        _frame = new Vp8Frame(width, height, yStride, uvStride, _mbHeight);
+        _frame = new Vp8Frame(width, height, yStride, uvStride, _mbHeight, useVectors ?? Vp8Simd.ShouldUse(_mbWidth * _mbHeight));
         _intraTop = new byte[_mbWidth * 4];
         _nzTop = new uint[_mbWidth];
         _nzDcTop = new int[_mbWidth];
@@ -119,12 +122,14 @@ internal sealed class Vp8Decoder
     }
 
     /// <summary>Decodes the key frame held in <paramref name="length"/> bytes of <paramref name="data"/> from <paramref name="offset"/>.</summary>
+    /// <remarks><paramref name="useVectors"/> chooses between the vector and the scalar routines; by default <see cref="Vp8Simd"/> does.</remarks>
     /// <exception cref="ImageCodecException">The frame is malformed, truncated or over the limits.</exception>
-    public static Vp8Frame Decode(byte[] data, int offset, int length, ImageDecodeLimits limits, CancellationToken cancellationToken)
+    public static Vp8Frame Decode(
+        byte[] data, int offset, int length, ImageDecodeLimits limits, CancellationToken cancellationToken, bool? useVectors = null)
     {
         (int width, int height) = ReadHeader(data.AsSpan(offset, Math.Min(length, HeaderSize)));
         ImageIO.CheckDimensions(width, height, limits, WebpContainer.Fmt);
-        var decoder = new Vp8Decoder(data, offset, length, width, height, limits);
+        var decoder = new Vp8Decoder(data, offset, length, width, height, limits, useVectors);
         int bits = data[offset] | (data[offset + 1] << 8) | (data[offset + 2] << 16);
         int firstPartition = bits >> 5;
         decoder.ParseHeaders(offset + HeaderSize, firstPartition);
@@ -367,7 +372,7 @@ internal sealed class Vp8Decoder
                 }
                 else
                 {
-                    Array.Clear(_coefficients);
+                    _nonZeroY = _nonZeroUv = 0;
                     _nzLeft = _nzTop[mbX] = 0;
                     if (!block.IsI4x4)
                     {
@@ -501,11 +506,12 @@ internal sealed class Vp8Decoder
 
         uint tnz = _nzTop[mbX] & 0x0F;
         uint lnz = _nzLeft & 0x0F;
-        bool hasNonZero = false;
+        uint nonZeroY = 0;
         int blockIndex = 0;
         for (int y = 0; y < 4; y++)
         {
             uint l = lnz & 1;
+            uint nzCoefficients = 0;
             for (int x = 0; x < 4; x++, blockIndex++)
             {
                 int ctx = (int)(l + (tnz & 1));
@@ -513,17 +519,20 @@ internal sealed class Vp8Decoder
                 int nz = ReadCoefficients(tokens, acType, ctx, q.Y1Dc, q.Y1Ac, first, target);
                 l = nz > first ? 1u : 0u;
                 tnz = (tnz >> 1) | (l << 7);
-                hasNonZero |= nz > 1 || target[0] != 0;
+                nzCoefficients = NzCodeBits(nzCoefficients, nz, target[0] != 0);
             }
 
             tnz >>= 4;
             lnz = (lnz >> 1) | (l << 7);
+            nonZeroY = (nonZeroY << 8) | nzCoefficients;
         }
 
         uint outTnz = tnz;
         uint outLnz = lnz >> 4;
+        uint nonZeroUv = 0;
         for (int ch = 0; ch < 4; ch += 2)
         {
+            uint nzCoefficients = 0;
             tnz = _nzTop[mbX] >> (4 + ch);
             lnz = _nzLeft >> (4 + ch);
             for (int y = 0; y < 2; y++)
@@ -536,20 +545,35 @@ internal sealed class Vp8Decoder
                     int nz = ReadCoefficients(tokens, 2, ctx, q.UvDc, q.UvAc, 0, target);
                     l = nz > 0 ? 1u : 0u;
                     tnz = (tnz >> 1) | (l << 3);
-                    hasNonZero |= nz > 1 || target[0] != 0;
+                    nzCoefficients = NzCodeBits(nzCoefficients, nz, target[0] != 0);
                 }
 
                 tnz >>= 2;
                 lnz = (lnz >> 1) | (l << 5);
             }
 
+            nonZeroUv |= nzCoefficients << (4 * ch);
             outTnz |= (tnz << 4) << ch;
             outLnz |= (lnz & 0xF0) << ch;
         }
 
         _nzTop[mbX] = outTnz;
         _nzLeft = outLnz;
-        return !hasNonZero;
+        _nonZeroY = nonZeroY;
+        _nonZeroUv = nonZeroUv;
+        return (nonZeroY | nonZeroUv) == 0;
+    }
+
+    /// <summary>Appends the code of a block: 0 without coefficients, 1 with only the first (DC) one, 2 or 3 with more.</summary>
+    private static uint NzCodeBits(uint nzCoefficients, int nz, bool dcNonZero)
+    {
+        uint code = dcNonZero ? 1u : 0u;
+        if (nz > 1)
+        {
+            code = nz > 3 ? 3u : 2u;
+        }
+
+        return (nzCoefficients << 2) | code;
     }
 
     /// <summary>
@@ -719,16 +743,16 @@ internal sealed class Vp8Decoder
             v.AsSpan(0, 9).Fill(127);
         }
 
-        for (int j = 0; j < 16; j++)
+        // The left column is the right one of the macroblock before, which is still in the work buffers.
+        for (int row = Bps; row < Bps * 17; row += Bps)
         {
-            y[YOrigin + (j * Bps) - 1] = mbX > 0 ? frame.Y[((mbY * 16) + j) * yStride + (mbX * 16) - 1] : (byte)129;
+            y[row] = mbX > 0 ? y[row + 16] : (byte)129;
         }
 
-        for (int j = 0; j < 8; j++)
+        for (int row = Bps; row < Bps * 9; row += Bps)
         {
-            int left = ((mbY * 8) + j) * uvStride + (mbX * 8) - 1;
-            u[YOrigin + (j * Bps) - 1] = mbX > 0 ? frame.U[left] : (byte)129;
-            v[YOrigin + (j * Bps) - 1] = mbX > 0 ? frame.V[left] : (byte)129;
+            u[row] = mbX > 0 ? u[row + 8] : (byte)129;
+            v[row] = mbX > 0 ? v[row + 8] : (byte)129;
         }
 
         // The 4x4 blocks of the right column below the first row use the macroblock's top-right samples.
@@ -744,7 +768,7 @@ internal sealed class Vp8Decoder
             {
                 int position = YOrigin + ((n >> 2) * 4 * Bps) + ((n & 3) * 4);
                 Vp8Predictors.Predict4(_subModes[n], y, position, Bps);
-                AddResidual(coefficients, n * 16, y, position);
+                AddResidual(_nonZeroY >> (30 - (2 * n)), coefficients, n * 16, y, position);
             }
         }
         else
@@ -752,7 +776,7 @@ internal sealed class Vp8Decoder
             Vp8Predictors.Predict16(CheckMode(mbX, mbY, block.YMode), y, YOrigin, Bps);
             for (int n = 0; n < 16; n++)
             {
-                AddResidual(coefficients, n * 16, y, YOrigin + ((n >> 2) * 4 * Bps) + ((n & 3) * 4));
+                AddResidual(_nonZeroY >> (30 - (2 * n)), coefficients, n * 16, y, YOrigin + ((n >> 2) * 4 * Bps) + ((n & 3) * 4));
             }
         }
 
@@ -762,20 +786,23 @@ internal sealed class Vp8Decoder
         for (int n = 0; n < 4; n++)
         {
             int position = YOrigin + ((n >> 1) * 4 * Bps) + ((n & 1) * 4);
-            AddResidual(coefficients, 256 + (n * 16), u, position);
-            AddResidual(coefficients, 320 + (n * 16), v, position);
+            AddResidual(_nonZeroUv >> (6 - (2 * n)), coefficients, 256 + (n * 16), u, position);
+            AddResidual(_nonZeroUv >> (14 - (2 * n)), coefficients, 320 + (n * 16), v, position);
         }
 
+        Span<byte> target = frame.Y.AsSpan((mbY * 16 * yStride) + (mbX * 16));
         for (int j = 0; j < 16; j++)
         {
-            y.AsSpan(YOrigin + (j * Bps), 16).CopyTo(frame.Y.AsSpan((((mbY * 16) + j) * yStride) + (mbX * 16), 16));
+            y.AsSpan(YOrigin + (j * Bps), 16).CopyTo(target[(j * yStride)..]);
         }
 
+        int uvPosition = (mbY * 8 * uvStride) + (mbX * 8);
+        Span<byte> targetU = frame.U.AsSpan(uvPosition);
+        Span<byte> targetV = frame.V.AsSpan(uvPosition);
         for (int j = 0; j < 8; j++)
         {
-            int target = (((mbY * 8) + j) * uvStride) + (mbX * 8);
-            u.AsSpan(YOrigin + (j * Bps), 8).CopyTo(frame.U.AsSpan(target, 8));
-            v.AsSpan(YOrigin + (j * Bps), 8).CopyTo(frame.V.AsSpan(target, 8));
+            u.AsSpan(YOrigin + (j * Bps), 8).CopyTo(targetU[(j * uvStride)..]);
+            v.AsSpan(YOrigin + (j * Bps), 8).CopyTo(targetV[(j * uvStride)..]);
         }
     }
 
@@ -795,12 +822,28 @@ internal sealed class Vp8Decoder
         return mbY == 0 ? Vp8Predictors.DcNoTop : ModeDc;
     }
 
-    private static void AddResidual(short[] coefficients, int offset, byte[] buffer, int position)
+    /// <summary>Adds the residual of a 4x4 block; the two lowest bits of <paramref name="code"/> tell which coefficients it has.</summary>
+    private void AddResidual(uint code, short[] coefficients, int offset, byte[] buffer, int position)
     {
-        ReadOnlySpan<short> block = coefficients.AsSpan(offset, 16);
-        if (block.ContainsAnyExcept((short)0))
+        switch (code & 3)
         {
-            Vp8Predictors.InverseTransformAdd(block, buffer, position, Bps);
+            case 0:
+                break;
+            case 1:
+                Vp8Predictors.InverseTransformDcAdd(coefficients[offset], buffer, position, Bps);
+                break;
+            default:
+                ReadOnlySpan<short> block = coefficients.AsSpan(offset, 16);
+                if (_frame.UseVectors)
+                {
+                    Vp8TransformSimd.InverseTransformAdd(block, buffer.AsSpan(position), Bps);
+                }
+                else
+                {
+                    Vp8Predictors.InverseTransformAdd(block, buffer, position, Bps);
+                }
+
+                break;
         }
     }
 

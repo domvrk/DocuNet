@@ -1,4 +1,6 @@
+using System.Buffers.Binary;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 
 namespace DocuNet.Imaging.Webp;
 
@@ -8,12 +10,18 @@ namespace DocuNet.Imaging.Webp;
 /// </summary>
 internal sealed class Vp8BoolDecoder
 {
+    private const int ReadAheadBits = 40;
+
     private readonly byte[] _data;
     private readonly int _end;
     private int _position;
-    private uint _value;
+
+    // The value compared with the split, in the upper 24 bits, then up to 40 bits read ahead, _bits of them valid; when
+    // that is negative, the value itself lacks bits. A partition that starts with 0xFF, which no encoder writes, makes the
+    // value larger than the range: it then grows until it overflows, so its width is part of what such a file decodes to.
+    private ulong _value;
+    private int _bits = -8;
     private uint _range = 255;
-    private int _bitCount;
     private int _overrun;
 
     public Vp8BoolDecoder(byte[] data, int offset, int length)
@@ -21,48 +29,45 @@ internal sealed class Vp8BoolDecoder
         _data = data;
         _position = offset;
         _end = offset + length;
-        _value = (uint)((NextByte() << 8) | NextByte());
     }
 
     /// <summary>
-    /// True when the bits decoded so far reach past the end of the partition. The 16-bit window holds one byte ahead of
-    /// the bits in use, so one byte read past the end is legitimate as long as none of its bits was shifted in
-    /// (the same point at which libwebp's bit reader reports end of file).
+    /// True when the bits decoded so far reach past the end of the partition: when more bits were shifted out than it has
+    /// before its last byte (the same point at which libwebp's bit reader reports end of file). Zero bytes that were only
+    /// read ahead do not count.
     /// </summary>
-    public bool IsOverrun => _overrun > 1 || (_overrun == 1 && _bitCount > 0);
+    public bool IsOverrun => 8L * (_position - _end + _overrun) > _bits;
 
     /// <summary>Reads one boolean whose probability of being false is <paramref name="probability"/>/256.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool ReadBool(int probability)
     {
+        if (_bits < 0)
+        {
+            ReadAhead();
+        }
+
         uint split = 1 + (((_range - 1) * (uint)probability) >> 8);
-        uint bigSplit = split << 8;
-        bool bit;
-        if (_value >= bigSplit)
+        ulong bigSplit = (ulong)split << ReadAheadBits;
+        if (_value < bigSplit)
         {
-            bit = true;
-            _range -= split;
-            _value -= bigSplit;
-        }
-        else
-        {
-            bit = false;
-            _range = split;
+            Normalize(split);
+            return false;
         }
 
-        if (_range < 128)
-        {
-            int shift = BitOperations.LeadingZeroCount(_range) - 24;
-            _value <<= shift;
-            _range <<= shift;
-            _bitCount += shift;
-            if (_bitCount >= 8)
-            {
-                _bitCount -= 8;
-                _value |= (uint)NextByte() << _bitCount;
-            }
-        }
+        _value -= bigSplit;
+        Normalize(_range - split);
+        return true;
+    }
 
-        return bit;
+    /// <summary>Scales the range back to at least 128, which takes as many bits.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void Normalize(uint range)
+    {
+        int shift = BitOperations.LeadingZeroCount(range) - 24;
+        _range = range << shift;
+        _value <<= shift;
+        _bits -= shift;
     }
 
     /// <summary>Reads an unsigned <paramref name="bits"/>-bit literal, most significant bit first (RFC 6386 §8.2).</summary>
@@ -87,14 +92,26 @@ internal sealed class Vp8BoolDecoder
     /// <summary>Reads a flag, then a signed literal when the flag is set (0 otherwise).</summary>
     public int ReadOptionalSigned(int bits) => ReadBool(128) ? ReadSignedLiteral(bits) : 0;
 
-    private int NextByte()
+    /// <summary>Appends the next 4 bytes, or the next one near the end of the partition.</summary>
+    private void ReadAhead()
     {
-        if (_position < _end)
+        if (_end - _position >= sizeof(uint))
         {
-            return _data[_position++];
+            _value |= (ulong)BinaryPrimitives.ReadUInt32BigEndian(_data.AsSpan(_position)) << (ReadAheadBits - 32 - _bits);
+            _bits += 32;
+            _position += sizeof(uint);
+            return;
         }
 
-        _overrun++;
-        return 0;
+        if (_position < _end)
+        {
+            _value |= (ulong)_data[_position++] << (ReadAheadBits - 8 - _bits);
+        }
+        else
+        {
+            _overrun++;
+        }
+
+        _bits += 8;
     }
 }

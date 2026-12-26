@@ -7,12 +7,13 @@ namespace DocuNet.Imaging.Webp;
 /// </summary>
 internal sealed class Vp8Frame
 {
-    public Vp8Frame(int width, int height, int yStride, int uvStride, int mbHeight)
+    public Vp8Frame(int width, int height, int yStride, int uvStride, int mbHeight, bool useVectors)
     {
         Width = width;
         Height = height;
         YStride = yStride;
         UvStride = uvStride;
+        UseVectors = useVectors;
         Y = new byte[yStride * mbHeight * 16];
         U = new byte[uvStride * mbHeight * 8];
         V = new byte[uvStride * mbHeight * 8];
@@ -26,6 +27,9 @@ internal sealed class Vp8Frame
 
     public int UvStride { get; }
 
+    /// <summary>Whether the frame is filtered and converted with vectors.</summary>
+    public bool UseVectors { get; }
+
     public byte[] Y { get; }
 
     public byte[] U { get; }
@@ -38,6 +42,12 @@ internal sealed class Vp8Frame
     /// </summary>
     public byte[] ToPixels(byte[]? alpha, byte[] output)
     {
+        if (UseVectors)
+        {
+            Vp8ColorSimd.ToPixels(this, alpha, output);
+            return output;
+        }
+
         int bpp = alpha is null ? 3 : 4;
         int stride = Width * bpp;
         // Row 0: the chroma row above is mirrored (the first chroma row is used for both).
