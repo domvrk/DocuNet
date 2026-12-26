@@ -58,9 +58,9 @@ public sealed record ImageDecodeLimits
     /// defaults to 512 MiB.
     /// </summary>
     /// <remarks>
-    /// Because multi-page TIFF and PDF pages are decoded lazily one at a time and released after use, this budget is
-    /// enforced per page rather than summed across every page in a document, so large multi-page scans stream with
-    /// memory bounded by one page. Total page count is bounded separately by <see cref="MaxPages"/>.
+    /// Because multi-page TIFF and PDF pages are decoded lazily and released after use, this budget is enforced per page
+    /// rather than summed across every page in a document, so large multi-page scans stream with memory bounded by one
+    /// page (or a few smaller ones, where the pages of a PDF are written to a multi-page format). Total page count is bounded separately by <see cref="MaxPages"/>.
     /// The frames of a GIF build on each other and are all decoded at once, so for a GIF the budget covers the pixel
     /// buffers of all returned pages together (use <see cref="Core.Codecs.DecodeOptions.PageCount"/> to decode fewer),
     /// plus whatever the frames decoded for them have beyond the size of the canvas.

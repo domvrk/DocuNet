@@ -28,12 +28,14 @@ namespace DocuNet.Pdf;
 /// </para>
 /// <para>
 /// Encoding: raster pages are embedded as they are; vector pages are rendered at
-/// <see cref="EncodeOptions.RenderDpi"/> first. Each page keeps its physical size. Pages are rendered, encoded and
-/// written one at a time through a forward-only writer, so the output stream need not be seekable and memory use is
-/// bounded by one page. Small writes are collected in a buffer of about 64 KB, which goes to the output when it is full
-/// and at the end (larger writes, and all writes to a plain <see cref="MemoryStream"/>, are passed on at once), so a
-/// finished page may reach the output only after later pages are rendered. If encoding fails or is cancelled, what is
-/// still in the buffer is dropped: the output holds an incomplete PDF, or nothing at all.
+/// <see cref="EncodeOptions.RenderDpi"/> first. Each page keeps its physical size. Pages are written one at a time through
+/// a forward-only writer, so the output stream need not be seekable. Pages of a decoded PDF are rendered and encoded on up
+/// to four threads when there are free cores, all others one at a time; pixels and encoded images are dropped as soon as
+/// they are encoded and written, so memory use does not grow with the number of pages. Small writes are collected in a
+/// buffer of about 64 KB, which goes to the output when it is full and at the end (larger writes, and all writes to a
+/// plain <see cref="MemoryStream"/>, are passed on at once), so a finished page may reach the output only after later
+/// pages are rendered. If encoding fails or is cancelled, what is still in the buffer is dropped: the output holds an
+/// incomplete PDF, or nothing at all.
 /// </para>
 /// </remarks>
 public sealed class PdfCodec : IFormatCodec, ILeadingSignatureCodec
@@ -193,19 +195,18 @@ public sealed class PdfCodec : IFormatCodec, ILeadingSignatureCodec
     {
         (EncodeOptions encodeOptions, PdfImageEncodingOptions imageOptions) = ValidateEncodeArguments(document, output, options);
 
-        // Pages are rendered, encoded and handed to the (buffered) writer one at a time, so only one page's pixels and encoded image are alive
-        // at once (lazily decoded sources such as TIFF never hold more than that); the output need not be seekable.
+        // Pages are written to the buffered writer as they are encoded, and only a few prepared ahead (see PagesAhead),
+        // so memory use does not grow with their number; the output need not be seekable.
         new PdfDocumentBuilder().StreamImagePages(output, document.Pages, encodeOptions.RenderDpi, imageOptions);
     }
 
     /// <inheritdoc />
     /// <remarks>
     /// Produces the same bytes as <see cref="Encode"/>, written with asynchronous writes and flushes only, so async-only
-    /// outputs work. Each page is rendered and encoded, and its raster dropped, before the next is rendered, but small
-    /// writes are collected in a buffer of about 64 KB that goes to the output when it is full and at the end, so a
-    /// finished page may not have reached the output yet when the next is rendered. Cancellation is checked between pages
-    /// and while rendering a PDF page. A cancelled or failed encode leaves an incomplete PDF on the output, or nothing at
-    /// all if the buffer had not filled yet.
+    /// outputs work. Small writes are collected in a buffer of about 64 KB that goes to the output when it is full and at
+    /// the end, so a finished page may not have reached the output yet when later pages are rendered. Cancellation is
+    /// checked between pages and while rendering a PDF page. A cancelled or failed encode leaves an incomplete PDF on the
+    /// output, or nothing at all if the buffer had not filled yet.
     /// </remarks>
     /// <exception cref="ArgumentException">The document has no pages.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
@@ -305,11 +306,21 @@ public sealed class PdfCodec : IFormatCodec, ILeadingSignatureCodec
     {
         (double width, double height) = VisibleSize(page);
         ImageDecodeLimits limits = _limits;
-        return DocumentPage.FromCancellableVector(width, height, (dpi, cancellationToken) =>
-        {
-            // Fail clearly (rather than render from cached objects only) once the document or its input is closed.
-            pdf.EnsureReadable();
-            return page.Render(new PdfRenderOptions { Dpi = dpi, Limits = limits }, cancellationToken);
-        });
+
+        // Only a page with an XObject can be a single image, which is returned at its own size (see PdfPageRenderer).
+        // Without the mark the page counts as one that calls code of the application, which stays on the caller's thread.
+        PageConcurrency? concurrency = pdf.RendersWithoutApplicationCode
+            ? new PageConcurrency(pdf, RasterMayBeLarger: page.Resources.ContainsKey("XObject"))
+            : null;
+        return DocumentPage.FromCancellableVector(
+            width,
+            height,
+            (dpi, cancellationToken) =>
+            {
+                // Fail clearly (rather than render from cached objects only) once the document or its input is closed.
+                pdf.EnsureReadable();
+                return page.Render(new PdfRenderOptions { Dpi = dpi, Limits = limits }, cancellationToken);
+            },
+            concurrency);
     }
 }

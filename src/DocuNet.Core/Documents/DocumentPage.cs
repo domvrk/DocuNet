@@ -59,7 +59,8 @@ public sealed class DocumentPage
         AnimationFrameMetadata? frameMetadata = null,
         ExifOrientation? lazyOrientation = null,
         bool orientationReset = false,
-        bool orientationKnown = false)
+        bool orientationKnown = false,
+        PageConcurrency? concurrency = null)
     {
         Guard.ThrowIfNotFinitePositive(widthPoints);
         Guard.ThrowIfNotFinitePositive(heightPoints);
@@ -73,7 +74,14 @@ public sealed class DocumentPage
         _lazyOrientation = lazyOrientation;
         _orientationReset = orientationReset;
         _orientationKnown = orientationKnown;
+        Concurrency = concurrency;
     }
+
+    /// <summary>
+    /// For a lazy page that may be rendered at the same time as others, how; null for a raster page and for one that calls
+    /// code of the application, which is only ever called for one page at a time, in order.
+    /// </summary>
+    internal PageConcurrency? Concurrency { get; }
 
     /// <summary>
     /// The EXIF orientation of the page's image when it is known without rendering: a raster page's
@@ -104,13 +112,14 @@ public sealed class DocumentPage
 
     /// <summary>
     /// Like <see cref="FromVector"/>, for a rasterizer that can stop early: it receives the token given to
-    /// <see cref="RenderToRaster(double, CancellationToken)"/>.
+    /// <see cref="RenderToRaster(double, CancellationToken)"/>. With <paramref name="concurrency"/> it may be called for
+    /// several pages at once.
     /// </summary>
     internal static DocumentPage FromCancellableVector(
-        double widthPoints, double heightPoints, Func<double, CancellationToken, RasterImage> rasterizer)
+        double widthPoints, double heightPoints, Func<double, CancellationToken, RasterImage> rasterizer, PageConcurrency? concurrency = null)
     {
         ArgumentNullException.ThrowIfNull(rasterizer);
-        return new DocumentPage(widthPoints, heightPoints, rasterImage: null, rasterizer);
+        return new DocumentPage(widthPoints, heightPoints, rasterImage: null, rasterizer, concurrency: concurrency);
     }
 
     /// <summary>
@@ -133,7 +142,7 @@ public sealed class DocumentPage
     /// <param name="frameMetadata">The timing and disposal of the frame, or null to remove them.</param>
     /// <returns>The new page.</returns>
     public DocumentPage WithFrameMetadata(AnimationFrameMetadata? frameMetadata) =>
-        new(WidthPoints, HeightPoints, _rasterImage, _rasterizer, _pendingRotation, frameMetadata, _lazyOrientation, _orientationReset, _orientationKnown);
+        new(WidthPoints, HeightPoints, _rasterImage, _rasterizer, _pendingRotation, frameMetadata, _lazyOrientation, _orientationReset, _orientationKnown, Concurrency);
 
     /// <summary>
     /// Returns the page as a <see cref="RasterImage"/>.
@@ -165,7 +174,9 @@ public sealed class DocumentPage
         RasterImage rendered = _rasterizer!(dpi, cancellationToken);
         if (_pendingRotation != RotationAngle.None)
         {
-            return rendered.Rotate(_pendingRotation);
+            RasterImage rotated = rendered.Rotate(_pendingRotation);
+            rendered.ReleaseBuffer();
+            return rotated;
         }
 
         return _orientationReset ? rendered.WithReorientedMetadataSharingBuffer() : rendered;
@@ -212,7 +223,8 @@ public sealed class DocumentPage
             FrameMetadata,
             angle == RotationAngle.None ? _lazyOrientation : Reoriented(_lazyOrientation),
             _orientationReset || angle != RotationAngle.None,
-            _orientationKnown);
+            _orientationKnown,
+            Concurrency);
     }
 
     /// <summary>Returns a copy of this page mirrored along <paramref name="mode"/>.</summary>
@@ -247,7 +259,8 @@ public sealed class DocumentPage
             (dpi, token) => RenderToRaster(dpi, token).Flip(mode),
             frameMetadata: FrameMetadata,
             lazyOrientation: Reoriented(_lazyOrientation),
-            orientationKnown: _orientationKnown);
+            orientationKnown: _orientationKnown,
+            concurrency: Concurrency);
     }
 
     /// <summary>
@@ -281,7 +294,7 @@ public sealed class DocumentPage
         {
             // Already upright: RasterImage.AutoOrient would only copy the pixels.
             return new DocumentPage(
-                WidthPoints, HeightPoints, rasterImage: null, _rasterizer, _pendingRotation, FrameMetadata, _lazyOrientation, _orientationReset, _orientationKnown);
+                WidthPoints, HeightPoints, rasterImage: null, _rasterizer, _pendingRotation, FrameMetadata, _lazyOrientation, _orientationReset, _orientationKnown, Concurrency);
         }
 
         bool swap = _lazyOrientation is { } orientation && orientation.SwapsAxes();
@@ -292,7 +305,8 @@ public sealed class DocumentPage
             (dpi, token) => RenderToRaster(dpi, token).AutoOrient(),
             frameMetadata: FrameMetadata,
             lazyOrientation: Reoriented(_lazyOrientation),
-            orientationKnown: _orientationKnown);
+            orientationKnown: _orientationKnown,
+            concurrency: Concurrency);
     }
 
     /// <summary>The orientation a lazy page's image carries once its pixels were reoriented: reset to 1, or still unknown.</summary>

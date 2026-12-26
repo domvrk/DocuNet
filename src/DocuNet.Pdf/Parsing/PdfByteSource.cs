@@ -405,6 +405,9 @@ internal sealed class PdfStreamBackend : IDisposable
     /// <summary>True when the bytes are a copy held by this backend (the input was not seekable).</summary>
     public bool OwnsStream => _source.OwnsStream;
 
+    /// <summary>True when reading may call code of the application.</summary>
+    internal bool ReadsCustomStream => _source.ReadsCustomStream;
+
     /// <summary>The whole file, when the copy is held in memory.</summary>
     public ArraySegment<byte> InMemory => _source.InMemory;
 

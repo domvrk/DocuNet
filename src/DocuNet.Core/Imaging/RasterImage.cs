@@ -1,3 +1,4 @@
+using DocuNet.Core.Documents;
 using DocuNet.Core.Internal;
 
 namespace DocuNet.Core.Imaging;
@@ -125,6 +126,9 @@ public sealed partial class RasterImage
         DpiY = dpiY;
         _pixels = pixelBuffer;
     }
+
+    /// <summary>For a caller that drops this image, and that shares its buffer with nothing else: see <see cref="PageBuffers.Release"/>.</summary>
+    internal void ReleaseBuffer() => PageBuffers.Release(_pixels);
 
     /// <summary>
     /// Returns an image with this image's pixels and a different resolution, without copying: the result shares this

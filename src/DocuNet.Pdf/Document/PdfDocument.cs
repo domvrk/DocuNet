@@ -1,4 +1,5 @@
 using System.Globalization;
+using DocuNet.Core.Documents;
 using DocuNet.Imaging;
 using DocuNet.Imaging.Internal;
 using DocuNet.Pdf.Filters;
@@ -27,8 +28,8 @@ namespace DocuNet.Pdf;
 /// references (<c>3 0 R</c>); <see cref="Resolve"/> follows them.
 /// </para>
 /// <para>
-/// Instances are safe to use from multiple threads: object loading and decoding are serialised under one internal lock,
-/// so concurrent readers wait for each other rather than run in parallel. A document opened with
+/// Instances are safe to use from multiple threads, also to render several pages at once: loading objects (parsing them
+/// and decoding object streams) is serialised under one internal lock, while content is decoded and drawn outside it. A document opened with
 /// <see cref="OpenStreaming"/> over a caller's seekable stream moves that stream's <see cref="Stream.Position"/> whenever
 /// it loads objects; the caller must not read or seek the stream concurrently, nor rely on its position, until the
 /// document is disposed.
@@ -55,7 +56,7 @@ namespace DocuNet.Pdf;
 /// <see cref="PdfFilterException.IsLimitExceeded"/> is true.
 /// </para>
 /// </remarks>
-public sealed class PdfDocument : IPdfObjectResolver, IDisposable
+public sealed class PdfDocument : IPdfObjectResolver, IConcurrentPageSource, IDisposable
 {
     /// <summary>
     /// Streams with more raw (encoded) bytes than this are not kept in the object cache of a stream-backed document,
@@ -146,6 +147,15 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
     private int _loadDepth;
     private IReadOnlyList<PdfPage>? _pages;
 
+    // For IConcurrentPageSource.OrderMattered: the deepest load so far within the current one, and how many loads objects
+    // (where more than one) and object streams take on top of each other.
+    private int _deepestLoad;
+    private readonly Dictionary<int, int> _loadHeights = [];
+    private readonly Dictionary<int, int> _objectStreamHeights = [];
+    private bool _loadTooDeep;
+    private bool _orderMatteredBefore; // it did when the state was restored
+    private PageRun? _run; // the only one that may load objects now, if any
+
     private PdfDocument(PdfByteSource data, PdfStreamBackend? backend, PdfFilterPipeline filters, bool lenient, CancellationToken cancellationToken = default)
     {
         IsLenient = lenient;
@@ -210,7 +220,12 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
     {
         get
         {
-            lock (_sync)
+            if (Volatile.Read(ref _pages) is { } loaded)
+            {
+                return loaded;
+            }
+
+            using (EnterLoads())
             {
                 return _pages ??= LoadPages(int.MaxValue)!.AsReadOnly();
             }
@@ -405,7 +420,7 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
     /// </remarks>
     public PdfObject GetObject(PdfObjectId id)
     {
-        lock (_sync)
+        using (EnterLoads())
         {
             EnsureReadable();
             if (!_xref.TryGetEntry(id.Number, out PdfXrefEntry entry)
@@ -417,6 +432,7 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
             // Only the current generation of each number is ever cached, so the number alone is the key.
             if (_objectCache.TryGetValue(id.Number, out PdfObject? cached))
             {
+                NoteCachedLoad(id.Number, entry);
                 return cached;
             }
 
@@ -425,6 +441,7 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
             // checks see one object per indirect reference, as with an in-memory document.
             if (_liveStreams.TryGetValue(id.Number, out WeakReference<PdfStream>? weak) && weak.TryGetTarget(out PdfStream? live))
             {
+                NoteCachedLoad(id.Number, entry);
                 return live;
             }
 
@@ -443,7 +460,8 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
                 _structuralMeter.CancellationToken = t_cancellationToken;
             }
 
-            _loadDepth++;
+            int outerDeepestLoad = _deepestLoad;
+            _deepestLoad = ++_loadDepth;
             try
             {
                 PdfObject value = entry.Type switch
@@ -467,6 +485,12 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
             finally
             {
                 _structuralMeter.CancellationToken = outerToken;
+                if (_deepestLoad > _loadDepth)
+                {
+                    _loadHeights[id.Number] = _deepestLoad - _loadDepth + 1;
+                }
+
+                _deepestLoad = Math.Max(outerDeepestLoad, _deepestLoad);
                 _loadDepth--;
                 _loading.Remove(id.Number);
             }
@@ -715,7 +739,7 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled during the walk, which a later call starts over.</exception>
     internal bool TryGetPages(int maxPages, out IReadOnlyList<PdfPage> pages, CancellationToken cancellationToken = default)
     {
-        lock (_sync)
+        using (EnterLoads())
         {
             if (_pages is null)
             {
@@ -776,6 +800,160 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
         }
 
         return (fromHeader, PdfXrefReader.Read(fromHeader, filters, meter, cancellationToken));
+    }
+
+    /// <summary>
+    /// Takes the lock for loading objects. When pages are being prepared ahead of their order, whatever is loaded may be
+    /// undone again: a thread that has no part in that ends it first, without the lock, which those pages need.
+    /// </summary>
+    private Lock.Scope EnterLoads()
+    {
+        while (true)
+        {
+            Lock.Scope scope = _sync.EnterScope();
+            if (_run is not { IsCurrent: false } run)
+            {
+                return scope;
+            }
+
+            scope.Dispose();
+            run.Revoke();
+        }
+    }
+
+    /// <summary>Counts an object found in the cache as if it had been loaded now, for <see cref="OrderMattered"/>.</summary>
+    private void NoteCachedLoad(int number, PdfXrefEntry entry)
+    {
+        if (_loadDepth > 0)
+        {
+            NoteLoadDepth(entry.Type == PdfXrefEntryType.Compressed
+                ? 1 + _objectStreamHeights.GetValueOrDefault(entry.ObjectStreamNumber)
+                : _loadHeights.GetValueOrDefault(number, 1));
+        }
+    }
+
+    private void NoteLoadDepth(int height)
+    {
+        _deepestLoad = Math.Max(_deepestLoad, _loadDepth + height);
+        _loadTooDeep |= _loadDepth + height > MaxLoadDepth;
+    }
+
+    /// <summary>
+    /// Objects are the same whatever they are loaded after, except where the loader gives up: on a reference cycle or a
+    /// chain that is too deep (which depends on where it is entered), or when the total of the decoded object streams
+    /// gets near its limit (evicted ones are decoded again). Without that, loading in any order gives what loading in
+    /// page order gives.
+    /// </summary>
+    /// <remarks>
+    /// As long as no more is decoded than may be parsed ahead (<see cref="MaxAheadParsedBytes"/>), every stream is decoded
+    /// a few times at most in any order (see <see cref="CacheMembers"/>), which stays far below the limit. Only members
+    /// found through a repaired table are not parsed ahead.
+    /// </remarks>
+    bool IConcurrentPageSource.OrderMattered
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return OrderMattered;
+            }
+        }
+    }
+
+    private bool OrderMattered =>
+        _orderMatteredBefore || _cutOffLoads > 0 || _loadTooDeep || _structuralMeter.Used > MaxAheadParsedBytes
+        || (_repairXref is not null && _evictedObjectStreams.Count > 0);
+
+    /// <summary>
+    /// True when loading objects and decoding streams calls no code of the application: all filters are built in, and the
+    /// file is in memory, in a file, or a copy.
+    /// </summary>
+    internal bool RendersWithoutApplicationCode => _filters.HasOnlyBuiltInFilters && _backend is not { ReadsCustomStream: true };
+
+    /// <summary>The object caches and counters; null when another run has them or several pages at once could call code of the application.</summary>
+    object? IConcurrentPageSource.TryBeginRun(PageRun run)
+    {
+        lock (_sync)
+        {
+            if (_run is not null || _disposed || OrderMattered || !RendersWithoutApplicationCode)
+            {
+                return null;
+            }
+
+            _run = run;
+            return new LoadState(
+                new(_objectCache),
+                [.. _objectStreamOrder],
+                [.. _evictedObjectStreams],
+                new(_failedObjectStreams),
+                _structuralMeter.Used,
+                _structuralMeter.ChecksumMismatchFound,
+                _aheadParsedBytes,
+                [.. _cachedStreamOrder],
+                new(_liveStreams),
+                _cachedStreamBytes,
+                _repairXref,
+                _repairAttempted);
+        }
+    }
+
+    void IConcurrentPageSource.EndRun(PageRun run)
+    {
+        lock (_sync)
+        {
+            if (_run == run)
+            {
+                _run = null;
+            }
+        }
+    }
+
+    void IConcurrentPageSource.RestoreState(object state)
+    {
+        var saved = (LoadState)state;
+        lock (_sync)
+        {
+            _orderMatteredBefore = OrderMattered; // what follows may take back the reason
+            if (_disposed)
+            {
+                return;
+            }
+
+            Refill(_objectCache, saved.Objects);
+            Refill(_failedObjectStreams, saved.FailedObjectStreams);
+            Refill(_liveStreams, saved.LiveStreams);
+            _evictedObjectStreams.Clear();
+            _evictedObjectStreams.UnionWith(saved.EvictedObjectStreams);
+            _objectStreamCache.Clear();
+            _objectStreamOrder.Clear();
+            _cachedObjectStreamBytes = 0;
+            foreach ((int number, PdfObjectStream stream) in saved.ObjectStreams)
+            {
+                CacheObjectStream(number, stream);
+            }
+
+            _cachedStreamOrder.Clear();
+            foreach (int number in saved.CachedStreamOrder)
+            {
+                _cachedStreamOrder.Enqueue(number);
+            }
+
+            _cachedStreamBytes = saved.CachedStreamBytes;
+            _structuralMeter.Used = saved.StructuralBytesUsed;
+            _structuralMeter.ChecksumMismatchFound = saved.ChecksumMismatchFound;
+            _aheadParsedBytes = saved.AheadParsedBytes;
+            _repairXref = saved.RepairXref;
+            _repairAttempted = saved.RepairAttempted;
+        }
+
+        static void Refill<TValue>(Dictionary<int, TValue> target, Dictionary<int, TValue> source)
+        {
+            target.Clear();
+            foreach ((int key, TValue value) in source)
+            {
+                target.Add(key, value);
+            }
+        }
     }
 
     private static bool IsCurrentGeneration(PdfXrefEntry entry, int generation) => entry.Type switch
@@ -914,6 +1092,28 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
     /// <exception cref="PdfFilterException">A decode budget is exceeded.</exception>
     private PdfObjectStream? GetObjectStream(int number)
     {
+        if (_objectStreamCache.ContainsKey(number) || _failedObjectStreams.ContainsKey(number))
+        {
+            NoteLoadDepth(_objectStreamHeights.GetValueOrDefault(number));
+            return LoadObjectStream(number);
+        }
+
+        int outerDeepestLoad = _deepestLoad;
+        _deepestLoad = _loadDepth;
+        try
+        {
+            return LoadObjectStream(number);
+        }
+        finally
+        {
+            _objectStreamHeights[number] = _deepestLoad - _loadDepth;
+            _deepestLoad = Math.Max(outerDeepestLoad, _deepestLoad);
+        }
+    }
+
+    /// <inheritdoc cref="GetObjectStream"/>
+    private PdfObjectStream? LoadObjectStream(int number)
+    {
         if (_objectStreamCache.TryGetValue(number, out LinkedListNode<(int Number, PdfObjectStream Stream)>? cached))
         {
             _objectStreamOrder.Remove(cached); // most recently used last
@@ -959,7 +1159,12 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
         // are interleaved over several streams), would be decoded over and over: parse its remaining members now, so
         // that later lookups are answered from the object cache.
         bool oversized = objectStream.RetainedBytes > MaxCachedObjectStreamTotalBytes;
-        if (oversized || _evictedObjectStreams.Contains(number))
+        if (oversized)
+        {
+            _evictedObjectStreams.Add(number);
+        }
+
+        if (_evictedObjectStreams.Contains(number))
         {
             CacheMembers(number, objectStream);
         }
@@ -998,6 +1203,8 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
         }
     }
 
+    private long MaxAheadParsedBytes => Math.Max(MinAheadParsedBytes, _source.Length * AheadParsedBytesPerFileByte);
+
     /// <summary>
     /// Parses the members of an object stream that the cross-reference table reads from it into the object cache, within
     /// the document's budget for such look-ahead parsing. Malformed members are cached as null, as a lookup would.
@@ -1019,7 +1226,7 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
             }
 
             int length = objectStream.MemberLength(i);
-            if (_aheadParsedBytes + length > Math.Max(MinAheadParsedBytes, _source.Length * AheadParsedBytesPerFileByte))
+            if (_aheadParsedBytes + length > MaxAheadParsedBytes)
             {
                 return;
             }
@@ -1235,6 +1442,21 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
         double.TryParse(candidate, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out double a)
         && double.TryParse(current, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out double b)
         && a > b;
+
+    /// <summary>What loading objects depends on and changes, see <see cref="IConcurrentPageSource.TryBeginRun"/>.</summary>
+    private sealed record LoadState(
+        Dictionary<int, PdfObject> Objects,
+        List<(int Number, PdfObjectStream Stream)> ObjectStreams,
+        List<int> EvictedObjectStreams,
+        Dictionary<int, string?> FailedObjectStreams,
+        long StructuralBytesUsed,
+        bool ChecksumMismatchFound,
+        long AheadParsedBytes,
+        List<int> CachedStreamOrder,
+        Dictionary<int, WeakReference<PdfStream>> LiveStreams,
+        long CachedStreamBytes,
+        PdfCrossReferenceTable? RepairXref,
+        bool RepairAttempted);
 
     /// <summary>Restores the thread's previous token when disposed (see <see cref="ObserveCancellation"/>).</summary>
     internal readonly ref struct CancellationScope(CancellationToken previous)
