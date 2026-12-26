@@ -580,6 +580,9 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
     /// <summary>The per-stream output budget of this document's filter pipeline.</summary>
     internal int MaxDecodedStreamBytes => _filters.MaxDecodedStreamBytes;
 
+    /// <inheritdoc cref="PdfFilterPipeline.AllocatesDecodedData"/>
+    internal bool AllocatesDecodedData(IReadOnlyList<PdfFilterStep> filters) => _filters.AllocatesDecodedData(filters);
+
     /// <summary>True when this document reads its input on demand (<see cref="OpenStreaming"/>).</summary>
     internal bool IsStreamBacked => _backend is not null;
 

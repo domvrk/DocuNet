@@ -245,6 +245,15 @@ public sealed class PdfFilterPipeline
     /// <inheritdoc cref="DecodeStructural(PdfStream, IPdfObjectResolver?, PdfDecodeMeter?, bool)"/>
     public byte[] DecodeStructural(PdfStream stream, IPdfObjectResolver? resolver = null) => DecodeStructural(stream, resolver, meter: null);
 
+    /// <summary>
+    /// True when data decoded with <paramref name="filters"/> is always a new array that nothing else refers to: the
+    /// built-in filters allocate their output, and unfiltered data is copied. A caller's own filter (which may use a
+    /// built-in name) could keep, or have borrowed, the array it returns.
+    /// </summary>
+    internal bool AllocatesDecodedData(IReadOnlyList<PdfFilterStep> filters) =>
+        filters.All(step => step.Name == "Crypt" || (_filters.TryGetValue(step.Name, out IPdfStreamFilter? filter)
+            && filter is FlateDecodeFilter or AsciiHexDecodeFilter or Ascii85DecodeFilter or LzwDecodeFilter or RunLengthDecodeFilter));
+
     private static PdfDictionary? ParmsAt(PdfObject? parms, int index, IPdfObjectResolver? resolver) => parms switch
     {
         PdfDictionary dictionary when index == 0 => dictionary,
