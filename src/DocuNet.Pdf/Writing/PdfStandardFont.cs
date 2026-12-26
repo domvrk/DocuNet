@@ -319,9 +319,12 @@ public static class PdfStandardFontMetrics
         ValidateFontSize(fontSize, nameof(fontSize));
         short[] widths = Widths(font);
         long total = 0;
-        foreach (byte code in Encode(font, text))
+        foreach (Rune rune in text.EnumerateRunes())
         {
-            total += widths[code - FirstCode];
+            if (TryEncodeRune(font, rune, out byte code))
+            {
+                total += widths[code - FirstCode];
+            }
         }
 
         return total * fontSize / 1000.0;
@@ -337,24 +340,17 @@ public static class PdfStandardFontMetrics
     {
         ArgumentNullException.ThrowIfNull(text);
         EnsureDefined(font);
+        if (!text.AsSpan().ContainsAnyExceptInRange(' ', '~'))
+        {
+            return Encoding.ASCII.GetBytes(text); // every font writes printable ASCII as it is
+        }
+
         var bytes = new List<byte>(text.Length);
         foreach (Rune rune in text.EnumerateRunes())
         {
-            if (rune.Value == '\t')
+            if (TryEncodeRune(font, rune, out byte code))
             {
-                bytes.Add((byte)' ');
-            }
-            else if (rune.IsBmp && IsDroppedControl((char)rune.Value))
-            {
-                // C0/C1 controls (and line breaks, which DrawText splits on) have no glyph.
-            }
-            else if (rune.IsBmp)
-            {
-                bytes.Add(EncodeChar(font, (char)rune.Value));
-            }
-            else
-            {
-                bytes.Add(Replacement);
+                bytes.Add(code);
             }
         }
 
@@ -409,6 +405,33 @@ public static class PdfStandardFontMetrics
         {
             throw new ArgumentOutOfRangeException(nameof(font), font, "Unknown standard font.");
         }
+    }
+
+    /// <summary>The code written for <paramref name="rune"/>, or false when it is dropped.</summary>
+    private static bool TryEncodeRune(PdfStandardFont font, Rune rune, out byte code)
+    {
+        if (rune.Value is >= ' ' and <= '~')
+        {
+            code = (byte)rune.Value;
+            return true;
+        }
+
+        if (rune.Value == '\t')
+        {
+            code = (byte)' ';
+            return true;
+        }
+
+        if (!rune.IsBmp)
+        {
+            code = Replacement;
+            return true;
+        }
+
+        // C0/C1 controls (and line breaks, which DrawText splits on) have no glyph.
+        bool dropped = IsDroppedControl((char)rune.Value);
+        code = dropped ? default : EncodeChar(font, (char)rune.Value);
+        return !dropped;
     }
 
     private static byte EncodeChar(PdfStandardFont font, char c)
