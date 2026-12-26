@@ -1,7 +1,6 @@
 using System.Globalization;
 using System.IO.Compression;
 using System.Numerics;
-using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using DocuNet.Core.Codecs;
@@ -45,9 +44,10 @@ namespace DocuNet.Pdf.Writing;
 /// embedded once per document and shared by every page that uses them.
 /// </para>
 /// <para>
-/// Images are encoded when added, so later changes to a <see cref="RasterImage"/> do not affect the document. The same
-/// <see cref="RasterImage"/> drawn several times with <see cref="PdfPageBuilder.DrawImage"/>, on any drawn pages, is
-/// encoded and embedded once (unless its pixels or the encoding options changed in between).
+/// Images are encoded when added, so later changes to a <see cref="RasterImage"/> do not affect the document. Images
+/// that would be stored alike (same pixels, format, ICC profile and encoding options) are encoded and embedded once,
+/// whether they are added with <see cref="AddImagePage"/> or <see cref="PdfPageBuilder.DrawImage"/>, and whether or not
+/// they are the same <see cref="RasterImage"/>. With JPEG compression, their resolution, EXIF and XMP must match too.
 /// <see cref="AddJpegPage"/> embeds existing JPEG files verbatim (no recompression).
 /// </para>
 /// </remarks>
@@ -57,7 +57,10 @@ public sealed class PdfDocumentBuilder
     private const int MaxJpegIccProfileBytes = 255 * JpegEncoder.MaxIccChunkBytes;
 
     private readonly List<IPageEntry> _pages = [];
-    private readonly ImageEntryCache _drawnImages = new();
+    private readonly ImageEntryCache _images = new();
+
+    /// <summary>The last file of each length added with <see cref="AddJpegPage"/>.</summary>
+    private readonly Dictionary<int, ImageEntry> _jpegFiles = [];
 
     /// <summary>The document title (<c>/Title</c> in the <c>/Info</c> dictionary).</summary>
     public string? Title { get; set; }
@@ -89,21 +92,15 @@ public sealed class PdfDocumentBuilder
     public PdfDocumentBuilder AddImagePage(RasterImage image, PdfImageEncodingOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(image);
-        _pages.Add(CreateImagePage(image, options));
+        image = Upright(image);
+        ImageEntry entry = _images.GetOrEncode(image, options);
+        _pages.Add(new ImagePage(PageSize(image.WidthPoints), PageSize(image.HeightPoints), entry));
         return this;
     }
 
-    private static ImagePage CreateImagePage(RasterImage image, PdfImageEncodingOptions? options)
-    {
-        // A PDF image has no EXIF orientation, so the pixels are stored as they are to be shown.
-        if (image.Orientation is { } orientation && orientation != ExifOrientation.TopLeft)
-        {
-            image = image.AutoOrient();
-        }
-
-        ImageEntry entry = EncodeImage(image, options);
-        return new ImagePage(PageSize(image.WidthPoints), PageSize(image.HeightPoints), entry);
-    }
+    /// <summary>A PDF image has no EXIF orientation, so the pixels of an image page are stored as they are to be shown.</summary>
+    private static RasterImage Upright(RasterImage image) =>
+        image.Orientation is { } orientation && orientation != ExifOrientation.TopLeft ? image.AutoOrient() : image;
 
     /// <summary>
     /// Adds a page of <paramref name="size"/> (default <see cref="PdfPageSize.Letter"/>) and lets
@@ -128,7 +125,7 @@ public sealed class PdfDocumentBuilder
         ArgumentNullException.ThrowIfNull(draw);
 
         // The size is validated before the callback runs, so it never draws on a page that cannot be saved.
-        var page = new PdfPageBuilder(ResolveSize(size, nameof(size)), _drawnImages);
+        var page = new PdfPageBuilder(ResolveSize(size, nameof(size)), _images);
         try
         {
             draw(page);
@@ -224,7 +221,7 @@ public sealed class PdfDocumentBuilder
     /// always <c>/DeviceCMYK</c>; when an Adobe <c>APP14</c> marker says that their inks are stored inverted, the image gets
     /// an inverting <c>/Decode</c> array. When the file has an EXIF orientation, the image is placed with the matching
     /// rotation or reflection so that the page shows it upright; orientations 5–8 swap the page's width and height. The
-    /// JPEG data itself is never changed.
+    /// JPEG data itself is never changed. Adding the same file again embeds it only once.
     /// </remarks>
     /// <param name="jpegBytes">
     /// A complete baseline, extended sequential or progressive JPEG file (8-bit; 1, 3 or 4 components; the formats
@@ -232,7 +229,10 @@ public sealed class PdfDocumentBuilder
     /// </param>
     /// <param name="dpiX">Horizontal resolution of the stored image (before any EXIF orientation); defaults to the JFIF density, else the EXIF resolution, or 72 DPI.</param>
     /// <param name="dpiY">Vertical resolution of the stored image (before any EXIF orientation); defaults to the JFIF density, else the EXIF resolution, or 72 DPI.</param>
-    /// <exception cref="DocuNet.Imaging.ImageCodecException">The data is not a supported JPEG file.</exception>
+    /// <exception cref="DocuNet.Imaging.ImageCodecException">
+    /// The data is not a supported JPEG file, or its header states more pixels than any <see cref="DocuNet.Imaging.ImageDecodeLimits"/>
+    /// allow to decode (over <see cref="Array.MaxLength"/> bytes).
+    /// </exception>
     public PdfDocumentBuilder AddJpegPage(ReadOnlyMemory<byte> jpegBytes, double? dpiX = null, double? dpiY = null)
     {
         JpegHeaderInfo info = JpegHeaderInfo.Read(jpegBytes.Span);
@@ -241,6 +241,28 @@ public sealed class PdfDocumentBuilder
         ValidateDpi(resolvedX, nameof(dpiX));
         ValidateDpi(resolvedY, nameof(dpiY));
 
+        // Everything is validated before the file is remembered, so a rejected one neither stays in memory nor replaces
+        // the accepted file of the same length.
+        double width = PageSize(info.Width * 72.0 / resolvedX);
+        double height = PageSize(info.Height * 72.0 / resolvedY);
+
+        // The stored data is the file itself, so files are compared directly. Only the last file of the same length is
+        // looked at: that finds repeated files without comparing every file to every other one.
+        ReadOnlySpan<byte> file = jpegBytes.Span;
+        if (!_jpegFiles.TryGetValue(file.Length, out ImageEntry? entry) || !file.SequenceEqual(entry.Data))
+        {
+            entry = CreateJpegEntry(file, info);
+            _jpegFiles[file.Length] = entry;
+        }
+
+        _pages.Add(info.Orientation.SwapsAxes()
+            ? new ImagePage(height, width, entry, info.Orientation)
+            : new ImagePage(width, height, entry, info.Orientation));
+        return this;
+    }
+
+    private static ImageEntry CreateJpegEntry(ReadOnlySpan<byte> file, JpegHeaderInfo info)
+    {
         string colorSpace = info.Components switch
         {
             1 => "DeviceGray",
@@ -258,15 +280,10 @@ public sealed class PdfDocumentBuilder
 
         // The JPEG's own APP2 ICC profile (read without touching the bytes, which are embedded verbatim) becomes the
         // image's /ICCBased color space when it fits the component count.
-        byte[]? profile = info.Components == 4 ? null : JpegDecoder.ReadIccProfile(jpegBytes.Span, MaxJpegIccProfileBytes);
+        byte[]? profile = info.Components == 4 ? null : JpegDecoder.ReadIccProfile(file, MaxJpegIccProfileBytes);
         PixelFormat format = info.Components == 1 ? PixelFormat.Gray8 : PixelFormat.Rgb24;
-        var entry = new ImageEntry(entries, jpegBytes.ToArray(), SoftMask: null, profile is not null && IccProfile.IsCompatible(profile, format) ? profile : null);
-        double width = PageSize(info.Width * 72.0 / resolvedX);
-        double height = PageSize(info.Height * 72.0 / resolvedY);
-        _pages.Add(info.Orientation.SwapsAxes()
-            ? new ImagePage(height, width, entry, info.Orientation)
-            : new ImagePage(width, height, entry, info.Orientation));
-        return this;
+        return new ImageEntry(
+            entries, file.ToArray(), SoftMask: null, profile is not null && IccProfile.IsCompatible(profile, format) ? profile : null);
     }
 
     /// <summary>
@@ -326,7 +343,8 @@ public sealed class PdfDocumentBuilder
     /// <summary>
     /// Writes image pages straight to <paramref name="output"/> as they are produced, holding only the current page's
     /// encoded image: the forward-only counterpart of <see cref="AddImagePage"/> followed by <see cref="Save"/>, with
-    /// identical output (same objects, ICC profile deduplication, and this builder's <c>/Info</c> metadata).
+    /// identical output (same objects, image and ICC profile deduplication, and this builder's <c>/Info</c> metadata). Only
+    /// the keys and references of written images are kept to find repeated ones, not their data.
     /// </summary>
     /// <param name="output">The destination; it need not be seekable.</param>
     /// <param name="pages">The pages, rendered in order: each is rendered, encoded and written (and its raster dropped)
@@ -347,7 +365,7 @@ public sealed class PdfDocumentBuilder
         var stream = new PageStream(new PdfWriter(output));
         for (int i = 0; i < pages.Count; i++)
         {
-            WritePage(stream, RenderImagePage(pages[i], dpi, options));
+            WriteStreamedPage(stream, RenderImagePage(stream, pages[i], dpi, options));
         }
 
         Finish(stream, BuildInfo());
@@ -422,7 +440,7 @@ public sealed class PdfDocumentBuilder
 
             // Rendered and encoded out of line, so no reference to the raster is captured by this state machine; only
             // the page's serialized objects are queued, then written.
-            WritePage(stream, RenderImagePage(pages[i], dpi, options, cancellationToken));
+            WriteStreamedPage(stream, RenderImagePage(stream, pages[i], dpi, options, cancellationToken));
             await stream.Writer.WritePendingAsync(cancellationToken).ConfigureAwait(false);
         }
 
@@ -432,18 +450,36 @@ public sealed class PdfDocumentBuilder
     }
 
     /// <summary>
-    /// Renders and encodes one page. Kept out of line so the page's <see cref="RasterImage"/> is only referenced from
-    /// this frame and becomes unreachable as soon as its encoded image exists.
+    /// Renders one page and encodes it unless the same image is already written. Kept out of line so the page's
+    /// <see cref="RasterImage"/> is only referenced from this frame and becomes unreachable as soon as its encoded image exists.
     /// </summary>
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-    private static ImagePage RenderImagePage(
-        DocumentPage page, double dpi, PdfImageEncodingOptions? options, CancellationToken cancellationToken = default) =>
-        CreateImagePage(page.RenderToRaster(dpi, cancellationToken), options);
+    private static StreamedImagePage RenderImagePage(
+        PageStream stream, DocumentPage page, double dpi, PdfImageEncodingOptions? options, CancellationToken cancellationToken = default)
+    {
+        RasterImage image = Upright(page.RenderToRaster(dpi, cancellationToken));
+        ImageContentKey key = stream.ImageHasher.GetKey(image, options ?? PdfImageEncodingOptions.Default);
+        ImageEntry? unwritten = stream.StreamedImages.ContainsKey(key) ? null : EncodeImage(image, options);
+        return new StreamedImagePage(PageSize(image.WidthPoints), PageSize(image.HeightPoints), key, unwritten);
+    }
+
+    /// <summary>Writes one page of <see cref="StreamImagePages"/>, with its image if that is not written yet.</summary>
+    private static void WriteStreamedPage(PageStream stream, StreamedImagePage page)
+    {
+        if (page.UnwrittenImage is { } entry)
+        {
+            stream.StreamedImages.Add(page.Key, WriteImage(stream.Writer, entry, stream.Resources.IccStreams));
+        }
+
+        PdfIndirectReference image = stream.StreamedImages[page.Key];
+        stream.Kids.Add(WriteImagePage(stream.Writer, page.Width, page.Height, ExifOrientation.TopLeft, image, stream.PagesRoot));
+    }
 
     /// <summary>Writes one page (and the resources it needs that are not written yet) and records it in the page tree.</summary>
     private static void WritePage(PageStream stream, IPageEntry page) => stream.Kids.Add(page switch
     {
-        ImagePage image => WriteImagePage(stream.Writer, image, stream.PagesRoot, stream.Resources),
+        ImagePage image => WriteImagePage(
+            stream.Writer, image.Width, image.Height, image.Orientation, WriteSharedImage(stream.Writer, image.Image, stream.Resources), stream.PagesRoot),
         DrawnPage drawn => WriteDrawnPage(stream.Writer, drawn, stream.PagesRoot, stream.Resources),
         _ => throw new InvalidOperationException("Unknown page kind."),
     });
@@ -512,13 +548,12 @@ public sealed class PdfDocumentBuilder
         return entry;
     }
 
-    private static PdfIndirectReference WriteImagePage(PdfWriter writer, ImagePage page, PdfIndirectReference parent, SharedResources shared)
+    /// <summary>Writes a page showing the already written <paramref name="image"/> over its whole area.</summary>
+    private static PdfIndirectReference WriteImagePage(
+        PdfWriter writer, double width, double height, ExifOrientation orientation, PdfIndirectReference image, PdfIndirectReference parent)
     {
-        PdfIndirectReference image = WriteImage(writer, page.Image, shared.IccStreams);
-
-        string width = PdfWriter.FormatReal(page.Width);
-        string height = PdfWriter.FormatReal(page.Height);
-        byte[] content = Encoding.ASCII.GetBytes($"q {PlacementMatrix(page.Orientation, width, height)} cm /Im0 Do Q\n");
+        string matrix = PlacementMatrix(orientation, PdfWriter.FormatReal(width), PdfWriter.FormatReal(height));
+        byte[] content = Encoding.ASCII.GetBytes($"q {matrix} cm /Im0 Do Q\n");
         PdfIndirectReference contents = writer.WriteObject(new PdfStream(PdfDictionary.Empty, content));
 
         PdfDictionary resources = Dict(
@@ -528,7 +563,7 @@ public sealed class PdfDocumentBuilder
         return writer.WriteObject(Dict(
             ("Type", new PdfName("Page")),
             ("Parent", parent),
-            ("MediaBox", new PdfArray(new PdfInteger(0), new PdfInteger(0), Number(page.Width), Number(page.Height))),
+            ("MediaBox", new PdfArray(new PdfInteger(0), new PdfInteger(0), Number(width), Number(height))),
             ("Resources", resources),
             ("Contents", contents)));
     }
@@ -583,14 +618,7 @@ public sealed class PdfDocumentBuilder
             var images = new List<KeyValuePair<string, PdfObject>>(page.Images.Count);
             foreach ((string name, ImageEntry image) in page.Images)
             {
-                // An entry drawn on several pages (PdfPageBuilder.DrawImageEntry) is written once.
-                if (!shared.Images.TryGetValue(image, out PdfIndirectReference? reference))
-                {
-                    reference = WriteImage(writer, image, shared.IccStreams);
-                    shared.Images[image] = reference;
-                }
-
-                images.Add(new(name, reference));
+                images.Add(new(name, WriteSharedImage(writer, image, shared)));
             }
 
             resources.Add(new("XObject", new PdfDictionary(images)));
@@ -697,6 +725,18 @@ public sealed class PdfDocumentBuilder
         return reference;
 
         static PdfObject Alpha(byte value) => new PdfReal(Math.Round(value / 255.0, 4));
+    }
+
+    /// <summary>Writes an image once per document: pages showing the same entry reference one object.</summary>
+    private static PdfIndirectReference WriteSharedImage(PdfWriter writer, ImageEntry image, SharedResources shared)
+    {
+        if (!shared.Images.TryGetValue(image, out PdfIndirectReference? reference))
+        {
+            reference = WriteImage(writer, image, shared.IccStreams);
+            shared.Images[image] = reference;
+        }
+
+        return reference;
     }
 
     private static PdfIndirectReference WriteImage(PdfWriter writer, ImageEntry image, Dictionary<string, PdfIndirectReference> iccStreams)
@@ -1060,51 +1100,39 @@ public sealed class PdfDocumentBuilder
     private sealed record ImagePage(
         double Width, double Height, ImageEntry Image, ExifOrientation Orientation = ExifOrientation.TopLeft) : IPageEntry;
 
+    /// <summary>A page of <see cref="StreamImagePages"/>.</summary>
+    /// <param name="Width">The page width in points.</param>
+    /// <param name="Height">The page height in points.</param>
+    /// <param name="Key">Identifies the image.</param>
+    /// <param name="UnwrittenImage">The image, or null when an earlier page already wrote the same one.</param>
+    private sealed record StreamedImagePage(double Width, double Height, ImageContentKey Key, ImageEntry? UnwrittenImage);
+
     /// <summary>
-    /// The images drawn on the pages of one document, so that drawing the same <see cref="RasterImage"/> again reuses its
-    /// encoded entry (which the document writes once).
+    /// The images of one document, so that adding or drawing an image again reuses its encoded entry (which the document
+    /// writes once), also when it is another <see cref="RasterImage"/> with the same content.
     /// </summary>
     /// <remarks>
-    /// Images are matched by reference, and by a hash of their pixels, which may be changed between two drawings. Bytes of
-    /// the buffer that belong to no pixel (past the last row, or <c>Mono1</c> row padding) do not count. The table
-    /// holds them weakly: only the encoded data of a drawn image is kept until the document is saved, not its pixels.
+    /// Images are matched by <see cref="ImageContentKey"/>, computed anew each time because pixels may be changed between
+    /// two drawings. No pixels are kept, and the entries are held weakly: the pages showing them keep them alive, so those
+    /// of a page that was never added (its drawing threw) are released.
     /// </remarks>
     internal sealed class ImageEntryCache
     {
-        private readonly ConditionalWeakTable<RasterImage, List<(PdfImageEncodingOptions Options, byte[] PixelHash, ImageEntry Entry)>> _entries = [];
+        private readonly ImageContentHasher _hasher = new();
+        private readonly Dictionary<ImageContentKey, WeakReference<ImageEntry>> _entries = [];
 
-        /// <summary><see cref="EncodeImage"/>, or its earlier result for the same image, pixels and options.</summary>
+        /// <summary><see cref="EncodeImage"/>, or its earlier result for the same content and options.</summary>
         public ImageEntry GetOrEncode(RasterImage image, PdfImageEncodingOptions? options)
         {
-            options ??= PdfImageEncodingOptions.Default;
-            byte[] hash = HashPixels(image);
-            if (_entries.TryGetValue(image, out var known))
+            ImageContentKey key = _hasher.GetKey(image, options ?? PdfImageEncodingOptions.Default);
+            if (_entries.TryGetValue(key, out WeakReference<ImageEntry>? known) && known.TryGetTarget(out ImageEntry? entry))
             {
-                foreach ((PdfImageEncodingOptions knownOptions, byte[] knownHash, ImageEntry knownEntry) in known)
-                {
-                    if (knownOptions == options && knownHash.AsSpan().SequenceEqual(hash))
-                    {
-                        return knownEntry;
-                    }
-                }
+                return entry;
             }
 
-            ImageEntry entry = EncodeImage(image, options);
-            if (known is null)
-            {
-                known = [];
-                _entries.Add(image, known);
-            }
-
-            known.Add((options, hash, entry));
+            entry = EncodeImage(image, options);
+            _entries[key] = new WeakReference<ImageEntry>(entry);
             return entry;
-        }
-
-        private static byte[] HashPixels(RasterImage image)
-        {
-            // Converting to the same format copies the rows with zeroed padding bits.
-            bool padded = image.Format == PixelFormat.Mono1 && image.Width % 8 != 0;
-            return SHA256.HashData(Pixels(padded ? image.ConvertTo(PixelFormat.Mono1) : image));
         }
     }
 
@@ -1144,6 +1172,12 @@ public sealed class PdfDocumentBuilder
         public List<PdfObject> Kids { get; } = [];
 
         public SharedResources Resources { get; } = new();
+
+        /// <summary>Computes the keys of <see cref="StreamedImages"/>.</summary>
+        public ImageContentHasher ImageHasher { get; } = new();
+
+        /// <summary>The images written by <see cref="StreamImagePages"/>.</summary>
+        public Dictionary<ImageContentKey, PdfIndirectReference> StreamedImages { get; } = [];
     }
 
     /// <summary>Objects written once per document and shared by every page that uses them.</summary>

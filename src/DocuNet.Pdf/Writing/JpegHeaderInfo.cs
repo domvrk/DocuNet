@@ -22,7 +22,7 @@ internal readonly record struct JpegHeaderInfo(
     /// can decode again on extraction is accepted: 8-bit baseline (<c>SOF0</c>), extended sequential (<c>SOF1</c>) or
     /// progressive (<c>SOF2</c>) frames with 1, 3 or 4 components.
     /// </summary>
-    /// <exception cref="ImageCodecException">The data is not a JPEG, is truncated, or uses an unsupported frame.</exception>
+    /// <exception cref="ImageCodecException">The data is not a JPEG, is truncated, uses an unsupported frame, or is too large to ever be decoded.</exception>
     public static JpegHeaderInfo Read(ReadOnlySpan<byte> data)
     {
         if (data.Length < 4 || data[0] != 0xFF || data[1] != 0xD8)
@@ -165,6 +165,16 @@ internal readonly record struct JpegHeaderInfo(
         if (components is not (1 or 3 or 4))
         {
             throw new ImageCodecException($"JPEG: unsupported component count {components} (1, 3 or 4 supported)");
+        }
+
+        // Width, height and components are read from the file: a tiny one can claim 65535 x 65535 pixels. The default
+        // decode limits are not applied, because large photos exceed them and can be read back with higher ones; what
+        // does not fit an array cannot be decoded with any limits.
+        long decodedBytes = (long)width * height * components;
+        if (decodedBytes > Array.MaxLength)
+        {
+            throw ImageCodecException.PixelLimitExceeded(
+                $"JPEG: a {width}x{height} image with {components} component(s) needs {decodedBytes} bytes, more than can be decoded");
         }
 
         if (segment.Length < 6 + (3 * components))
