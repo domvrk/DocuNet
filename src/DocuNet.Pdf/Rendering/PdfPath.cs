@@ -307,7 +307,8 @@ internal sealed class PdfPath
     /// <summary>Clamps a transformed coordinate to ±<see cref="MaxCoordinate"/> (NaN becomes 0).</summary>
     public static double ClampCoordinate(double value) => double.IsNaN(value) ? 0 : Math.Clamp(value, -MaxCoordinate, MaxCoordinate);
 
-    private static (double X, double Y) Transform(PdfMatrix m, double x, double y)
+    /// <summary>Applies <paramref name="m"/> to a point and clamps the result (see <see cref="ClampCoordinate"/>).</summary>
+    public static (double X, double Y) Transform(PdfMatrix m, double x, double y)
     {
         (double tx, double ty) = m.Apply(x, y);
         return (ClampCoordinate(tx), ClampCoordinate(ty));
@@ -338,7 +339,18 @@ internal sealed class PdfPath
 /// <summary>A flattened subpath: a list of points, optionally closed.</summary>
 internal sealed class Polyline
 {
-    private readonly List<double> _xy = [];
+    private readonly List<double> _xy;
+
+    public Polyline()
+    {
+        _xy = [];
+    }
+
+    /// <summary>An empty polyline with room for <paramref name="capacity"/> points.</summary>
+    private Polyline(int capacity)
+    {
+        _xy = new List<double>(2 * capacity);
+    }
 
     /// <summary>The number of points.</summary>
     public int Count => _xy.Count / 2;
@@ -359,11 +371,11 @@ internal sealed class Polyline
     /// <summary>Returns a copy with every point transformed.</summary>
     public Polyline Transform(PdfMatrix m)
     {
-        var result = new Polyline { Closed = Closed };
+        var result = new Polyline(Count) { Closed = Closed };
         for (int i = 0; i < Count; i++)
         {
-            (double x, double y) = m.Apply(X(i), Y(i));
-            result.Add(PdfPath.ClampCoordinate(x), PdfPath.ClampCoordinate(y));
+            (double x, double y) = PdfPath.Transform(m, X(i), Y(i));
+            result.Add(x, y);
         }
 
         return result;

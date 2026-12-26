@@ -84,12 +84,18 @@ internal sealed class ClipRegion
         budget.Allocate(bounds.Area); // every mask counts against the page's total buffer budget
         budget.AddWork(bounds.Area);
         byte[] mask = new byte[bounds.Area];
-        int width = bounds.Width;
-        rasterizer.Fill(polygons, rule, bounds, budget, (y, x0, coverage) =>
+        rasterizer.Fill(polygons, rule, bounds, budget, new MaskSink(this, bounds, mask));
+        return new ClipRegion(bounds, mask);
+    }
+
+    /// <summary>Writes coverage, multiplied by the outer region's, into the mask of <paramref name="Area"/>.</summary>
+    private readonly record struct MaskSink(ClipRegion Outer, PixelRect Area, byte[] Mask) : ICoverageSink
+    {
+        public void AddRow(int y, int x0, ReadOnlySpan<float> coverage)
         {
-            Span<byte> row = mask.AsSpan(((y - bounds.Y0) * width) + (x0 - bounds.X0), coverage.Length);
-            ReadOnlySpan<byte> outer = MaskRow(y);
-            int outerOffset = x0 - Bounds.X0;
+            Span<byte> row = Mask.AsSpan(((y - Area.Y0) * Area.Width) + (x0 - Area.X0), coverage.Length);
+            ReadOnlySpan<byte> outer = Outer.MaskRow(y);
+            int outerOffset = x0 - Outer.Bounds.X0;
             for (int i = 0; i < coverage.Length; i++)
             {
                 int value = (int)((coverage[i] * 255) + 0.5f);
@@ -100,8 +106,6 @@ internal sealed class ClipRegion
 
                 row[i] = (byte)value;
             }
-        });
-
-        return new ClipRegion(bounds, mask);
+        }
     }
 }

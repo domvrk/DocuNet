@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace DocuNet.Pdf.Rendering;
 
 /// <summary>How the inside of a self-intersecting or nested path is decided (§8.5.3.3).</summary>
@@ -33,8 +35,15 @@ internal readonly record struct PixelRect(int X0, int Y0, int X1, int Y1)
     private static int CeilingClamp(double value) => double.IsNaN(value) ? 0 : (int)Math.Clamp(Math.Ceiling(value), -1e9, 1e9);
 }
 
-/// <summary>Receives one row of anti-aliased coverage: <c>coverage[i]</c> (0..1) belongs to pixel <c>(x0 + i, y)</c>.</summary>
-internal delegate void CoverageRowHandler(int y, int x0, ReadOnlySpan<float> coverage);
+/// <summary>
+/// Receives the coverage of a <see cref="ScanlineRasterizer"/> fill. Implemented by structs, so painting a shape (a page
+/// of text fills thousands) allocates neither a closure nor a delegate.
+/// </summary>
+internal interface ICoverageSink
+{
+    /// <summary>Receives one row of anti-aliased coverage: <c>coverage[i]</c> (0..1) belongs to pixel <c>(x0 + i, y)</c>.</summary>
+    void AddRow(int y, int x0, ReadOnlySpan<float> coverage);
+}
 
 /// <summary>
 /// An anti-aliasing polygon scan converter. Each pixel row is sampled on <see cref="SubSamples"/> horizontal
@@ -57,6 +66,10 @@ internal sealed class ScanlineRasterizer
     private double[] _crossX = new double[16];
     private int[] _crossDir = new int[16];
 
+    // The transformed points (x, y pairs) of the polygons being filled, and the end of each polygon in them.
+    private readonly List<double> _points = [];
+    private readonly List<int> _polygonEnds = [];
+
     /// <summary>The bounds of <paramref name="polygons"/>, rounded outwards to whole pixels.</summary>
     public static PixelRect Bounds(List<Polyline> polygons)
     {
@@ -77,10 +90,11 @@ internal sealed class ScanlineRasterizer
 
     /// <summary>
     /// Scan-converts <paramref name="polygons"/> (each implicitly closed) inside <paramref name="clip"/> and calls
-    /// <paramref name="handler"/> for every row that has coverage.
+    /// <paramref name="sink"/> for every row that has coverage.
     /// </summary>
     /// <exception cref="DocuNet.Imaging.ImageCodecException">The work exceeds <paramref name="budget"/>.</exception>
-    public void Fill(List<Polyline> polygons, FillRule rule, PixelRect clip, RenderBudget budget, CoverageRowHandler handler)
+    public void Fill<TSink>(List<Polyline> polygons, FillRule rule, PixelRect clip, RenderBudget budget, TSink sink)
+        where TSink : struct, ICoverageSink
     {
         PixelRect area = Bounds(polygons).Intersect(clip);
         if (area.IsEmpty)
@@ -89,6 +103,32 @@ internal sealed class ScanlineRasterizer
         }
 
         BuildEdges(polygons, area);
+        Scan(rule, area, budget, sink);
+    }
+
+    /// <summary>
+    /// Like <see cref="Fill{TSink}(List{Polyline}, FillRule, PixelRect, RenderBudget, TSink)"/> for polygons that are first
+    /// mapped to device space by <paramref name="transform"/>: the same coverage and the same work as filling
+    /// <see cref="Polyline.Transform"/> copies, without allocating them.
+    /// </summary>
+    /// <exception cref="DocuNet.Imaging.ImageCodecException">The work exceeds <paramref name="budget"/>.</exception>
+    public void Fill<TSink>(List<Polyline> polygons, PdfMatrix transform, FillRule rule, PixelRect clip, RenderBudget budget, TSink sink)
+        where TSink : struct, ICoverageSink
+    {
+        PixelRect area = TransformPoints(polygons, transform).Intersect(clip);
+        if (area.IsEmpty)
+        {
+            return;
+        }
+
+        BuildEdgesFromPoints(area);
+        Scan(rule, area, budget, sink);
+    }
+
+    /// <summary>Scan-converts <see cref="_edges"/> inside <paramref name="area"/>.</summary>
+    private void Scan<TSink>(FillRule rule, PixelRect area, RenderBudget budget, TSink sink)
+        where TSink : struct, ICoverageSink
+    {
         if (_edges.Count == 0)
         {
             return;
@@ -131,7 +171,7 @@ internal sealed class ScanlineRasterizer
                 continue;
             }
 
-            EmitRow(y, area.X0, width, touchedMin, touchedMax, handler);
+            EmitRow(y, area.X0, width, touchedMin, touchedMax, sink);
         }
     }
 
@@ -156,8 +196,60 @@ internal sealed class ScanlineRasterizer
             }
         }
 
-        _edges.Sort(static (a, b) => a.Y0.CompareTo(b.Y0));
+        SortEdges();
     }
+
+    /// <summary>Fills <see cref="_points"/> with the transformed polygons and returns their <see cref="Bounds"/>.</summary>
+    private PixelRect TransformPoints(List<Polyline> polygons, PdfMatrix transform)
+    {
+        _points.Clear();
+        _polygonEnds.Clear();
+        double minX = double.MaxValue, minY = double.MaxValue, maxX = double.MinValue, maxY = double.MinValue;
+        foreach (Polyline polygon in polygons)
+        {
+            for (int i = 0; i < polygon.Count; i++)
+            {
+                (double x, double y) = PdfPath.Transform(transform, polygon.X(i), polygon.Y(i));
+                _points.Add(x);
+                _points.Add(y);
+                minX = Math.Min(minX, x);
+                maxX = Math.Max(maxX, x);
+                minY = Math.Min(minY, y);
+                maxY = Math.Max(maxY, y);
+            }
+
+            _polygonEnds.Add(_points.Count);
+        }
+
+        return minX > maxX ? default : PixelRect.Enclosing(minX, minY, maxX, maxY);
+    }
+
+    /// <summary><see cref="BuildEdges"/> for the polygons in <see cref="_points"/>: the same edges in the same order.</summary>
+    private void BuildEdgesFromPoints(PixelRect area)
+    {
+        _edges.Clear();
+        ReadOnlySpan<double> points = CollectionsMarshal.AsSpan(_points);
+        int start = 0;
+        foreach (int end in _polygonEnds)
+        {
+            ReadOnlySpan<double> polygon = points[start..end];
+            start = end;
+            if (polygon.Length < 4)
+            {
+                continue; // fewer than two points
+            }
+
+            for (int i = 0; i < polygon.Length; i += 2)
+            {
+                int j = i + 2 == polygon.Length ? 0 : i + 2;
+                AddEdge(polygon[i], polygon[i + 1], polygon[j], polygon[j + 1], area);
+            }
+        }
+
+        SortEdges();
+    }
+
+    private void SortEdges() => _edges.Sort(static (a, b) => a.Y0.CompareTo(b.Y0));
 
     private void AddEdge(double xa, double ya, double xb, double yb, PixelRect area)
     {
@@ -253,7 +345,7 @@ internal sealed class ScanlineRasterizer
 
     /// <summary>
     /// Adds a span <c>[a, b)</c> (local pixel coordinates) of one sub-scanline: partial cells get their exact
-    /// fraction, whole cells go into a difference array that <see cref="EmitRow"/> integrates.
+    /// fraction, whole cells go into a difference array that <see cref="EmitRow{TSink}"/> integrates.
     /// </summary>
     private void AddSpan(double a, double b, int width, ref int touchedMin, ref int touchedMax)
     {
@@ -282,7 +374,8 @@ internal sealed class ScanlineRasterizer
         touchedMax = Math.Max(touchedMax, Math.Min(ib, width - 1));
     }
 
-    private void EmitRow(int y, int x0, int width, int touchedMin, int touchedMax, CoverageRowHandler handler)
+    private void EmitRow<TSink>(int y, int x0, int width, int touchedMin, int touchedMax, TSink sink)
+        where TSink : struct, ICoverageSink
     {
         float running = 0;
         for (int i = 0; i < touchedMin; i++)
@@ -298,7 +391,7 @@ internal sealed class ScanlineRasterizer
             _row[i] = Math.Clamp(_cover[cell] + running, 0f, 1f);
         }
 
-        handler(y, x0 + touchedMin, _row.AsSpan(0, count));
+        sink.AddRow(y, x0 + touchedMin, _row.AsSpan(0, count));
     }
 
     private void EnsureCapacity(int size)

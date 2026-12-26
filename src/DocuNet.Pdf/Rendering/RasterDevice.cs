@@ -198,9 +198,10 @@ internal sealed class RasterDevice : IRenderDevice
             return;
         }
 
-        var polygons = glyph.Polygons.ConvertAll(p => p.Transform(m));
-        _budget.AddWork(polygons.Count);
-        Paint(polygons, FillRule.NonZero, useStrokeColor ? state.StrokeColor : state.FillColor, alpha, state.Clip!);
+        _budget.AddWork(glyph.Polygons.Count);
+        ClipRegion clip = state.Clip!;
+        var sink = new PaintSink(_canvas, clip, useStrokeColor ? state.StrokeColor : state.FillColor, ToOpacity(alpha));
+        _rasterizer.Fill(glyph.Polygons, m, FillRule.NonZero, clip.Bounds, _budget, sink);
     }
 
     private static bool CanPaint(GraphicsState state, double alpha) => alpha > 0 && state.Clip is { IsEmpty: false };
@@ -210,26 +211,10 @@ internal sealed class RasterDevice : IRenderDevice
     private static bool IsNearInteger(double value) => Math.Abs(value - Math.Round(value)) <= 0.01;
 
     /// <summary>Scan-converts device-space polygons and blends the color through the coverage and the clip.</summary>
-    private void Paint(List<Polyline> polygons, FillRule rule, RgbColor color, double alpha, ClipRegion clip)
-    {
-        float opacity = (float)Math.Clamp(alpha, 0, 1);
-        _rasterizer.Fill(polygons, rule, clip.Bounds, _budget, (y, x0, coverage) =>
-        {
-            Span<byte> row = _canvas.GetRowSpan(y);
-            ReadOnlySpan<byte> mask = clip.MaskRow(y);
-            int maskOffset = x0 - clip.Bounds.X0;
-            for (int i = 0; i < coverage.Length; i++)
-            {
-                float a = coverage[i] * opacity;
-                if (!mask.IsEmpty)
-                {
-                    a *= mask[maskOffset + i] / 255f;
-                }
+    private void Paint(List<Polyline> polygons, FillRule rule, RgbColor color, double alpha, ClipRegion clip) =>
+        _rasterizer.Fill(polygons, rule, clip.Bounds, _budget, new PaintSink(_canvas, clip, color, ToOpacity(alpha)));
 
-                Blend(row, (x0 + i) * 3, color, (int)((a * 255) + 0.5f));
-            }
-        });
-    }
+    private static float ToOpacity(double alpha) => (float)Math.Clamp(alpha, 0, 1);
 
     private static void Blend(Span<byte> row, int offset, RgbColor color, int alpha)
     {
@@ -395,6 +380,27 @@ internal sealed class RasterDevice : IRenderDevice
         }
 
         return rgba;
+    }
+
+    /// <summary>Blends a color onto the canvas through the coverage and the clip.</summary>
+    private readonly record struct PaintSink(RasterImage Canvas, ClipRegion Clip, RgbColor Color, float Opacity) : ICoverageSink
+    {
+        public void AddRow(int y, int x0, ReadOnlySpan<float> coverage)
+        {
+            Span<byte> row = Canvas.GetRowSpan(y);
+            ReadOnlySpan<byte> mask = Clip.MaskRow(y);
+            int maskOffset = x0 - Clip.Bounds.X0;
+            for (int i = 0; i < coverage.Length; i++)
+            {
+                float a = coverage[i] * Opacity;
+                if (!mask.IsEmpty)
+                {
+                    a *= mask[maskOffset + i] / 255f;
+                }
+
+                Blend(row, (x0 + i) * 3, Color, (int)((a * 255) + 0.5f));
+            }
+        }
     }
 
     private readonly record struct ImagePaint(ImageSampler Sampler, PdfMatrix Inverse, bool IsStencil, RgbColor Fill, double Opacity);
