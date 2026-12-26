@@ -193,80 +193,8 @@ public sealed partial class RasterImage
     public RasterImage EdgeDetection(EdgeDetectorMode mode = EdgeDetectorMode.Sobel)
     {
         ThrowIfUndefined(mode, nameof(mode));
-        (float side, float center) = mode switch
-        {
-            EdgeDetectorMode.Prewitt => (1f, 1f),
-            EdgeDetectorMode.Scharr => (3f, 10f),
-            _ => (1f, 2f),
-        };
-
         RasterImage result = CreateSameShape();
-        int channels = Format.GetChannelCount();
-        int colors = Format.HasAlpha() ? channels - 1 : channels;
-        double[] straight = Format.HasAlpha() ? new double[Width * channels] : [];
-        int rowLength = Width * channels;
-        float[] above = new float[rowLength];
-        float[] current = new float[rowLength];
-        float[] below = new float[rowLength];
-        double[] output = new double[rowLength];
-        RasterFilters.DecodeRow(this, 0, current);
-        current.CopyTo(above, 0);
-
-        for (int y = 0; y < Height; y++)
-        {
-            if (y + 1 < Height)
-            {
-                RasterFilters.DecodeRow(this, y + 1, below);
-            }
-            else
-            {
-                current.CopyTo(below, 0);
-            }
-
-            for (int x = 0; x < Width; x++)
-            {
-                int l = Math.Max(x - 1, 0) * channels;
-                int m = x * channels;
-                int r = Math.Min(x + 1, Width - 1) * channels;
-                for (int c = 0; c < colors; c++)
-                {
-                    float magnitude;
-                    if (mode == EdgeDetectorMode.Laplacian)
-                    {
-                        magnitude = Math.Abs(above[m + c] + below[m + c] + current[l + c] + current[r + c] - (4 * current[m + c]));
-                    }
-                    else
-                    {
-                        float gx = (side * (above[r + c] - above[l + c])) + (center * (current[r + c] - current[l + c])) + (side * (below[r + c] - below[l + c]));
-                        float gy = (side * (below[l + c] - above[l + c])) + (center * (below[m + c] - above[m + c])) + (side * (below[r + c] - above[r + c]));
-                        magnitude = MathF.Sqrt((gx * gx) + (gy * gy));
-                    }
-
-                    output[m + c] = magnitude;
-                }
-            }
-
-            Span<byte> dst = result.GetRowSpan(y);
-            if (Format.HasAlpha())
-            {
-                // Straight colors with the source alpha (not an un-premultiplication of the magnitudes); a transparent
-                // source pixel stays transparent black.
-                RasterFilters.DecodeStraightRow(this, y, straight);
-                for (int i = colors; i < rowLength; i += channels)
-                {
-                    output[i] = straight[i];
-                }
-
-                RasterFilters.EncodeStraightRow(output, Format, dst, Width);
-            }
-            else
-            {
-                RasterFilters.EncodeRow(output, Format, dst, Width);
-            }
-
-            (above, current, below) = (current, below, above);
-        }
-
+        RasterEdgeDetector.Detect(this, result, mode);
         return result;
     }
 

@@ -291,5 +291,5 @@ internal static class PixelAccess
     /// The tolerance, in 16-bit steps, under which <see cref="ScaledToU16"/> treats a value as an exact half: far above the
     /// floating-point drift of the <c>/ 257</c> scale (about 1e-11 at 65535) and far below any meaningful fraction.
     /// </summary>
-    private const double MidpointSlack = 1e-7;
+    internal const double MidpointSlack = 1e-7;
 }
