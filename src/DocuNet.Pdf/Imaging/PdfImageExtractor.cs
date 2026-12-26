@@ -520,7 +520,7 @@ public static class PdfImageExtractor
             }
 
             long decodeBudget = Math.Min(limits.MaxPixelBufferBytes, expected + height + Math.Max(4096, expected / 16));
-            samples = DecodeStreamData(image, decodeBudget, warnings.CancellationToken).Data;
+            samples = DecodeStreamData(image, decodeBudget, warnings.CancellationToken, expected).Data;
         }
         else
         {
@@ -1346,11 +1346,12 @@ public static class PdfImageExtractor
         }
     }
 
-    private static PdfDecodedStream DecodeStreamData(PdfImageXObject image, long maxDecodedBytes, CancellationToken cancellationToken)
+    private static PdfDecodedStream DecodeStreamData(
+        PdfImageXObject image, long maxDecodedBytes, CancellationToken cancellationToken, long expectedDecodedBytes = 0)
     {
         try
         {
-            return image.Decode((int)Math.Clamp(maxDecodedBytes, 1, Array.MaxLength), cancellationToken);
+            return image.Decode((int)Math.Clamp(maxDecodedBytes, 1, Array.MaxLength), cancellationToken, expectedDecodedBytes);
         }
         catch (PdfFilterException ex) when (ex.IsLimitExceeded)
         {

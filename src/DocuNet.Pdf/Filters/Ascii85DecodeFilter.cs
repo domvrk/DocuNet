@@ -33,7 +33,7 @@ public sealed class Ascii85DecodeFilter : IPdfStreamFilter
             span = span[2..];
         }
 
-        var output = new PdfOutputBuffer(context, FilterName, span.Length * 4L / 5 + 4);
+        using var output = new PdfOutputBuffer(context, FilterName, span.Length * 4L / 5 + 4);
         Span<byte> group = stackalloc byte[5];
         int groupLength = 0;
         bool sawEod = false;

@@ -562,8 +562,9 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
     public PdfDecodedStream DecodeStreamDetailed(PdfStream stream) => _filters.Decode(stream, this);
 
     /// <summary>Like <see cref="DecodeStreamDetailed(PdfStream)"/>, with an explicit per-step output budget.</summary>
-    internal PdfDecodedStream DecodeStreamDetailed(PdfStream stream, int maxDecodedBytes, CancellationToken cancellationToken = default) =>
-        _filters.Decode(stream, this, maxDecodedBytes, MeterFor(cancellationToken));
+    internal PdfDecodedStream DecodeStreamDetailed(
+        PdfStream stream, int maxDecodedBytes, CancellationToken cancellationToken = default, long expectedDecodedBytes = 0) =>
+        _filters.Decode(stream, this, maxDecodedBytes, MeterFor(cancellationToken), expectedDecodedBytes);
 
     /// <summary>Decodes a stream rejecting damaged data (no partial result), with an explicit per-step output budget.</summary>
     internal byte[] DecodeStreamStrictly(PdfStream stream, int maxDecodedBytes, CancellationToken cancellationToken = default) =>

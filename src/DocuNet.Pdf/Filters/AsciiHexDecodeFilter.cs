@@ -29,7 +29,7 @@ public sealed class AsciiHexDecodeFilter : IPdfStreamFilter
     {
         ReadOnlySpan<byte> span = input.Span;
 
-        var output = new PdfOutputBuffer(context, FilterName, (span.Length + 1L) / 2);
+        using var output = new PdfOutputBuffer(context, FilterName, (span.Length + 1L) / 2);
         int high = -1;
         bool sawEod = false;
 
