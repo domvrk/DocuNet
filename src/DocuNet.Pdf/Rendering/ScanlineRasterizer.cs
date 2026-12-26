@@ -56,15 +56,38 @@ internal sealed class ScanlineRasterizer
     /// <summary>Sub-scanlines per pixel row.</summary>
     public const int SubSamples = 4;
 
+    /// <summary>The work of <c>Fill</c> for the two edges of a rectangle, before its rows.</summary>
+    public static readonly long RectangleWork = SortWork(2);
+
+    /// <summary>The work of <c>Fill</c> for each sub-scanline that crosses a rectangle.</summary>
+    public static readonly long RectangleSampleWork = SortWork(2) + 2;
+
     private const float SampleWeight = 1f / SubSamples;
+
+    /// <summary>Fewer pixels without coverage than this are emitted like any others.</summary>
+    private const int MinGap = 16;
+
+    /// <summary>The number of pixels without edges that are given their coverage together.</summary>
+    private const int RunLength = 64;
+
+    /// <summary>Rows with fewer pixels per crossing than this are not searched for gaps.</summary>
+    private const int MinPixelsPerCrossing = 16;
+
+    /// <summary>More crossings than this are left to the general sort.</summary>
+    private const int MaxInsertionSort = 16;
+
+    /// <summary>More active edges than this are followed one sub-scanline at a time, which needs a quarter of the memory.</summary>
+    private const int MaxRowCrossings = 4096;
 
     private readonly List<Edge> _edges = [];
     private readonly List<int> _active = [];
     private float[] _cover = new float[64];
     private float[] _delta = new float[64];
     private float[] _row = new float[64];
+    private bool _abandoned;
     private double[] _crossX = new double[16];
     private int[] _crossDir = new int[16];
+    private double[] _rowX = new double[16 * SubSamples];
 
     // The transformed points (x, y pairs) of the polygons being filled, and the end of each polygon in them.
     private readonly List<double> _points = [];
@@ -137,42 +160,181 @@ internal sealed class ScanlineRasterizer
         budget.AddWork(SortWork(_edges.Count)); // BuildEdges sorted them: O(n log n)
         int width = area.Width;
         EnsureCapacity(width + 2);
+        StartRows();
         _active.Clear();
         int nextEdge = 0;
+        int y = area.Y0 - 1;
+        CoveredRow row = CoveredRow.Empty;
+        int touchedMin, touchedMax = -1; // the pixels of row y emitted last
 
-        for (int y = area.Y0; y < area.Y1; y++)
+        while (true)
         {
-            Array.Clear(_cover, 0, width + 2);
-            Array.Clear(_delta, 0, width + 2);
-            int touchedMin = int.MaxValue, touchedMax = -1;
-            long work = width;
-
-            for (int s = 0; s < SubSamples; s++)
+            if (touchedMax < row.Max)
             {
-                double sampleY = y + ((s + 0.5) / SubSamples);
-                while (nextEdge < _edges.Count && _edges[nextEdge].Y0 <= sampleY)
+                touchedMin = NextCovered(touchedMax + 1, row.Max); // the rest of the row, after a gap
+            }
+            else
+            {
+                do
                 {
-                    _active.Add(nextEdge++);
-                }
+                    ClearCells(row.Min, row.Max);
+                    if (++y == area.Y1)
+                    {
+                        _abandoned = false;
+                        return;
+                    }
 
-                int crossings = CollectCrossings(sampleY);
-                work += SortWork(crossings) + _active.Count; // CollectCrossings sorts them: O(n log n)
-                AccumulateSpans(crossings, rule, area.X0, width, ref touchedMin, ref touchedMax);
+                    row = AccumulateRow(y, rule, area, budget, ref nextEdge);
+                    if (row.IsEmpty && _active.Count == 0 && nextEdge >= _edges.Count)
+                    {
+                        _abandoned = false;
+                        return; // nothing left below
+                    }
+                }
+                while (row.IsEmpty);
+
+                touchedMin = row.Min;
             }
 
-            budget.AddWork(work);
-            if (touchedMax < touchedMin)
-            {
-                if (_active.Count == 0 && nextEdge >= _edges.Count)
-                {
-                    break; // nothing left below
-                }
-
-                continue;
-            }
+            touchedMax = FindGap(touchedMin, row);
 
             EmitRow(y, area.X0, width, touchedMin, touchedMax, sink);
         }
+    }
+
+    /// <summary>
+    /// The coverage that <c>Fill</c> gives one row of a rectangle whose sides are at <paramref name="left"/> and
+    /// <paramref name="right"/> (pixels from the first of <paramref name="width"/> columns) when
+    /// <paramref name="samples"/> of the row's sub-scanlines cross it. Every pixel but the first and the last has the same
+    /// coverage. The span is valid until the next call.
+    /// </summary>
+    /// <param name="left">The left side.</param>
+    /// <param name="right">The right side.</param>
+    /// <param name="width">The number of columns.</param>
+    /// <param name="samples">The number of sub-scanlines inside the rectangle (see <see cref="CountSamples"/>).</param>
+    /// <param name="start">The column of the first value.</param>
+    public ReadOnlySpan<float> RectangleRow(double left, double right, int width, int samples, out int start)
+    {
+        EnsureCapacity(width + 2);
+        StartRows();
+        int touchedMin = int.MaxValue, touchedMax = -1;
+        for (int s = 0; s < samples; s++)
+        {
+            AddSpan(left, right, width, ref touchedMin, ref touchedMax);
+        }
+
+        if (touchedMax < touchedMin)
+        {
+            _abandoned = false;
+            start = 0;
+            return default; // no width, or no sub-scanline inside
+        }
+
+        start = touchedMin;
+        int count = touchedMax - touchedMin + 1;
+        IntegrateRow(touchedMin, count);
+        ClearCells(touchedMin, touchedMax);
+        _abandoned = false;
+        return _row.AsSpan(0, count);
+    }
+
+    /// <summary>False for a side between <paramref name="ya"/> and <paramref name="yb"/> that is horizontal: it never crosses a sub-scanline.</summary>
+    public static bool IsEdge(double ya, double yb) => Math.Abs(yb - ya) > 1e-12;
+
+    /// <summary>The number of sub-scanlines of row <paramref name="y"/> in <c>[minY, maxY)</c>.</summary>
+    public static int CountSamples(int y, double minY, double maxY)
+    {
+        int count = 0;
+        for (int s = 0; s < SubSamples; s++)
+        {
+            double sampleY = SampleY(y, s);
+            count += minY <= sampleY && sampleY < maxY ? 1 : 0;
+        }
+
+        return count;
+    }
+
+    /// <summary>Adds the coverage of row <paramref name="y"/> to the accumulators.</summary>
+    private CoveredRow AccumulateRow(int y, FillRule rule, PixelRect area, RenderBudget budget, ref int nextEdge)
+    {
+        int width = area.Width;
+        int touchedMin = int.MaxValue, touchedMax = -1;
+        int rowCrossings = 0;
+        long work = width;
+
+        if (CollectRowCrossings(y, nextEdge))
+        {
+            int crossings = _active.Count;
+            for (int s = 0; s < SubSamples; s++)
+            {
+                TakeSample(s);
+                AccumulateSpans(crossings, rule, area.X0, width, ref touchedMin, ref touchedMax);
+            }
+
+            budget.AddWork(work + (SubSamples * (SortWork(crossings) + crossings)));
+            return touchedMax < touchedMin ? CoveredRow.Empty : new CoveredRow(touchedMin, touchedMax, crossings * SubSamples);
+        }
+
+        for (int s = 0; s < SubSamples; s++)
+        {
+            double sampleY = SampleY(y, s);
+            while (nextEdge < _edges.Count && _edges[nextEdge].Y0 <= sampleY)
+            {
+                _active.Add(nextEdge++);
+            }
+
+            int crossings = CollectCrossings(sampleY);
+            rowCrossings += crossings;
+            work += SortWork(crossings) + _active.Count; // CollectCrossings sorts them: O(n log n)
+            AccumulateSpans(crossings, rule, area.X0, width, ref touchedMin, ref touchedMax);
+        }
+
+        budget.AddWork(work);
+        return touchedMax < touchedMin ? CoveredRow.Empty : new CoveredRow(touchedMin, touchedMax, rowCrossings);
+    }
+
+    /// <summary>
+    /// The last pixel to emit before the next gap (<see cref="MinGap"/> or more pixels without coverage) after
+    /// <paramref name="first"/>: the inside of an outline is mostly gap. Rows of one span (lines, convex shapes) and rows with
+    /// many crossings are not worth searching.
+    /// </summary>
+    private int FindGap(int first, CoveredRow row)
+    {
+        if (row.Crossings <= 2 * SubSamples || (long)row.Crossings * MinPixelsPerCrossing > row.Max - first)
+        {
+            return row.Max;
+        }
+
+        float running = _delta[first];
+        int i = first + 1;
+        while (i + MinGap < row.Max)
+        {
+            if (running > 0)
+            {
+                int change = Bits(_delta.AsSpan(i, row.Max - i)).IndexOfAnyExcept(0); // covered at least until there
+                if (change < 0)
+                {
+                    break;
+                }
+
+                i += change;
+            }
+            else if (!Bits(_cover.AsSpan(i, MinGap)).ContainsAnyExcept(0) && !Bits(_delta.AsSpan(i, MinGap)).ContainsAnyExcept(0))
+            {
+                return i - 1;
+            }
+
+            running += _delta[i++];
+        }
+
+        return row.Max;
+    }
+
+    /// <summary>The first covered pixel after a gap; a span always covers a part of its first one.</summary>
+    private int NextCovered(int first, int last)
+    {
+        int skipped = Bits(_cover.AsSpan(first, last - first)).IndexOfAnyExcept(0);
+        return skipped < 0 ? last : first + skipped;
     }
 
     /// <summary>The work of sorting <paramref name="count"/> items: n log2 n comparisons.</summary>
@@ -258,7 +420,7 @@ internal sealed class ScanlineRasterizer
             return; // non-finite coordinates have no position to scan-convert
         }
 
-        if (Math.Abs(yb - ya) <= 1e-12)
+        if (!IsEdge(ya, yb))
         {
             return; // horizontal edges never cross a sub-scanline
         }
@@ -316,8 +478,116 @@ internal sealed class ScanlineRasterizer
         }
 
         _active.RemoveRange(write, _active.Count - write);
-        Array.Sort(_crossX, _crossDir, 0, count);
+        SortCrossings(_crossX.AsSpan(0, count), _crossDir.AsSpan(0, count));
         return count;
+    }
+
+    /// <summary>
+    /// Finds where the active edges cross all sub-scanlines of row <paramref name="y"/>, in one pass. False, with nothing
+    /// changed, when an edge starts or ends in the row, or when there are too many to keep them for the whole row.
+    /// </summary>
+    private bool CollectRowCrossings(int y, int nextEdge)
+    {
+        ReadOnlySpan<Edge> edges = CollectionsMarshal.AsSpan(_edges);
+        ReadOnlySpan<int> active = CollectionsMarshal.AsSpan(_active);
+        double first = SampleY(y, 0), last = SampleY(y, SubSamples - 1);
+        if (active.IsEmpty || active.Length > MaxRowCrossings || (nextEdge < edges.Length && edges[nextEdge].Y0 <= last))
+        {
+            return false;
+        }
+
+        foreach (int index in active)
+        {
+            if (edges[index].Y1 <= last || edges[index].Y0 > first)
+            {
+                return false;
+            }
+        }
+
+        if (_crossX.Length < active.Length)
+        {
+            Array.Resize(ref _crossX, active.Length * 2);
+            Array.Resize(ref _crossDir, active.Length * 2);
+        }
+
+        if (_rowX.Length < active.Length * SubSamples)
+        {
+            _rowX = new double[Math.Min(active.Length * 2, MaxRowCrossings) * SubSamples];
+        }
+
+        Span<double> rowX = _rowX.AsSpan(0, active.Length * SubSamples);
+        for (int i = 0; i < active.Length; i++)
+        {
+            ref readonly Edge edge = ref edges[active[i]];
+            Span<double> x = rowX.Slice(i * SubSamples, SubSamples);
+            for (int s = 0; s < x.Length; s++)
+            {
+                x[s] = edge.X0 + ((SampleY(y, s) - edge.Y0) * edge.Slope);
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>Takes the crossings of one sub-scanline from <see cref="CollectRowCrossings"/>, sorted by x.</summary>
+    private void TakeSample(int sample)
+    {
+        ReadOnlySpan<Edge> edges = CollectionsMarshal.AsSpan(_edges);
+        ReadOnlySpan<int> active = CollectionsMarshal.AsSpan(_active);
+        Span<double> crossX = _crossX.AsSpan(0, active.Length);
+        Span<int> crossDir = _crossDir.AsSpan(0, active.Length);
+        for (int i = 0; i < active.Length; i++)
+        {
+            crossX[i] = _rowX[(i * SubSamples) + sample];
+            crossDir[i] = edges[active[i]].Dir;
+        }
+
+        SortCrossings(crossX, crossDir);
+    }
+
+    /// <summary>
+    /// Sorts the crossings by x. Most sub-scanlines have a few, for which a general sort is mostly overhead. Crossings at the
+    /// same x end in the order <see cref="Array.Sort{TKey, TValue}(TKey[], TValue[])"/> gives them: another order splits the spans
+    /// differently, and their coverage is rounded differently.
+    /// </summary>
+    private static void SortCrossings(Span<double> x, Span<int> dir)
+    {
+        if (x.Length > MaxInsertionSort)
+        {
+            x.Sort(dir);
+        }
+        else if (x.Length == 3)
+        {
+            SwapIfGreater(x, dir, 0, 1);
+            SwapIfGreater(x, dir, 0, 2);
+            SwapIfGreater(x, dir, 1, 2);
+        }
+        else
+        {
+            for (int i = 1; i < x.Length; i++)
+            {
+                double key = x[i];
+                int value = dir[i];
+                int j = i;
+                for (; j > 0 && key < x[j - 1]; j--)
+                {
+                    x[j] = x[j - 1];
+                    dir[j] = dir[j - 1];
+                }
+
+                x[j] = key;
+                dir[j] = value;
+            }
+        }
+    }
+
+    private static void SwapIfGreater(Span<double> x, Span<int> dir, int i, int j)
+    {
+        if (x[i] > x[j])
+        {
+            (x[i], x[j]) = (x[j], x[i]);
+            (dir[i], dir[j]) = (dir[j], dir[i]);
+        }
     }
 
     /// <summary>Walks the sorted crossings and adds every inside span to the row accumulators.</summary>
@@ -377,21 +647,69 @@ internal sealed class ScanlineRasterizer
     private void EmitRow<TSink>(int y, int x0, int width, int touchedMin, int touchedMax, TSink sink)
         where TSink : struct, ICoverageSink
     {
-        float running = 0;
-        for (int i = 0; i < touchedMin; i++)
-        {
-            running += _delta[i];
-        }
-
         int count = Math.Min(touchedMax, width - 1) - touchedMin + 1;
-        for (int i = 0; i < count; i++)
-        {
-            int cell = touchedMin + i;
-            running += _delta[cell];
-            _row[i] = Math.Clamp(_cover[cell] + running, 0f, 1f);
-        }
+        IntegrateRow(touchedMin, count);
 
         sink.AddRow(y, x0 + touchedMin, _row.AsSpan(0, count));
+    }
+
+    /// <summary>
+    /// Turns the accumulators into the coverage of <paramref name="count"/> cells, in <see cref="_row"/>. No span reaches
+    /// left of <paramref name="first"/>, so there is nothing to carry over from there.
+    /// </summary>
+    private void IntegrateRow(int first, int count)
+    {
+        Span<float> row = _row.AsSpan(0, count);
+        ReadOnlySpan<float> cover = _cover.AsSpan(first, row.Length);
+        ReadOnlySpan<float> delta = _delta.AsSpan(first, row.Length);
+        float running = 0;
+        int i = 0;
+        while (i < row.Length)
+        {
+            int end = Math.Min(i + RunLength, row.Length);
+            if (end - i == RunLength && !Bits(cover[i..end]).ContainsAnyExcept(0) && !Bits(delta[i..end]).ContainsAnyExcept(0))
+            {
+                row[i..end].Fill(Math.Min(running, 1f)); // inside or outside of the shape
+                i = end;
+                continue;
+            }
+
+            for (; i < end; i++)
+            {
+                running += delta[i];
+                row[i] = Math.Clamp(cover[i] + running, 0f, 1f);
+            }
+        }
+    }
+
+    /// <summary>
+    /// The accumulators as integers, to search them for anything but zero: a search for a float is not vectorized. A negative
+    /// zero counts as something, which only makes its pixels take the path of any other.
+    /// </summary>
+    private static ReadOnlySpan<int> Bits(ReadOnlySpan<float> values) => MemoryMarshal.Cast<float, int>(values);
+
+    private static double SampleY(int y, int sample) => y + ((sample + 0.5) / SubSamples);
+
+    /// <summary>
+    /// Every row leaves the accumulators empty for the next, unless an exception (a limit, a cancellation) ended the last
+    /// shape halfway: then they are emptied here.
+    /// </summary>
+    private void StartRows()
+    {
+        if (_abandoned)
+        {
+            Array.Clear(_cover);
+            Array.Clear(_delta);
+        }
+
+        _abandoned = true; // until the shape is finished
+    }
+
+    /// <summary>Empties the accumulators from <paramref name="first"/> up to the cell after <paramref name="last"/>, where a span may end.</summary>
+    private void ClearCells(int first, int last)
+    {
+        Array.Clear(_cover, first, last - first + 2);
+        Array.Clear(_delta, first, last - first + 2);
     }
 
     private void EnsureCapacity(int size)
@@ -403,6 +721,14 @@ internal sealed class ScanlineRasterizer
             _delta = new float[capacity];
             _row = new float[capacity];
         }
+    }
+
+    /// <summary>The first and the last pixel of a row that a span reaches, and how many crossings the row has.</summary>
+    private readonly record struct CoveredRow(int Min, int Max, int Crossings)
+    {
+        public static CoveredRow Empty => new(0, -1, 0);
+
+        public bool IsEmpty => Max < Min;
     }
 
     /// <summary>An edge from <c>(X0, Y0)</c> downwards to <c>Y1</c>; <see cref="Dir"/> is +1 if the original went down.</summary>
