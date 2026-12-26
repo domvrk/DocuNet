@@ -110,8 +110,11 @@ public sealed class BmpCodec : IFormatCodec
     /// The dimension and input size limits apply; the pixel buffer limits do not, as no pixels are decoded.
     /// </remarks>
     /// <exception cref="ImageCodecException">The headers are not those of a supported BMP, or exceed the decode limits.</exception>
-    public DocumentInfo Identify(Stream input) =>
-        HeaderReader.Run(BmpDecoder.IdentifyAsync(HeaderReader.ForSync(input, _limits, "BMP"), _limits));
+    public DocumentInfo Identify(Stream input)
+    {
+        using HeaderReader reader = HeaderReader.ForSync(input, _limits, "BMP");
+        return HeaderReader.Run(BmpDecoder.IdentifyAsync(reader, _limits));
+    }
 
     /// <inheritdoc />
     /// <remarks>Reads the same headers as <see cref="Identify"/>, with asynchronous reads only.</remarks>
@@ -121,6 +124,7 @@ public sealed class BmpCodec : IFormatCodec
     {
         ArgumentNullException.ThrowIfNull(input);
         cancellationToken.ThrowIfCancellationRequested();
-        return BmpDecoder.IdentifyAsync(HeaderReader.ForAsync(input, _limits, "BMP", cancellationToken), _limits);
+        HeaderReader reader = HeaderReader.ForAsync(input, _limits, "BMP", cancellationToken);
+        return HeaderReader.RunAsync(reader, BmpDecoder.IdentifyAsync(reader, _limits));
     }
 }

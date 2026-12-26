@@ -70,7 +70,9 @@ public sealed class GifIdentifyTests
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await Codec.IdentifyAsync(input, cancellation.Token));
 
-        Assert.InRange(input.BytesRead, 10_000, 10_256);
+        // Nothing is read once the token is cancelled. A seekable input is read ahead, by no more than was walked before.
+        Assert.Equal(0, input.ReadsAfterCancellation);
+        Assert.InRange(input.BytesRead, 10_000, seekable ? 20_000 : 10_256);
         Assert.True(gif.Length > 50_000);
     }
 
@@ -119,6 +121,8 @@ public sealed class GifIdentifyTests
 
         public int SyncReads { get; private set; }
 
+        public int ReadsAfterCancellation { get; private set; }
+
         public long CancelAfter { get; init; } = long.MaxValue;
 
         public CancellationTokenSource? Cancellation { get; init; }
@@ -142,6 +146,7 @@ public sealed class GifIdentifyTests
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
             await Task.Yield();
+            ReadsAfterCancellation += cancellationToken.IsCancellationRequested ? 1 : 0;
             cancellationToken.ThrowIfCancellationRequested();
             byte[] chunk = new byte[buffer.Length];
             int read = Take(chunk, 0, chunk.Length);

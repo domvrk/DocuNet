@@ -139,8 +139,11 @@ public sealed class WebpCodec : IFormatCodec
     /// The dimension, page count and input size limits apply; the pixel buffer limits do not, as no pixels are decoded.
     /// </remarks>
     /// <exception cref="ImageCodecException">The headers are not those of a valid WebP, or exceed the decode limits.</exception>
-    public DocumentInfo Identify(Stream input) =>
-        HeaderReader.Run(WebpContainer.IdentifyAsync(HeaderReader.ForSync(input, _limits, WebpContainer.Fmt), _limits));
+    public DocumentInfo Identify(Stream input)
+    {
+        using HeaderReader reader = HeaderReader.ForSync(input, _limits, WebpContainer.Fmt);
+        return HeaderReader.Run(WebpContainer.IdentifyAsync(reader, _limits));
+    }
 
     /// <inheritdoc />
     /// <remarks>Walks the same headers as <see cref="Identify"/>, with asynchronous reads only.</remarks>
@@ -150,6 +153,7 @@ public sealed class WebpCodec : IFormatCodec
     {
         ArgumentNullException.ThrowIfNull(input);
         cancellationToken.ThrowIfCancellationRequested();
-        return WebpContainer.IdentifyAsync(HeaderReader.ForAsync(input, _limits, WebpContainer.Fmt, cancellationToken), _limits);
+        HeaderReader reader = HeaderReader.ForAsync(input, _limits, WebpContainer.Fmt, cancellationToken);
+        return HeaderReader.RunAsync(reader, WebpContainer.IdentifyAsync(reader, _limits));
     }
 }

@@ -98,6 +98,7 @@ internal sealed class GifFile
     /// <exception cref="ImageCodecException">The structure is malformed or truncated, or exceeds a limit.</exception>
     public static async ValueTask<GifFile> ReadAsync(HeaderReader reader, ImageDecodeLimits limits, bool keepFrames)
     {
+        reader.ReadAheadWhenSeekable(); // the frames can only be counted by walking to the end
         byte[] header = await reader.ReadAsync(6).ConfigureAwait(false);
         if (!HasSignature(header))
         {
