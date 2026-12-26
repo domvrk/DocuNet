@@ -38,6 +38,11 @@ namespace DocuNet.Pdf.Html;
 /// <c>MaxTotalPixelBytes</c> bounds all decoded <c>data:</c> URI images together); no file or network access happens unless an
 /// <see cref="HtmlToPdfOptions.ImageResolver"/> is supplied.
 /// </para>
+/// <para>
+/// The overloads taking an output stream lay out the whole document before writing any of it, then collect small writes
+/// into blocks of about 64 KB. A conversion that fails or is cancelled while writing leaves an incomplete PDF (or
+/// nothing yet) on the output.
+/// </para>
 /// </remarks>
 /// <example>
 /// <code>

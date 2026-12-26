@@ -30,7 +30,10 @@ namespace DocuNet.Pdf;
 /// Encoding: raster pages are embedded as they are; vector pages are rendered at
 /// <see cref="EncodeOptions.RenderDpi"/> first. Each page keeps its physical size. Pages are rendered, encoded and
 /// written one at a time through a forward-only writer, so the output stream need not be seekable and memory use is
-/// bounded by one page; if a page fails to render, the output holds an incomplete PDF.
+/// bounded by one page. Small writes are collected in a buffer of about 64 KB, which goes to the output when it is full
+/// and at the end (larger writes, and all writes to a plain <see cref="MemoryStream"/>, are passed on at once), so a
+/// finished page may reach the output only after later pages are rendered. If encoding fails or is cancelled, what is
+/// still in the buffer is dropped: the output holds an incomplete PDF, or nothing at all.
 /// </para>
 /// </remarks>
 public sealed class PdfCodec : IFormatCodec, ILeadingSignatureCodec
@@ -190,7 +193,7 @@ public sealed class PdfCodec : IFormatCodec, ILeadingSignatureCodec
     {
         (EncodeOptions encodeOptions, PdfImageEncodingOptions imageOptions) = ValidateEncodeArguments(document, output, options);
 
-        // Pages are rendered, encoded and written one at a time, so only one page's pixels and encoded image are alive
+        // Pages are rendered, encoded and handed to the (buffered) writer one at a time, so only one page's pixels and encoded image are alive
         // at once (lazily decoded sources such as TIFF never hold more than that); the output need not be seekable.
         new PdfDocumentBuilder().StreamImagePages(output, document.Pages, encodeOptions.RenderDpi, imageOptions);
     }
@@ -198,8 +201,11 @@ public sealed class PdfCodec : IFormatCodec, ILeadingSignatureCodec
     /// <inheritdoc />
     /// <remarks>
     /// Produces the same bytes as <see cref="Encode"/>, written with asynchronous writes and flushes only, so async-only
-    /// outputs work: each page is rendered, encoded and written (its raster dropped) before the next is rendered, and
-    /// cancellation is checked between pages and while rendering a PDF page. A cancelled or failed encode leaves an incomplete PDF on the output.
+    /// outputs work. Each page is rendered and encoded, and its raster dropped, before the next is rendered, but small
+    /// writes are collected in a buffer of about 64 KB that goes to the output when it is full and at the end, so a
+    /// finished page may not have reached the output yet when the next is rendered. Cancellation is checked between pages
+    /// and while rendering a PDF page. A cancelled or failed encode leaves an incomplete PDF on the output, or nothing at
+    /// all if the buffer had not filled yet.
     /// </remarks>
     /// <exception cref="ArgumentException">The document has no pages.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
