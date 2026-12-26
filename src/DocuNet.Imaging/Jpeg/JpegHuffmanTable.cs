@@ -8,6 +8,9 @@ internal sealed class JpegHuffmanTable
 {
     private const int LookupBits = 8;
 
+    /// <summary>How many bits <see cref="Coefficients"/> resolves at once.</summary>
+    internal const int CoefficientLookupBits = 10;
+
     private readonly byte[] _values;
     private readonly byte[] _lookupLength = new byte[1 << LookupBits]; // 0 = code longer than 8 bits
     private readonly byte[] _lookupSymbol = new byte[1 << LookupBits];
@@ -81,5 +84,54 @@ internal sealed class JpegHuffmanTable
         }
 
         throw new ImageCodecException("JPEG: invalid Huffman code in entropy-coded data");
+    }
+
+    /// <summary>
+    /// For an AC table: what the next <see cref="CoefficientLookupBits"/> bits decode to, namely a run of zeros and the
+    /// coefficient after it.
+    /// </summary>
+    /// <remarks>
+    /// Bits 0..7 of an entry are the length of the code with its magnitude bits, bits 12..15 the run, and bits 16..31 the
+    /// value. When the magnitude bits do not all fit the lookup, bits 8..11 are their number and the value is 0. A value of 0
+    /// without such a number ends the block. An entry of 0 stands for everything else: longer codes, symbols other than
+    /// these, and invalid codes.
+    /// </remarks>
+    public int[] Coefficients => _coefficients ??= BuildCoefficients();
+
+    private int[]? _coefficients;
+
+    private int[] BuildCoefficients()
+    {
+        int[] table = new int[1 << CoefficientLookupBits];
+        int k = 0;
+        for (int length = 1; length <= CoefficientLookupBits; length++)
+        {
+            int free = CoefficientLookupBits - length;
+            for (int code = k - _valueOffset[length]; code <= _maxCode[length]; code++, k++)
+            {
+                Span<int> entries = table.AsSpan(code << free, 1 << free);
+                int run = _values[k] >> 4;
+                int size = _values[k] & 15;
+                int entry = (run << 12) | (length + size);
+                if (size is 0 or > 10)
+                {
+                    entries.Fill(_values[k] == 0 ? length : 0);
+                }
+                else if (size > free)
+                {
+                    entries.Fill(entry | (size << 8));
+                }
+                else
+                {
+                    int repeat = 1 << (free - size);
+                    for (int bits = 0; bits < 1 << size; bits++)
+                    {
+                        entries.Slice(bits * repeat, repeat).Fill((JpegBitReader.Extend(bits, size) << 16) | entry);
+                    }
+                }
+            }
+        }
+
+        return table;
     }
 }

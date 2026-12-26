@@ -643,6 +643,7 @@ internal sealed partial class JpegDecoder
 
             component.Dc = _dcTables[dcId] ?? throw new ImageCodecException("JPEG: scan uses an undefined DC Huffman table");
             component.Ac = _acTables[acId] ?? throw new ImageCodecException("JPEG: scan uses an undefined AC Huffman table");
+            component.AcLookup = frame.IsLarge ? component.Ac.Coefficients : null;
             component.Quant = QuantTableFor(component);
             if (frame.Baseline && _quantIs16Bit[component.QuantId])
             {
@@ -662,7 +663,9 @@ internal sealed partial class JpegDecoder
             throw new ImageCodecException("JPEG: an MCU may hold at most 10 blocks");
         }
 
-        return DecodeEntropyData(frame, () => new ScanDecoder(frame, scan, _restartInterval, _data, pos, _cancellationToken).Run());
+        return DecodeEntropyData(frame, () => ParallelRows.ShouldParallelize(frame.Width, frame.Height)
+            ? new ParallelScanDecoder(frame, scan, _restartInterval, _data, pos, _lenient, _cancellationToken).Run()
+            : new ScanDecoder(frame, scan, _restartInterval, _data, pos, _cancellationToken).Run());
     }
 
     /// <summary>Resolves the scan's components from the SOS segment, configures each via <paramref name="configure"/>, and optionally checks the MCU block limit.</summary>
@@ -781,30 +784,7 @@ internal sealed partial class JpegDecoder
 
         int[][] columns = SampleColumns(frame);
 
-        for (int y = 0; y < height; y++)
-        {
-            _cancellationToken.ThrowIfCancellationRequested();
-            ReadOnlySpan<byte> row0 = comps[0].PlaneRow(y * comps[0].V / frame.MaxV);
-            ReadOnlySpan<byte> row1 = comps[1].PlaneRow(y * comps[1].V / frame.MaxV);
-            ReadOnlySpan<byte> row2 = comps[2].PlaneRow(y * comps[2].V / frame.MaxV);
-            Span<byte> output = rgb.AsSpan(y * width * 3, width * 3);
-            for (int x = 0; x < width; x++)
-            {
-                int c0 = row0[columns[0][x]];
-                int c1 = row1[columns[1][x]];
-                int c2 = row2[columns[2][x]];
-                if (isRgb)
-                {
-                    output[x * 3] = (byte)c0;
-                    output[(x * 3) + 1] = (byte)c1;
-                    output[(x * 3) + 2] = (byte)c2;
-                }
-                else
-                {
-                    YCbCrToRgb(c0, c1, c2, output.Slice(x * 3, 3));
-                }
-            }
-        }
+        ForEachRow(width, height, (startY, endY) => ConvertRows(frame, columns, isRgb, startY, endY, rgb));
 
         return new RasterImage(width, height, PixelFormat.Rgb24, rgb, _dpiX, _dpiY);
     }
@@ -831,11 +811,14 @@ internal sealed partial class JpegDecoder
         long rowBytes = frame.Width * 4L;
         byte[] samples = new byte[ImageIO.CheckBuffer(rowBytes * frame.Height, _limits, Fmt, "CMYK samples")];
         int[][] columns = SampleColumns(frame);
-        for (int y = 0; y < frame.Height; y++)
+        ForEachRow(frame.Width, frame.Height, (startY, endY) =>
         {
-            _cancellationToken.ThrowIfCancellationRequested();
-            ReadCmykRow(frame, columns, y, samples.AsSpan((int)(y * rowBytes), (int)rowBytes));
-        }
+            for (int y = startY; y < endY; y++)
+            {
+                _cancellationToken.ThrowIfCancellationRequested();
+                ReadCmykRow(frame, columns, y, samples.AsSpan((int)(y * rowBytes), (int)rowBytes));
+            }
+        });
 
         return samples;
     }
@@ -849,24 +832,27 @@ internal sealed partial class JpegDecoder
         int width = frame.Width;
         byte[] rgb = new byte[ImageIO.CheckPixelBuffer(width, frame.Height, PixelFormat.Rgb24, _limits, Fmt)];
         int[][] columns = SampleColumns(frame);
-        byte[] cmyk = new byte[width * 4];
 
         // 255 - ink is the stored sample itself when the inks are inverted, and its complement otherwise.
         int complement = _adobeTransform >= 0 ? 0 : 0xFF;
-        for (int y = 0; y < frame.Height; y++)
+        ForEachRow(width, frame.Height, (startY, endY) =>
         {
-            _cancellationToken.ThrowIfCancellationRequested();
-            ReadCmykRow(frame, columns, y, cmyk);
-            Span<byte> output = rgb.AsSpan(y * width * 3, width * 3);
-            for (int x = 0; x < width; x++)
+            byte[] cmyk = new byte[width * 4];
+            for (int y = startY; y < endY; y++)
             {
-                int k = cmyk[(x * 4) + 3] ^ complement;
-                for (int c = 0; c < 3; c++)
+                _cancellationToken.ThrowIfCancellationRequested();
+                ReadCmykRow(frame, columns, y, cmyk);
+                Span<byte> output = rgb.AsSpan(y * width * 3, width * 3);
+                for (int x = 0; x < width; x++)
                 {
-                    output[(x * 3) + c] = (byte)((((cmyk[(x * 4) + c] ^ complement) * k) + 127) / 255);
+                    int k = cmyk[(x * 4) + 3] ^ complement;
+                    for (int c = 0; c < 3; c++)
+                    {
+                        output[(x * 3) + c] = (byte)((((cmyk[(x * 4) + c] ^ complement) * k) + 127) / 255);
+                    }
                 }
             }
-        }
+        });
 
         return new RasterImage(width, frame.Height, PixelFormat.Rgb24, rgb, _dpiX, _dpiY);
     }
@@ -1036,6 +1022,12 @@ internal sealed partial class JpegDecoder
         public long CompletedMcus { get; set; }
         public int Width { get; }
         public int Height { get; }
+
+        /// <summary>
+        /// True when the image has enough pixels for the lookup tables and vector loops that decode it faster: on a smaller
+        /// one, building and compiling them takes longer than they save.
+        /// </summary>
+        public bool IsLarge => (long)Width * Height >= 100_000;
         public Component[] Components { get; }
         public int MaxH { get; }
         public int MaxV { get; }
@@ -1067,9 +1059,15 @@ internal sealed partial class JpegDecoder
         public byte[] Plane { get; set; } = [];
         public JpegHuffmanTable? Dc { get; set; }
         public JpegHuffmanTable? Ac { get; set; }
+
+        /// <summary><see cref="JpegHuffmanTable.Coefficients"/> of <see cref="Ac"/>, or null in a frame that is not large.</summary>
+        public int[]? AcLookup { get; set; }
         public ushort[]? Quant { get; set; }
         public int DcPredictor { get; set; }
         public bool Decoded { get; set; }
+
+        /// <summary>A copy with a DC predictor of its own, for another thread; the sample plane and the tables are shared.</summary>
+        public Component ForThread() => (Component)MemberwiseClone();
 
         /// <summary>Progressive frames: the quantized coefficients, 64 per block in zigzag order, blocks in raster order.</summary>
         public short[] Coefficients { get; set; } = [];
@@ -1190,6 +1188,13 @@ internal sealed partial class JpegDecoder
 
         private static void DecodeBlock(ref JpegBitReader reader, Component c, Span<int> block, Span<byte> output, int stride)
         {
+            ReadBlock(ref reader, c, block);
+            JpegDct.Inverse(block, output, stride);
+        }
+
+        /// <summary>Entropy-decodes one block into dequantized coefficients in natural order.</summary>
+        public static void ReadBlock(ref JpegBitReader reader, Component c, Span<int> block)
+        {
             block.Clear();
             ushort[] quant = c.Quant!;
             ReadOnlySpan<byte> zigzag = JpegTables.ZigzagToNatural;
@@ -1212,6 +1217,15 @@ internal sealed partial class JpegDecoder
             int k = 1;
             while (k < 64)
             {
+                if (c.AcLookup is { } lookup)
+                {
+                    k = reader.ReadCoefficients(lookup, k, 63, new SequentialBlock(block, quant, zigzag));
+                    if (k > 63)
+                    {
+                        break;
+                    }
+                }
+
                 int symbol = c.Ac!.Decode(ref reader);
                 int run = symbol >> 4;
                 int size = symbol & 15;
@@ -1250,9 +1264,17 @@ internal sealed partial class JpegDecoder
                 block[zigzag[k]] = Dequantize(reader.ReceiveExtend(size), quant[k]);
                 k++;
             }
-
-            JpegDct.Inverse(block, output, stride);
         }
+    }
+
+    /// <summary>A block of dequantized coefficients in natural order.</summary>
+    private readonly ref struct SequentialBlock(Span<int> block, ReadOnlySpan<ushort> quant, ReadOnlySpan<byte> zigzag) : ICoefficientBlock
+    {
+        private readonly Span<int> _block = block;
+        private readonly ReadOnlySpan<ushort> _quant = quant;
+        private readonly ReadOnlySpan<byte> _zigzag = zigzag;
+
+        public void Set(int position, int value) => _block[_zigzag[position]] = Dequantize(value, _quant[position]);
     }
 
     /// <summary>Multiplies in 64-bit and clamps to well past any valid 8-bit coefficient, so nothing overflows.</summary>
