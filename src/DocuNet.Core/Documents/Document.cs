@@ -1,4 +1,5 @@
 using DocuNet.Core.Imaging;
+using DocuNet.Core.Internal;
 
 namespace DocuNet.Core.Documents;
 
@@ -250,10 +251,20 @@ public sealed class Document : IDisposable
     /// <summary>Releases the owned backing resource, if any. Safe to call more than once and from several threads.</summary>
     /// <remarks>
     /// Concurrent callers are serialised: every call returns only once the resource has been released (which may wait
-    /// for a page being rendered), never early while another call is still releasing it.
+    /// for a page being rendered), never early while another call is still releasing it. The exception is a call that a
+    /// TIFF input stream makes from inside a read for a page being rendered: waiting for that page would never end, so
+    /// the call returns at once, the input is not read again, and the render fails if it needs more of it.
     /// </remarks>
     public void Dispose()
     {
+        if (_backingResource is ICoordinatedDisposable coordinated)
+        {
+            // Not under the lock, which a render disposing this document would wait for while the call holding it waits
+            // for that render; and not forgotten, so that a later call still waits for the renders an earlier one left.
+            coordinated.Dispose();
+            return;
+        }
+
         lock (_disposeLock)
         {
             IDisposable? resource = _backingResource;

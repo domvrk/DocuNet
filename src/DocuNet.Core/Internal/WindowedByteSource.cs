@@ -35,8 +35,11 @@ internal sealed class WindowedByteSourceProfile
 /// released by <see cref="Dispose"/>.
 /// </para>
 /// <para>
-/// Small reads go through a 64 KiB window so that walking tables or headers does not issue one stream read per field.
-/// The class is not thread-safe; callers that allow concurrent access must serialise calls externally.
+/// Small reads go through a 64 KiB <see cref="Window"/> so that walking tables or headers does not issue one stream read
+/// per field. Several threads may read at the same time, each through its own window: a lock is held only while the
+/// shared stream is positioned and read, and each such read is complete before the next starts. Reads that name no
+/// window share <see cref="DefaultWindow"/> and must be serialised by the caller, and <see cref="Dispose"/> must not
+/// overlap a read on another thread.
 /// </para>
 /// </remarks>
 internal sealed class WindowedByteSource : IDisposable
@@ -49,10 +52,11 @@ internal sealed class WindowedByteSource : IDisposable
 
     private readonly WindowedByteSourceProfile _profile;
     private readonly long _origin;
+
+    /// <summary>Held while <see cref="_stream"/> is used, whose position all readers share.</summary>
+    private readonly Lock _streamLock = new();
     private Stream? _stream;
-    private byte[]? _window;
-    private long _windowStart;
-    private int _windowLength;
+    private volatile bool _stopped;
     private bool _disposed;
 
     private WindowedByteSource(Stream stream, long origin, long length, bool ownsStream, WindowedByteSourceProfile profile)
@@ -82,6 +86,14 @@ internal sealed class WindowedByteSource : IDisposable
 
     /// <summary>The temporary file's path, when <see cref="IsFileBacked"/> (for tests).</summary>
     public string? TempFilePath => IsFileBacked ? ((FileStream)_stream!).Name : null;
+
+    /// <summary>The window used by the reads that name none.</summary>
+    public Window DefaultWindow { get; } = new();
+
+    /// <summary>
+    /// True while the calling thread is inside a call to the underlying stream, so only for code that stream runs itself.
+    /// </summary>
+    public bool IsReadingOnCurrentThread => _streamLock.IsHeldByCurrentThread;
 
     /// <summary>True once disposed.</summary>
     public bool IsDisposed => _disposed;
@@ -285,10 +297,21 @@ internal sealed class WindowedByteSource : IDisposable
     /// Fails once disposed, or when the caller's (not owned) seekable input has been closed, so that using the source
     /// after closing its input fails consistently rather than only when a read misses the cached window.
     /// </summary>
-    public void EnsureReadable(object? disposedTarget = null)
+    public void EnsureReadable(object? disposedTarget = null, bool serializeStreamAccess = false)
     {
-        Stream? stream = _stream;
-        ObjectDisposedException.ThrowIf(_disposed || stream is null, disposedTarget ?? this);
+        if (serializeStreamAccess)
+        {
+            using Lock.Scope scope = _streamLock.EnterScope();
+            EnsureReadableCore(disposedTarget);
+            return;
+        }
+
+        EnsureReadableCore(disposedTarget);
+    }
+
+    private void EnsureReadableCore(object? disposedTarget)
+    {
+        Stream stream = GetStream(disposedTarget);
         if (!stream.CanRead)
         {
             throw new ObjectDisposedException(
@@ -297,8 +320,15 @@ internal sealed class WindowedByteSource : IDisposable
         }
     }
 
-    /// <summary>Reads exactly <paramref name="destination"/>.Length bytes at <paramref name="position"/>.</summary>
-    public void Read(long position, Span<byte> destination, object? disposedTarget = null)
+    /// <summary>Reads exactly <paramref name="destination"/>.Length bytes at <paramref name="position"/> through <see cref="DefaultWindow"/>.</summary>
+    public void Read(long position, Span<byte> destination, object? disposedTarget = null) =>
+        Read(position, destination, DefaultWindow, disposedTarget);
+
+    /// <summary>
+    /// Reads exactly <paramref name="destination"/>.Length bytes at <paramref name="position"/> through
+    /// <paramref name="window"/>, which no other thread may be using.
+    /// </summary>
+    public void Read(long position, Span<byte> destination, Window window, object? disposedTarget = null)
     {
         if (!TryReadDirect(position, destination, disposedTarget))
         {
@@ -311,25 +341,25 @@ internal sealed class WindowedByteSource : IDisposable
             return;
         }
 
-        if (_window is null || position < _windowStart || position + destination.Length > _windowStart + _windowLength)
+        byte[] bytes = window.Bytes ??= new byte[WindowSize];
+        if (position < window.Start || position + destination.Length > window.Start + window.Length)
         {
-            _window ??= new byte[WindowSize];
             int length = (int)Math.Min(WindowSize, Length - position);
 
             // Invalidate first: if the refill fails part-way, the window holds a mix of old and new bytes and must
             // not be served again.
-            _windowLength = 0;
-            ReadFromStream(position, _window.AsSpan(0, length), disposedTarget);
-            _windowStart = position;
-            _windowLength = length;
+            window.Length = 0;
+            ReadFromStream(position, bytes.AsSpan(0, length), disposedTarget);
+            window.Start = position;
+            window.Length = length;
         }
 
-        _window.AsSpan((int)(position - _windowStart), destination.Length).CopyTo(destination);
+        bytes.AsSpan((int)(position - window.Start), destination.Length).CopyTo(destination);
     }
 
     /// <summary>
     /// Reads exactly <paramref name="destination"/>.Length bytes at <paramref name="position"/> without going through
-    /// (or disturbing) the cached window.
+    /// (or disturbing) a window.
     /// </summary>
     public void ReadUncached(long position, Span<byte> destination, object? disposedTarget = null)
     {
@@ -341,9 +371,10 @@ internal sealed class WindowedByteSource : IDisposable
 
     /// <summary>
     /// Returns <paramref name="length"/> bytes at <paramref name="position"/>: a slice of the in-memory file when
-    /// possible (no copy), otherwise the bytes read into <paramref name="scratch"/> (grown as needed).
+    /// possible (no copy), otherwise the bytes read through <paramref name="window"/> into <paramref name="scratch"/>
+    /// (grown as needed).
     /// </summary>
-    public ReadOnlyMemory<byte> GetBytes(long position, int length, ref byte[]? scratch, object? disposedTarget = null)
+    public ReadOnlyMemory<byte> GetBytes(long position, int length, ref byte[]? scratch, Window window, object? disposedTarget = null)
     {
         if (InMemory.Array is not null)
         {
@@ -361,7 +392,7 @@ internal sealed class WindowedByteSource : IDisposable
             scratch = new byte[Math.Max(length, 4096)];
         }
 
-        Read(position, scratch.AsSpan(0, length), disposedTarget);
+        Read(position, scratch.AsSpan(0, length), window, disposedTarget);
         return scratch.AsMemory(0, length);
     }
 
@@ -393,18 +424,43 @@ internal sealed class WindowedByteSource : IDisposable
 
     private void ReadFromStream(long position, Span<byte> destination, object? disposedTarget)
     {
+        long end = position + destination.Length;
+        using Lock.Scope scope = _streamLock.EnterScope();
         try
         {
-            ObjectDisposedException.ThrowIf(_disposed, disposedTarget ?? this);
-            Stream stream = _stream!;
-            stream.Position = _origin + position;
-            stream.ReadExactly(destination);
+            GetStream(disposedTarget).Position = _origin + position;
+            while (!destination.IsEmpty)
+            {
+                // Not ReadExactly: a stream that returns fewer bytes than asked for, and stopped the reads while it did
+                // so, must not be called for the rest.
+                int read = GetStream(disposedTarget).Read(destination);
+                if (read <= 0)
+                {
+                    throw new EndOfStreamException();
+                }
+
+                destination = destination[read..];
+            }
         }
         catch (EndOfStreamException ex)
         {
-            throw _profile.CreateUnexpectedEndException(position + destination.Length, ex);
+            throw _profile.CreateUnexpectedEndException(end, ex);
         }
     }
+
+    /// <summary>The stream, unless it must not be called any more; the caller holds <see cref="_streamLock"/>.</summary>
+    private Stream GetStream(object? disposedTarget)
+    {
+        Stream? stream = _stream;
+        ObjectDisposedException.ThrowIf(_disposed || _stopped || stream is null, disposedTarget ?? this);
+        return stream;
+    }
+
+    /// <summary>
+    /// Makes every further use of the underlying stream fail as if this source were disposed, without releasing
+    /// anything: for code that the stream runs itself during a read, which <see cref="Dispose"/> must not overlap.
+    /// </summary>
+    public void StopReading() => _stopped = true;
 
     /// <summary>Releases the owned copy (closing and deleting a temporary file) and drops the caller's stream. Idempotent.</summary>
     public void Dispose()
@@ -415,14 +471,30 @@ internal sealed class WindowedByteSource : IDisposable
         }
 
         _disposed = true;
-        _window = null;
-        _windowLength = 0;
+        DefaultWindow.Clear();
         InMemory = default; // drop the in-memory copy and the caller's stream so a disposed document retains neither
         Stream? stream = _stream;
         _stream = null;
         if (OwnsStream)
         {
             stream?.Dispose();
+        }
+    }
+
+    /// <summary>The bytes last read ahead by one reader, and where they start in the data.</summary>
+    internal sealed class Window
+    {
+        public byte[]? Bytes { get; set; }
+
+        public long Start { get; set; }
+
+        /// <summary>The number of valid bytes: 0 before the first read and after one that failed.</summary>
+        public int Length { get; set; }
+
+        public void Clear()
+        {
+            Bytes = null;
+            Length = 0;
         }
     }
 }
