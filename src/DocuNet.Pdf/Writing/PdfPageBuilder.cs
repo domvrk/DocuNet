@@ -230,8 +230,8 @@ public sealed class PdfPageBuilder
     /// Draws <paramref name="image"/> stretched to the rectangle whose bottom-left corner is
     /// (<paramref name="x"/>, <paramref name="y"/>). The image is embedded like <see cref="PdfDocumentBuilder.AddImagePage"/>
     /// does: <c>Rgba32</c> alpha becomes an <c>/SMask</c> and a matching ICC profile an <c>/ICCBased</c> color space
-    /// (each distinct profile embedded once per document). Drawing the same <see cref="RasterImage"/> again, on this or
-    /// another page of the document, embeds it only once. Its pixels are drawn as stored: call
+    /// (each distinct profile embedded once per document). Drawing the same image again, on this or another page of the
+    /// document, embeds it only once. Its pixels are drawn as stored: call
     /// <see cref="RasterImage.AutoOrient"/> first for an image with an EXIF orientation.
     /// </summary>
     /// <param name="image">The image; it is encoded now, so later changes to it do not affect the page.</param>
