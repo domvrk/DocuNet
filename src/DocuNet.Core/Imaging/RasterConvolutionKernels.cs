@@ -244,7 +244,7 @@ internal static class RasterConvolutionKernels
 
         for (; i < src.Length; i++)
         {
-            dst[i] = RasterFilters.ToByte(src[i]);
+            dst[i] = PixelAccess.ScaledToU8(src[i]);
         }
     }
 
@@ -255,7 +255,7 @@ internal static class RasterConvolutionKernels
         {
             Vector256<double> pixel = Vector256.Create(src.Slice(i, 4));
             double alpha = pixel.GetElement(3);
-            byte alphaByte = RasterFilters.ToByte(alpha);
+            byte alphaByte = PixelAccess.ScaledToU8(alpha);
             if (alphaByte != 0)
             {
                 Vector128<short> color = Vector128.Narrow(RoundToBytes(pixel * (255.0 / alpha)), Vector128<int>.Zero);
@@ -269,7 +269,7 @@ internal static class RasterConvolutionKernels
     private static Vector256<int> Widen8Bytes(ReadOnlySpan<byte> bytes) =>
         Avx2.ConvertToVector256Int32(Vector128.CreateScalar(BinaryPrimitives.ReadUInt64LittleEndian(bytes)).AsByte());
 
-    /// <summary><see cref="RasterFilters.ToByte"/> of each lane; the maximum turns NaN into 0, as it returns its second operand for one.</summary>
+    /// <summary><see cref="PixelAccess.ScaledToU8"/> of each lane; the maximum turns NaN into 0, as it returns its second operand for one.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector128<int> RoundToBytes(Vector256<double> values)
     {
