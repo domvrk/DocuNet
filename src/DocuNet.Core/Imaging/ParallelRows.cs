@@ -39,7 +39,7 @@ internal static class ParallelRows
     /// </summary>
     public static void ForRange(int width, int height, int maxWorkers, Action<int, int> body)
     {
-        int workers = Math.Min(maxWorkers, height);
+        int workers = Math.Min(Math.Min(Environment.ProcessorCount, maxWorkers), height);
         if (workers <= 1 || (long)width * height < PixelThreshold)
         {
             body(0, height);
