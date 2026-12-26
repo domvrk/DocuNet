@@ -33,9 +33,15 @@ internal static class Vp8LoopFilter
         }
     }
 
-    /// <summary>Filters the edges of one macroblock (luma and chroma) with the normal filter.</summary>
+    /// <summary>Filters the edges of one macroblock (luma and chroma) with the normal filter, which nearly all files use.</summary>
     public static void NormalMacroblock(Vp8Frame frame, int yPosition, int uvPosition, bool left, bool top, FilterInfo info)
     {
+        if (frame.UseVectors)
+        {
+            Vp8LoopFilterSimd.NormalMacroblock(frame, yPosition, uvPosition, left, top, info);
+            return;
+        }
+
         int ys = frame.YStride;
         int uvs = frame.UvStride;
         int limit = info.Limit;

@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace DocuNet.Imaging.Webp;
 
 /// <summary>
@@ -19,6 +21,8 @@ internal static class Vp8Predictors
 
     public static void Predict8(int mode, byte[] buffer, int position, int stride) => PredictBlock(mode, buffer, position, stride, 8, 4);
 
+    /// <summary>Inlined, so that the copies and fills of a row have a size known to the compiler.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void PredictBlock(int mode, byte[] buffer, int position, int stride, int size, int shift)
     {
         int top = position - stride;
@@ -30,7 +34,7 @@ internal static class Vp8Predictors
             case 2: // V
                 for (int y = 0; y < size; y++)
                 {
-                    Array.Copy(buffer, top, buffer, position + (y * stride), size);
+                    buffer.AsSpan(top, size).CopyTo(buffer.AsSpan(position + (y * stride), size));
                 }
 
                 return;
@@ -382,6 +386,20 @@ internal static class Vp8Predictors
     private static int Mul1(int a) => ((a * 20091) >> 16) + a;
 
     private static int Mul2(int a) => (a * 35468) >> 16;
+
+    /// <summary><see cref="InverseTransformAdd"/> for a block in which only the first coefficient is not 0.</summary>
+    public static void InverseTransformDcAdd(int coefficient, byte[] d, int p, int s)
+    {
+        int residual = (coefficient + 4) >> 3;
+        for (int y = 0; y < 4; y++)
+        {
+            Span<byte> row = d.AsSpan(p + (y * s), 4);
+            row[0] = Clip8(row[0] + residual);
+            row[1] = Clip8(row[1] + residual);
+            row[2] = Clip8(row[2] + residual);
+            row[3] = Clip8(row[3] + residual);
+        }
+    }
 
     /// <summary>Adds the inverse DCT of a 4x4 block of dequantized coefficients (raster order) to the prediction in place.</summary>
     public static void InverseTransformAdd(ReadOnlySpan<short> input, byte[] d, int p, int s)
