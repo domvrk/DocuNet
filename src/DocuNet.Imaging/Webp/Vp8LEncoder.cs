@@ -1,3 +1,7 @@
+using System.Buffers;
+using System.Numerics;
+using System.Runtime.CompilerServices;
+
 namespace DocuNet.Imaging.Webp;
 
 /// <summary>
@@ -16,14 +20,18 @@ internal static class Vp8LEncoder
     private const int MaxWindow = (1 << 20) - 120;
     private const int HashBits = 16;
     private const int MaxChain = 32;
-    private const int PredictorBits = 4;
+    private const int CancellationInterval = 1 << 16;
 
     private static readonly int[] CodeLengthCodeOrder = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
     private static readonly int[] CacheBitCandidates = [0, 4, 7, 10];
 
-    /// <summary>Encodes ARGB pixels as the payload of a <c>VP8L</c> chunk (header included).</summary>
+    /// <summary>
+    /// Encodes ARGB pixels as the payload of a <c>VP8L</c> chunk (header included). The transforms are applied in place, so
+    /// <paramref name="argb"/> does not hold the image any more afterwards.
+    /// </summary>
     public static byte[] Encode(uint[] argb, int width, int height, bool hasAlpha, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var writer = new Vp8LBitWriter((argb.Length / 2) + 64);
         writer.WriteBits(Vp8LDecoder.Signature, 8);
         writer.WriteBits((uint)(width - 1), 14);
@@ -31,7 +39,7 @@ internal static class Vp8LEncoder
         writer.WriteBits(hasAlpha ? 1u : 0u, 1);
         writer.WriteBits(0, 3); // version
 
-        uint[]? palette = FindPalette(argb);
+        ColorTable? palette = ColorTable.Create(argb);
         if (palette is not null)
         {
             WritePaletteImage(writer, argb, width, height, palette, cancellationToken);
@@ -44,47 +52,22 @@ internal static class Vp8LEncoder
         return writer.ToArray();
     }
 
-    /// <summary>The distinct colors of the image, sorted, when there are at most 256 of them; otherwise null.</summary>
-    private static uint[]? FindPalette(uint[] argb)
+    private static void WritePaletteImage(Vp8LBitWriter writer, uint[] argb, int width, int height, ColorTable palette, CancellationToken cancellationToken)
     {
-        var colors = new HashSet<uint>();
-        uint last = ~argb[0];
-        foreach (uint pixel in argb)
-        {
-            if (pixel != last && colors.Add(pixel) && colors.Count > 256)
-            {
-                return null;
-            }
-
-            last = pixel;
-        }
-
-        uint[] palette = [.. colors];
-        Array.Sort(palette);
-        return palette;
-    }
-
-    private static void WritePaletteImage(Vp8LBitWriter writer, uint[] argb, int width, int height, uint[] palette, CancellationToken cancellationToken)
-    {
-        int colors = palette.Length;
+        uint[] sorted = palette.Colors;
+        int colors = sorted.Length;
         int bits = Vp8LDecoder.PackingBits(colors);
         writer.WriteBits(1, 1);
         writer.WriteBits(3, 2); // color indexing
         writer.WriteBits((uint)(colors - 1), 8);
         uint[] delta = new uint[colors];
-        delta[0] = palette[0];
+        delta[0] = sorted[0];
         for (int i = 1; i < colors; i++)
         {
-            delta[i] = Vp8LDecoder.SubPixels(palette[i], palette[i - 1]);
+            delta[i] = Vp8LDecoder.SubPixels(sorted[i], sorted[i - 1]);
         }
 
         WriteEntropyCodedImage(writer, delta, colors, isLevel0: false, cancellationToken);
-
-        var index = new Dictionary<uint, int>(colors);
-        for (int i = 0; i < colors; i++)
-        {
-            index[palette[i]] = i;
-        }
 
         int packedWidth = Vp8LDecoder.SubSampleSize(width, bits);
         int bitsPerIndex = 8 >> bits;
@@ -96,7 +79,7 @@ internal static class Vp8LEncoder
             int target = y * packedWidth;
             for (int x = 0; x < width; x++)
             {
-                packed[target + (x >> bits)] |= (uint)index[argb[row + x]] << (8 + ((x & perByteMask) * bitsPerIndex));
+                packed[target + (x >> bits)] |= (uint)palette.IndexOf(argb[row + x]) << (8 + ((x & perByteMask) * bitsPerIndex));
             }
         }
 
@@ -114,125 +97,97 @@ internal static class Vp8LEncoder
         // Subtract green.
         writer.WriteBits(1, 1);
         writer.WriteBits(2, 2);
-        uint[] green = new uint[argb.Length];
-        for (int i = 0; i < argb.Length; i++)
-        {
-            uint pixel = argb[i];
-            uint g = (pixel >> 8) & 0xFF;
-            green[i] = (pixel & 0xFF00FF00u) | ((((pixel >> 16) - g) & 0xFF) << 16) | ((pixel - g) & 0xFF);
-        }
+        Vp8LPredictorTransform.SubtractGreen(argb);
 
         // Predictor.
         writer.WriteBits(1, 1);
         writer.WriteBits(0, 2);
-        writer.WriteBits(PredictorBits - 2, 3);
-        int tilesX = Vp8LDecoder.SubSampleSize(width, PredictorBits);
-        int tilesY = Vp8LDecoder.SubSampleSize(height, PredictorBits);
-        byte[] modes = ChoosePredictors(green, width, height, tilesX, tilesY, cancellationToken);
+        writer.WriteBits(Vp8LPredictorTransform.TileBits - 2, 3);
+        byte[] modes = Vp8LPredictorTransform.ChooseModes(argb, width, height, cancellationToken);
         uint[] modeImage = new uint[modes.Length];
         for (int i = 0; i < modes.Length; i++)
         {
             modeImage[i] = 0xFF000000u | ((uint)modes[i] << 8);
         }
 
-        WriteEntropyCodedImage(writer, modeImage, tilesX, isLevel0: false, cancellationToken);
-        uint[] residuals = ApplyPredictors(green, width, height, tilesX, modes);
+        WriteEntropyCodedImage(writer, modeImage, Vp8LDecoder.SubSampleSize(width, Vp8LPredictorTransform.TileBits), isLevel0: false, cancellationToken);
+        Vp8LPredictorTransform.ApplyModes(argb, width, height, modes, cancellationToken);
 
         writer.WriteBits(0, 1); // no further transform
-        WriteEntropyCodedImage(writer, residuals, width, isLevel0: true, cancellationToken);
+        WriteEntropyCodedImage(writer, argb, width, isLevel0: true, cancellationToken);
     }
 
-    /// <summary>The prediction the decoder makes for pixel (x, y) with <paramref name="mode"/> (border rules included).</summary>
-    private static uint Prediction(uint[] p, int i, int x, int y, int width, int mode)
+    /// <summary>The distinct colors of an image that has at most 256 of them, as a small hash table with open addressing.</summary>
+    private sealed class ColorTable
     {
-        if (y == 0)
-        {
-            return x == 0 ? 0xFF000000u : p[i - 1];
-        }
+        private const int MaxColors = 256;
+        private const int SlotBits = 10;
 
-        if (x == 0)
-        {
-            return p[i - width];
-        }
+        private readonly uint[] _slotColors = new uint[1 << SlotBits];
+        private readonly short[] _slotIndexes = new short[1 << SlotBits]; // 0 for an empty slot, else the index of the color plus 1
 
-        return Vp8LDecoder.Predict(mode, p[i - 1], p[i - width], p[i - width + 1], p[i - width - 1]);
-    }
+        /// <summary>The colors, sorted.</summary>
+        public uint[] Colors { get; private set; } = [];
 
-    private static byte[] ChoosePredictors(uint[] p, int width, int height, int tilesX, int tilesY, CancellationToken cancellationToken)
-    {
-        byte[] modes = new byte[tilesX * tilesY];
-        Span<long> cost = stackalloc long[14];
-        for (int ty = 0; ty < tilesY; ty++)
+        /// <summary>The table of the colors of an image, or null when it has more than 256.</summary>
+        public static ColorTable? Create(uint[] argb)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            int y0 = Math.Max(1, ty << PredictorBits);
-            int y1 = Math.Min(height, (ty + 1) << PredictorBits);
-            for (int tx = 0; tx < tilesX; tx++)
+            var table = new ColorTable();
+            var colors = new List<uint>();
+            uint last = ~argb[0];
+            foreach (uint pixel in argb)
             {
-                int x0 = Math.Max(1, tx << PredictorBits);
-                int x1 = Math.Min(width, (tx + 1) << PredictorBits);
-                cost.Clear();
-                for (int y = y0; y < y1; y++)
+                if (pixel == last)
                 {
-                    for (int x = x0; x < x1; x++)
-                    {
-                        int i = (y * width) + x;
-                        for (int mode = 0; mode < 14; mode++)
-                        {
-                            cost[mode] += ResidualCost(Vp8LDecoder.SubPixels(p[i], Vp8LDecoder.Predict(mode, p[i - 1], p[i - width], p[i - width + 1], p[i - width - 1])));
-                        }
-                    }
+                    continue;
                 }
 
-                int best = 11; // a good default for tiles with no predicted pixels
-                for (int mode = 0; mode < 14; mode++)
+                last = pixel;
+                int slot = table.FindSlot(pixel);
+                if (table._slotIndexes[slot] == 0)
                 {
-                    if (cost[mode] < cost[best])
+                    if (colors.Count == MaxColors)
                     {
-                        best = mode;
+                        return null;
                     }
+
+                    colors.Add(pixel);
+                    table._slotColors[slot] = pixel;
+                    table._slotIndexes[slot] = 1;
                 }
-
-                modes[(ty * tilesX) + tx] = (byte)best;
             }
-        }
 
-        return modes;
-    }
-
-    /// <summary>The sum of the magnitudes of the four channel residuals, each taken as a signed byte.</summary>
-    private static int ResidualCost(uint residual)
-    {
-        int cost = 0;
-        for (int shift = 0; shift < 32; shift += 8)
-        {
-            int value = (sbyte)(byte)(residual >> shift);
-            cost += value < 0 ? -value : value;
-        }
-
-        return cost;
-    }
-
-    private static uint[] ApplyPredictors(uint[] p, int width, int height, int tilesX, byte[] modes)
-    {
-        uint[] residuals = new uint[p.Length];
-        for (int y = 0; y < height; y++)
-        {
-            int tileRow = (y >> PredictorBits) * tilesX;
-            for (int x = 0; x < width; x++)
+            colors.Sort();
+            for (int i = 0; i < colors.Count; i++)
             {
-                int i = (y * width) + x;
-                residuals[i] = Vp8LDecoder.SubPixels(p[i], Prediction(p, i, x, y, width, modes[tileRow + (x >> PredictorBits)]));
+                table._slotIndexes[table.FindSlot(colors[i])] = (short)(i + 1);
             }
+
+            table.Colors = [.. colors];
+            return table;
         }
 
-        return residuals;
+        /// <summary>The index in <see cref="Colors"/> of a color of the image.</summary>
+        public int IndexOf(uint color) => _slotIndexes[FindSlot(color)] - 1;
+
+        /// <summary>The slot of a color, or the empty one it belongs in.</summary>
+        private int FindSlot(uint color)
+        {
+            int slot = (int)((color * 0x9E3779B1u) >> (32 - SlotBits));
+            while (_slotIndexes[slot] != 0 && _slotColors[slot] != color)
+            {
+                slot = (slot + 1) & ((1 << SlotBits) - 1);
+            }
+
+            return slot;
+        }
     }
 
     // ---------------------------------------------------------------------------------------------------------------
     // Entropy coding
 
-    private readonly record struct Token(int Length, int PlaneCode);
+    /// <summary>A number of pixels written one by one, then (unless <paramref name="Length"/> is 0) a match.</summary>
+    private readonly record struct Token(int Literals, int Length, int PlaneCode);
 
     /// <summary>Writes an image as the decoder's entropy-coded image: color cache info, (no meta codes), prefix codes, data.</summary>
     private static void WriteEntropyCodedImage(Vp8LBitWriter writer, uint[] pixels, int width, bool isLevel0, CancellationToken cancellationToken)
@@ -240,6 +195,7 @@ internal static class Vp8LEncoder
         List<Token> tokens = FindMatches(pixels, width, cancellationToken);
 
         int bestBits = 0;
+        int[][] counts = [];
         double bestCost = double.MaxValue;
         foreach (int cacheBits in CacheBitCandidates)
         {
@@ -248,12 +204,14 @@ internal static class Vp8LEncoder
                 break;
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             int[][] histograms = BuildHistograms(pixels, tokens, cacheBits);
             double cost = EstimateBits(histograms) + (cacheBits > 0 ? (1 << cacheBits) * 0.5 : 0);
             if (cost < bestCost)
             {
                 bestCost = cost;
                 bestBits = cacheBits;
+                counts = histograms;
             }
         }
 
@@ -272,113 +230,182 @@ internal static class Vp8LEncoder
             writer.WriteBits(0, 1); // a single group of prefix codes
         }
 
-        int[][] counts = BuildHistograms(pixels, tokens, bestBits);
         var codes = new PrefixCode[5];
         for (int i = 0; i < 5; i++)
         {
             codes[i] = WriteCode(writer, counts[i]);
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         WriteTokens(writer, pixels, tokens, bestBits, codes);
     }
 
     /// <summary>
     /// Greedy LZ77 parse: at each pixel the longest match among the previous pixel, the pixel above and a hash chain of
-    /// earlier positions. A token of length 0 is a literal.
+    /// earlier positions.
     /// </summary>
     private static List<Token> FindMatches(uint[] p, int width, CancellationToken cancellationToken)
     {
         int n = p.Length;
-        var tokens = new List<Token>(n / 2);
+        var tokens = new List<Token>();
+        if (n <= MinMatch)
+        {
+            tokens.Add(new Token(n, 0, 0));
+            return tokens;
+        }
+
         Dictionary<int, int> shortCodes = DistanceCodes(width);
-        int[] head = new int[1 << HashBits];
-        Array.Fill(head, -1);
-        int[] chain = new int[n];
+        using var earlier = new EarlierPixels(p);
+        int literals = 0;
+        int nextCheck = 0;
         int i = 0;
         while (i < n)
         {
-            if ((i & 0xFFFF) == 0)
+            if (i >= nextCheck)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                nextCheck = i + CancellationInterval;
             }
 
-            int bestLength = 0;
-            int bestDistance = 0;
-            int maxLength = Math.Min(MaxLength, n - i);
-            if (maxLength >= MinMatch)
+            if (!earlier.Add(i))
             {
-                if (i >= 1)
+                literals++;
+                i++;
+                continue;
+            }
+
+            int maxLength = Math.Min(MaxLength, n - i);
+            int bestLength = MinMatch - 1; // shorter matches are not used
+            int bestDistance = 1;
+            int length = MatchLength(p, i, i - 1, maxLength);
+            if (length > bestLength)
+            {
+                bestLength = length;
+            }
+
+            if (i >= width && width > 1)
+            {
+                length = MatchLength(p, i, i - width, maxLength);
+                if (length > bestLength)
                 {
-                    bestLength = MatchLength(p, i, i - 1, maxLength);
-                    bestDistance = 1;
+                    bestLength = length;
+                    bestDistance = width;
+                }
+            }
+
+            int candidate = earlier.Previous(i);
+            for (int steps = 0; candidate >= 0 && steps < MaxChain && bestLength < maxLength; steps++)
+            {
+                int distance = i - candidate;
+                if (distance > MaxWindow)
+                {
+                    break;
                 }
 
-                if (i >= width && width > 1)
+                if (p[candidate + bestLength] == p[i + bestLength])
                 {
-                    int length = MatchLength(p, i, i - width, maxLength);
+                    length = MatchLength(p, i, candidate, maxLength);
                     if (length > bestLength)
                     {
                         bestLength = length;
-                        bestDistance = width;
+                        bestDistance = distance;
                     }
                 }
 
-                int candidate = head[Hash(p[i], p[i + 1])];
-                for (int steps = 0; candidate >= 0 && steps < MaxChain && bestLength < maxLength; steps++)
-                {
-                    int distance = i - candidate;
-                    if (distance > MaxWindow)
-                    {
-                        break;
-                    }
-
-                    if (p[candidate + bestLength] == p[i + bestLength])
-                    {
-                        int length = MatchLength(p, i, candidate, maxLength);
-                        if (length > bestLength)
-                        {
-                            bestLength = length;
-                            bestDistance = distance;
-                        }
-                    }
-
-                    candidate = chain[candidate];
-                }
+                candidate = earlier.Previous(candidate);
             }
 
-            if (bestLength >= MinMatch)
+            if (bestLength < MinMatch)
             {
-                int planeCode = shortCodes.TryGetValue(bestDistance, out int code) ? code : bestDistance + 120;
-                tokens.Add(new Token(bestLength, planeCode));
-                for (int k = 0; k < bestLength; k++)
-                {
-                    Insert(p, head, chain, i + k);
-                }
-
-                i += bestLength;
-            }
-            else
-            {
-                tokens.Add(new Token(0, 0));
-                Insert(p, head, chain, i);
+                literals++;
                 i++;
+                continue;
             }
+
+            int planeCode = shortCodes.TryGetValue(bestDistance, out int code) ? code : bestDistance + 120;
+            tokens.Add(new Token(literals, bestLength, planeCode));
+            literals = 0;
+            for (int k = 1; k < bestLength; k++)
+            {
+                earlier.Add(i + k);
+            }
+
+            i += bestLength;
+        }
+
+        if (literals > 0)
+        {
+            tokens.Add(new Token(literals, 0, 0));
         }
 
         return tokens;
     }
 
-    private static void Insert(uint[] p, int[] head, int[] chain, int i)
+    /// <summary>The positions of an image passed so far, to be looked up by the pixels there.</summary>
+    private sealed class EarlierPixels : IDisposable
     {
-        if (i + 1 < p.Length)
-        {
-            int hash = Hash(p[i], p[i + 1]);
-            chain[i] = head[hash];
-            head[hash] = i;
-        }
-    }
+        private readonly uint[] _pixels;
 
-    private static int Hash(uint a, uint b) => (int)(((a * 0x1E35A7BDu) ^ (b * 0x9E3779B1u) ^ (a >> 7)) >> (32 - HashBits));
+        /// <summary>For each hash of two pixels the last position that has it, or -1. Rented, as it is large next to a small image.</summary>
+        private readonly int[] _head = ArrayPool<int>.Shared.Rent(1 << HashBits);
+
+        /// <summary>For each position the one before it with the same hash, or -1.</summary>
+        private readonly int[] _chain;
+
+        /// <summary>
+        /// A bit for each hash of three pixels, set once they have been passed: most pixels of a photo do not start a match,
+        /// which this tells without a walk along the chain. It has 4 to 8 bits per pixel, up to 16 MiB.
+        /// </summary>
+        private readonly uint[] _seen;
+
+        private readonly int _seenShift;
+
+        public EarlierPixels(uint[] pixels)
+        {
+            _pixels = pixels;
+            _head.AsSpan(0, 1 << HashBits).Fill(-1);
+            _chain = GC.AllocateUninitializedArray<int>(pixels.Length); // an entry is only read after it was written
+            int seenBits = Math.Clamp(BitOperations.Log2((uint)pixels.Length) + 3, 8, 27);
+            _seen = new uint[1 << (seenBits - 5)];
+            _seenShift = 32 - seenBits;
+        }
+
+        public void Dispose() => ArrayPool<int>.Shared.Return(_head);
+
+        /// <summary>
+        /// Adds a position, and returns false when no position before it can start with the same three pixels (or there are
+        /// not that many left).
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool Add(int position)
+        {
+            uint[] pixels = _pixels;
+            if (position + 1 >= pixels.Length)
+            {
+                return false;
+            }
+
+            uint first = pixels[position];
+            uint hash = (first * 0x1E35A7BDu) ^ (pixels[position + 1] * 0x9E3779B1u) ^ (first >> 7);
+            ref int head = ref _head[hash >> (32 - HashBits)];
+            _chain[position] = head;
+            head = position;
+            if (position + 2 >= pixels.Length)
+            {
+                return false;
+            }
+
+            uint bit = ((hash ^ (pixels[position + 2] * 0x2545F491u)) * 0x9E3779B1u) >> _seenShift;
+            ref uint seen = ref _seen[bit >> 5];
+            uint mask = 1u << (int)(bit & 31);
+            bool found = (seen & mask) != 0;
+            seen |= mask;
+            return found;
+        }
+
+        /// <summary>The last position before the given one whose first two pixels have the same hash, or -1.</summary>
+        public int Previous(int position) => _chain[position];
+    }
 
     private static int MatchLength(uint[] p, int i, int j, int maxLength)
     {
@@ -417,7 +444,7 @@ internal static class Vp8LEncoder
             return (v, 0, 0);
         }
 
-        int highBit = 31 - System.Numerics.BitOperations.LeadingZeroCount((uint)v);
+        int highBit = 31 - BitOperations.LeadingZeroCount((uint)v);
         int second = (v >> (highBit - 1)) & 1;
         int extraBits = highBit - 1;
         return ((2 * highBit) + second, extraBits, v & ((1 << extraBits) - 1));
@@ -429,52 +456,59 @@ internal static class Vp8LEncoder
     private static int[][] BuildHistograms(uint[] pixels, List<Token> tokens, int cacheBits)
     {
         int cacheSize = cacheBits > 0 ? 1 << cacheBits : 0;
-        int[][] h =
-        [
-            new int[NumLiteralCodes + NumLengthCodes + cacheSize], new int[NumLiteralCodes], new int[NumLiteralCodes],
-            new int[NumLiteralCodes], new int[NumDistanceCodes],
-        ];
+        int[] green = new int[NumLiteralCodes + NumLengthCodes + cacheSize];
+        int[] red = new int[NumLiteralCodes];
+        int[] blue = new int[NumLiteralCodes];
+        int[] alpha = new int[NumLiteralCodes];
+        int[] distance = new int[NumDistanceCodes];
         uint[]? cache = cacheBits > 0 ? new uint[cacheSize] : null;
         int position = 0;
         foreach (Token token in tokens)
         {
-            if (token.Length == 0)
+            foreach (uint argb in pixels.AsSpan(position, token.Literals))
             {
-                uint argb = pixels[position++];
                 if (cache is not null)
                 {
                     int key = CacheKey(argb, cacheBits);
                     if (cache[key] == argb)
                     {
-                        h[0][NumLiteralCodes + NumLengthCodes + key]++;
+                        green[NumLiteralCodes + NumLengthCodes + key]++;
                         continue;
                     }
 
                     cache[key] = argb;
                 }
 
-                h[0][(argb >> 8) & 0xFF]++;
-                h[1][(argb >> 16) & 0xFF]++;
-                h[2][argb & 0xFF]++;
-                h[3][argb >> 24]++;
-                continue;
+                green[(argb >> 8) & 0xFF]++;
+                red[(argb >> 16) & 0xFF]++;
+                blue[argb & 0xFF]++;
+                alpha[argb >> 24]++;
             }
 
-            h[0][NumLiteralCodes + PrefixEncode(token.Length).Symbol]++;
-            h[4][PrefixEncode(token.PlaneCode).Symbol]++;
-            if (cache is not null)
+            position += token.Literals;
+            if (token.Length > 0)
             {
-                for (int k = 0; k < token.Length; k++)
-                {
-                    uint argb = pixels[position + k];
-                    cache[CacheKey(argb, cacheBits)] = argb;
-                }
+                green[NumLiteralCodes + PrefixEncode(token.Length).Symbol]++;
+                distance[PrefixEncode(token.PlaneCode).Symbol]++;
+                AddToCache(cache, cacheBits, pixels.AsSpan(position, token.Length));
+                position += token.Length;
             }
-
-            position += token.Length;
         }
 
-        return h;
+        return [green, red, blue, alpha, distance];
+    }
+
+    private static void AddToCache(uint[]? cache, int cacheBits, ReadOnlySpan<uint> pixels)
+    {
+        if (cache is null)
+        {
+            return;
+        }
+
+        foreach (uint argb in pixels)
+        {
+            cache[CacheKey(argb, cacheBits)] = argb;
+        }
     }
 
     /// <summary>The Shannon estimate of the bits the histograms take, plus a rough cost of their codes.</summary>
@@ -508,47 +542,40 @@ internal static class Vp8LEncoder
     private static void WriteTokens(Vp8LBitWriter writer, uint[] pixels, List<Token> tokens, int cacheBits, PrefixCode[] codes)
     {
         uint[]? cache = cacheBits > 0 ? new uint[1 << cacheBits] : null;
+        (PrefixCode green, PrefixCode red, PrefixCode blue, PrefixCode alpha, PrefixCode distance) = (codes[0], codes[1], codes[2], codes[3], codes[4]);
         int position = 0;
         foreach (Token token in tokens)
         {
-            if (token.Length == 0)
+            foreach (uint argb in pixels.AsSpan(position, token.Literals))
             {
-                uint argb = pixels[position++];
                 if (cache is not null)
                 {
                     int key = CacheKey(argb, cacheBits);
                     if (cache[key] == argb)
                     {
-                        codes[0].Write(writer, NumLiteralCodes + NumLengthCodes + key);
+                        green.Write(writer, NumLiteralCodes + NumLengthCodes + key);
                         continue;
                     }
 
                     cache[key] = argb;
                 }
 
-                codes[0].Write(writer, (int)((argb >> 8) & 0xFF));
-                codes[1].Write(writer, (int)((argb >> 16) & 0xFF));
-                codes[2].Write(writer, (int)(argb & 0xFF));
-                codes[3].Write(writer, (int)(argb >> 24));
-                continue;
+                green.Write(writer, (int)((argb >> 8) & 0xFF), red, (int)((argb >> 16) & 0xFF));
+                blue.Write(writer, (int)(argb & 0xFF), alpha, (int)(argb >> 24));
             }
 
-            (int lengthSymbol, int lengthBits, int lengthExtra) = PrefixEncode(token.Length);
-            codes[0].Write(writer, NumLiteralCodes + lengthSymbol);
-            writer.WriteBits((uint)lengthExtra, lengthBits);
-            (int distanceSymbol, int distanceBits, int distanceExtra) = PrefixEncode(token.PlaneCode);
-            codes[4].Write(writer, distanceSymbol);
-            writer.WriteBits((uint)distanceExtra, distanceBits);
-            if (cache is not null)
+            position += token.Literals;
+            if (token.Length > 0)
             {
-                for (int k = 0; k < token.Length; k++)
-                {
-                    uint argb = pixels[position + k];
-                    cache[CacheKey(argb, cacheBits)] = argb;
-                }
+                (int lengthSymbol, int lengthBits, int lengthExtra) = PrefixEncode(token.Length);
+                green.Write(writer, NumLiteralCodes + lengthSymbol);
+                writer.WriteBits((uint)lengthExtra, lengthBits);
+                (int distanceSymbol, int distanceBits, int distanceExtra) = PrefixEncode(token.PlaneCode);
+                distance.Write(writer, distanceSymbol);
+                writer.WriteBits((uint)distanceExtra, distanceBits);
+                AddToCache(cache, cacheBits, pixels.AsSpan(position, token.Length));
+                position += token.Length;
             }
-
-            position += token.Length;
         }
     }
 
@@ -558,7 +585,17 @@ internal static class Vp8LEncoder
     /// <summary>The code words of a prefix code, as written: bit-reversed codes and their lengths (0 for a single-symbol code).</summary>
     private sealed class PrefixCode(int[] codes, int[] lengths)
     {
-        public void Write(Vp8LBitWriter writer, int symbol) => writer.WriteBits((uint)codes[symbol], lengths[symbol]);
+        private readonly int[] _codes = codes;
+        private readonly int[] _lengths = lengths;
+
+        public void Write(Vp8LBitWriter writer, int symbol) => writer.WriteBits((uint)_codes[symbol], _lengths[symbol]);
+
+        /// <summary>Writes a symbol of this code and then one of another code, at most 30 bits.</summary>
+        public void Write(Vp8LBitWriter writer, int symbol, PrefixCode other, int otherSymbol)
+        {
+            int length = _lengths[symbol];
+            writer.WriteBits((uint)(_codes[symbol] | (other._codes[otherSymbol] << length)), length + other._lengths[otherSymbol]);
+        }
     }
 
     /// <summary>Writes the prefix code for <paramref name="histogram"/> (RFC 9649 §3.7.2.1) and returns its code words.</summary>
