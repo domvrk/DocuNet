@@ -410,8 +410,7 @@ internal sealed class PdfStreamBackend : IDisposable
     internal static PdfStreamBackend OpenUnboundedForTest(Stream input)
     {
         ArgumentNullException.ThrowIfNull(input);
-        long origin = input.Position;
-        return new PdfStreamBackend(input, origin, Math.Max(0, input.Length - origin), ownsStream: false);
+        return new PdfStreamBackend(WindowedByteSource.Open(input, long.MaxValue, Profile));
     }
 
     /// <summary>

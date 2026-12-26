@@ -136,10 +136,10 @@ public sealed class PngScanlineTests
     public void Decoding_Needs_Little_Memory_Besides_The_Pixels()
     {
         byte[] png = Png(2000, 1500, [("IDAT", Zlib(new byte[1500 * 6001]), false)]);
-        PngDecoder.Decode(png, ImageDecodeLimits.Default);
+        PngDecoder.Decode(png, ImageDecodeLimits.Default, preserveHighBitDepth: false);
 
         long before = GC.GetAllocatedBytesForCurrentThread();
-        RasterImage image = PngDecoder.Decode(png, ImageDecodeLimits.Default);
+        RasterImage image = PngDecoder.Decode(png, ImageDecodeLimits.Default, preserveHighBitDepth: false);
         long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
 
         Assert.InRange(allocated, image.Data.Length, image.Data.Length + 500_000);

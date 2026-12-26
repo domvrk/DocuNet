@@ -28,7 +28,7 @@ public sealed class PdfPredictorTests
             {
                 byte[] encoded = RandomRows(colors, bits, columns, rowCount: 7, filterType);
                 byte[] expected = ReferenceDecode(encoded, colors, bits, columns);
-                byte[] actual = PdfPredictor.DecodePng(encoded, colors, bits, columns);
+                byte[] actual = PdfPredictor.DecodePng(encoded, colors, bits, columns, lenient: false);
                 Assert.True(expected.AsSpan().SequenceEqual(actual), $"colors {colors}, bits {bits}, columns {columns}");
             }
         }
@@ -55,7 +55,7 @@ public sealed class PdfPredictorTests
             }
         }
 
-        Assert.Equal(ReferenceDecode(encoded, 3, 8, Columns), PdfPredictor.DecodePng(encoded, 3, 8, Columns));
+        Assert.Equal(ReferenceDecode(encoded, 3, 8, Columns), PdfPredictor.DecodePng(encoded, 3, 8, Columns, lenient: false));
     }
 
     [Theory]
@@ -80,11 +80,11 @@ public sealed class PdfPredictorTests
             Assert.Equal(expected, PdfPredictor.DecodePng(truncated, 3, 8, Columns, lenient: true));
             if (length % Stride == 0)
             {
-                Assert.Equal(expected, PdfPredictor.DecodePng(truncated, 3, 8, Columns));
+                Assert.Equal(expected, PdfPredictor.DecodePng(truncated, 3, 8, Columns, lenient: false));
             }
             else
             {
-                Assert.Throws<PdfFilterException>(() => PdfPredictor.DecodePng(truncated, 3, 8, Columns));
+                Assert.Throws<PdfFilterException>(() => PdfPredictor.DecodePng(truncated, 3, 8, Columns, lenient: false));
             }
         }
     }

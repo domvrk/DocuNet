@@ -62,7 +62,7 @@ public sealed class TiffLzwTests
         var rng = new Random(12345);
         rng.NextBytes(source);
 
-        byte[] encoded = TiffLzw.Encode(source);
+        byte[] encoded = TiffLzw.Encode(source, new TiffLzw.EncodeScratch());
         byte[] decoded = new byte[source.Length];
         int produced = TiffLzw.Decode(encoded, decoded, new TiffLzw.Scratch());
 
