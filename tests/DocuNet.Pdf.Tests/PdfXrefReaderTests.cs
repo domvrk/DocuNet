@@ -17,6 +17,33 @@ public sealed class PdfXrefReaderTests
         Assert.Equal(5, PdfXrefReader.FindStartXref(valid));
     }
 
+    [Theory]
+    [InlineData(")", 0)] // unbalanced parenthesis
+    [InlineData(">", 0)] // stray '>'
+    [InlineData("(abc", 0)] // unterminated literal string
+    [InlineData("<12", 0)] // unterminated hex string
+    [InlineData("<1x>", 2)] // the invalid hex digit
+    [InlineData("/A#00", 2)] // the invalid name escape
+    [InlineData("/Name", -1)] // a valid token that is not an offset: reported just after the keyword
+    public void Malformed_Token_After_Startxref_Reports_The_Absolute_File_Offset(string token, int errorInToken)
+    {
+        // Longer than the 4096-byte tail that is searched for startxref.
+        string prefix = "%PDF-1.4\n" + new string(' ', 10_000) + "\nstartxref\n";
+        byte[] data = Latin1(prefix + token);
+        long expected = prefix.Length + errorInToken;
+
+        PdfParseException inMemory = Assert.Throws<PdfParseException>(() => PdfXrefReader.FindStartXref(data));
+        Assert.Equal(expected, inMemory.Offset);
+        Assert.Contains($"(at byte offset {expected})", inMemory.Message, StringComparison.Ordinal);
+
+        using var stream = new SparseStream(data.Length, (0, data));
+        using PdfStreamBackend backend = PdfStreamBackend.OpenUnboundedForTest(stream);
+        PdfByteSource source = PdfByteSource.FromBackend(backend);
+        Assert.False(source.IsInMemory);
+        PdfParseException streamed = Assert.Throws<PdfParseException>(() => PdfXrefReader.FindStartXref(source));
+        Assert.Equal(expected, streamed.Offset);
+    }
+
     [Fact]
     public void Reads_Classic_Table_With_Multiple_Subsections()
     {

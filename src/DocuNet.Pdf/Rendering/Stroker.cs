@@ -67,7 +67,8 @@ internal static class Stroker
         }
 
         var context = new StrokeContext(style, halfWidth, CircleSegments(halfWidth, tolerance), output, budget);
-        bool dashed = IsDashed(style.Dash) && DashCountWithinLimit(paths, style.Dash);
+        bool dashed = TryGetDashPeriod(style.Dash, out double dashPeriod)
+            && DashCountWithinLimit(paths, style.Dash.Length, dashPeriod);
         foreach (Polyline path in paths)
         {
             budget.AddWork(path.Count * InputPointWork);
@@ -80,7 +81,7 @@ internal static class Stroker
             List<(double X, double Y)> points = Deduplicate(raw, path.Closed);
             if (dashed)
             {
-                foreach (List<(double X, double Y)> dash in ApplyDash(points, path.Closed, style.Dash, style.DashPhase, budget))
+                foreach (List<(double X, double Y)> dash in ApplyDash(points, path.Closed, style.Dash, dashPeriod, style.DashPhase, budget))
                 {
                     StrokePolyline(context, Deduplicate(dash, closed: false), closed: false);
                 }
@@ -107,8 +108,9 @@ internal static class Stroker
         return double.IsFinite(count) ? (int)Math.Clamp(count, 8, 256) : 8;
     }
 
-    private static bool IsDashed(double[] dash)
+    private static bool TryGetDashPeriod(double[] dash, out double period)
     {
+        period = 0;
         if (dash.Length == 0)
         {
             return false;
@@ -126,23 +128,18 @@ internal static class Stroker
         }
 
         // An odd array repeats with on/off swapped, so its period is twice the sum (and may overflow).
-        double period = dash.Length % 2 == 1 ? 2.0 * sum : sum;
-        return double.IsFinite(period) && period > Epsilon;
+        double candidate = dash.Length % 2 == 1 ? 2.0 * sum : sum;
+        if (!double.IsFinite(candidate) || candidate <= Epsilon)
+        {
+            return false;
+        }
+
+        period = candidate;
+        return true;
     }
 
-    private static bool DashCountWithinLimit(List<Polyline> paths, double[] dash)
+    private static bool DashCountWithinLimit(List<Polyline> paths, int dashLength, double period)
     {
-        double patternLength = 0;
-        foreach (double d in dash)
-        {
-            patternLength += d;
-        }
-
-        if (dash.Length % 2 == 1)
-        {
-            patternLength *= 2; // an odd array repeats with on/off swapped
-        }
-
         double length = 0;
         foreach (Polyline path in paths)
         {
@@ -157,7 +154,7 @@ internal static class Stroker
             }
         }
 
-        return length / patternLength * dash.Length < MaxDashes;
+        return length / period * dashLength < MaxDashes;
     }
 
     /// <summary>Copies the points, dropping consecutive duplicates (and a closing point equal to the first).</summary>
@@ -182,7 +179,7 @@ internal static class Stroker
 
     /// <summary>Splits a polyline into its dashes (§8.4.3.6).</summary>
     private static List<List<(double X, double Y)>> ApplyDash(
-        List<(double X, double Y)> points, bool closed, double[] dash, double phase, RenderBudget budget)
+        List<(double X, double Y)> points, bool closed, double[] dash, double period, double phase, RenderBudget budget)
     {
         var result = new List<List<(double X, double Y)>>();
         if (points.Count < 2)
@@ -199,13 +196,6 @@ internal static class Stroker
         // Find the dash element and the distance into it where the phase starts.
         int index = 0;
         bool on = true;
-        double total = 0;
-        foreach (double d in dash)
-        {
-            total += d;
-        }
-
-        double period = dash.Length % 2 == 1 ? 2 * total : total;
         double remainingPhase = double.IsFinite(phase) ? phase % period : 0;
         if (remainingPhase < 0)
         {

@@ -118,34 +118,12 @@ internal static class PdfXrefReader
 
     /// <summary>Finds the byte offset stored after the last <c>startxref</c> keyword.</summary>
     /// <exception cref="PdfParseException">There is no <c>startxref</c> near the end of the file.</exception>
-    public static int FindStartXref(ReadOnlyMemory<byte> data)
-    {
-        int windowStart = Math.Max(0, data.Length - StartXrefSearchWindow);
-        int index = data.Span[windowStart..].LastIndexOf("startxref"u8);
-        if (index < 0)
-        {
-            throw new PdfParseException("Could not find 'startxref' near the end of the file");
-        }
-
-        int pos = windowStart + index + "startxref"u8.Length;
-        var lexer = new PdfLexer(data, pos);
-        PdfToken offset = lexer.NextToken();
-        if (offset.Kind != PdfTokenKind.Integer || offset.IntegerValue < 0 || offset.IntegerValue >= data.Length)
-        {
-            throw new PdfParseException("'startxref' is not followed by a valid byte offset", pos);
-        }
-
-        return (int)offset.IntegerValue;
-    }
+    public static int FindStartXref(ReadOnlyMemory<byte> data) =>
+        (int)FindStartXref(PdfByteSource.FromMemory(data)); // smaller than data.Length, so it fits
 
     /// <summary>Finds the byte offset stored after the last <c>startxref</c>, reading only the end of the file.</summary>
     internal static long FindStartXref(PdfByteSource data)
     {
-        if (data.IsInMemory)
-        {
-            return FindStartXref(data.Memory);
-        }
-
         // Only the tail is read; offsets found in it are checked against the length of the whole file.
         long tailStart = Math.Max(0, data.Length - StartXrefSearchWindow);
         ReadOnlyMemory<byte> tail = data.GetBytes(tailStart, StartXrefSearchWindow);
@@ -156,7 +134,7 @@ internal static class PdfXrefReader
         }
 
         int pos = index + "startxref"u8.Length;
-        PdfToken offset = new PdfLexer(tail, pos).NextToken();
+        PdfToken offset = new PdfLexer(tail, pos) { ErrorBaseOffset = tailStart }.NextToken();
         if (offset.Kind != PdfTokenKind.Integer || offset.IntegerValue < 0 || offset.IntegerValue >= data.Length)
         {
             throw new PdfParseException("'startxref' is not followed by a valid byte offset", tailStart + pos);

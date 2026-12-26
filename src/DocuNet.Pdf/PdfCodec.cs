@@ -96,19 +96,12 @@ public sealed class PdfCodec : IFormatCodec, ILeadingSignatureCodec
     /// <exception cref="ArgumentOutOfRangeException">The requested page range is invalid.</exception>
     public Document Decode(Stream input, DecodeOptions? options = null)
     {
-        ArgumentNullException.ThrowIfNull(input);
-        options ??= DecodeOptions.Default;
-
-        int start = options.StartPage ?? 0;
-        if (start < 0 || options.PageCount < 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(options), "StartPage and PageCount must not be negative.");
-        }
+        (int start, int? pageCount) = ValidateDecodeArguments(input, options);
 
         PdfDocument pdf = PdfDocument.OpenStreaming(input, _openOptions, _limits.MaxInputBytes);
         try
         {
-            return CreateDocument(pdf, start, options.PageCount);
+            return CreateDocument(pdf, start, pageCount);
         }
         catch
         {
@@ -132,6 +125,12 @@ public sealed class PdfCodec : IFormatCodec, ILeadingSignatureCodec
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
     public ValueTask<Document> DecodeAsync(Stream input, DecodeOptions? options = null, CancellationToken cancellationToken = default)
     {
+        (int start, int? pageCount) = ValidateDecodeArguments(input, options);
+        return DecodeCoreAsync(input, start, pageCount, cancellationToken);
+    }
+
+    private static (int Start, int? PageCount) ValidateDecodeArguments(Stream input, DecodeOptions? options)
+    {
         ArgumentNullException.ThrowIfNull(input);
         options ??= DecodeOptions.Default;
 
@@ -141,7 +140,7 @@ public sealed class PdfCodec : IFormatCodec, ILeadingSignatureCodec
             throw new ArgumentOutOfRangeException(nameof(options), "StartPage and PageCount must not be negative.");
         }
 
-        return DecodeCoreAsync(input, start, options.PageCount, cancellationToken);
+        return (start, options.PageCount);
     }
 
     private async ValueTask<Document> DecodeCoreAsync(Stream input, int start, int? pageCount, CancellationToken cancellationToken)
@@ -189,24 +188,11 @@ public sealed class PdfCodec : IFormatCodec, ILeadingSignatureCodec
     /// <exception cref="ArgumentException">The document has no pages.</exception>
     public void Encode(Document document, Stream output, EncodeOptions? options = null)
     {
-        ArgumentNullException.ThrowIfNull(document);
-        ArgumentNullException.ThrowIfNull(output);
-        options ??= EncodeOptions.Default;
-        if (document.PageCount == 0)
-        {
-            throw new ArgumentException("Cannot encode a document with no pages as PDF.", nameof(document));
-        }
-
-        // An explicit EncodeOptions.Quality overrides the codec's configured JpegQuality; null keeps it.
-        PdfImageEncodingOptions imageOptions = _imageOptions.Compression == PdfImageCompression.Jpeg
-            && options.Quality is { } quality
-            ? _imageOptions with { JpegQuality = quality }
-            : _imageOptions;
+        (EncodeOptions encodeOptions, PdfImageEncodingOptions imageOptions) = ValidateEncodeArguments(document, output, options);
 
         // Pages are rendered, encoded and written one at a time, so only one page's pixels and encoded image are alive
         // at once (lazily decoded sources such as TIFF never hold more than that); the output need not be seekable.
-        double dpi = options.RenderDpi;
-        new PdfDocumentBuilder().StreamImagePages(output, document.Pages, dpi, imageOptions);
+        new PdfDocumentBuilder().StreamImagePages(output, document.Pages, encodeOptions.RenderDpi, imageOptions);
     }
 
     /// <inheritdoc />
@@ -218,6 +204,13 @@ public sealed class PdfCodec : IFormatCodec, ILeadingSignatureCodec
     /// <exception cref="ArgumentException">The document has no pages.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
     public ValueTask EncodeAsync(Document document, Stream output, EncodeOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        (EncodeOptions encodeOptions, PdfImageEncodingOptions imageOptions) = ValidateEncodeArguments(document, output, options);
+        return new ValueTask(new PdfDocumentBuilder().StreamImagePagesAsync(output, document.Pages, encodeOptions.RenderDpi, imageOptions, cancellationToken));
+    }
+
+    private (EncodeOptions Options, PdfImageEncodingOptions ImageOptions) ValidateEncodeArguments(
+        Document document, Stream output, EncodeOptions? options)
     {
         ArgumentNullException.ThrowIfNull(document);
         ArgumentNullException.ThrowIfNull(output);
@@ -232,7 +225,8 @@ public sealed class PdfCodec : IFormatCodec, ILeadingSignatureCodec
             && options.Quality is { } quality
             ? _imageOptions with { JpegQuality = quality }
             : _imageOptions;
-        return new ValueTask(new PdfDocumentBuilder().StreamImagePagesAsync(output, document.Pages, options.RenderDpi, imageOptions, cancellationToken));
+
+        return (options, imageOptions);
     }
 
     /// <inheritdoc />

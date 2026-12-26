@@ -46,6 +46,12 @@ internal sealed class PdfLexer
     /// <summary>True when the data is a window that does not reach the end of the file.</summary>
     internal bool IsTruncated { get; }
 
+    /// <summary>
+    /// The file offset of the first byte of the data, added to the offsets reported by this lexer's exceptions so they
+    /// are file offsets when the data is a slice of the file. <see cref="Position"/> and token offsets stay relative.
+    /// </summary>
+    internal long ErrorBaseOffset { get; init; }
+
     /// <summary>When set, the bytes examined are counted against this budget.</summary>
     internal PdfScanBudget? ScanBudget { get; init; }
 
@@ -190,17 +196,19 @@ internal sealed class PdfLexer
                     return Simple(PdfTokenKind.DictionaryEnd, start);
                 }
 
-                throw new PdfParseException("Unexpected '>' outside of a hex string", start);
+                throw Error("Unexpected '>' outside of a hex string", start);
             case (byte)'(':
                 return ReadLiteralString(start);
             case (byte)')':
-                throw new PdfParseException("Unbalanced ')' outside of a literal string", start);
+                throw Error("Unbalanced ')' outside of a literal string", start);
             case (byte)'/':
                 return ReadName(start);
             default:
                 return ReadNumberOrKeyword(start);
         }
     }
+
+    private PdfParseException Error(string message, int position) => new(message, ErrorBaseOffset + position);
 
     private PdfToken Simple(PdfTokenKind kind, int start) => new(kind, start, _data[start..Position]);
 
@@ -299,7 +307,7 @@ internal sealed class PdfLexer
     }
 
     /// <exception cref="PdfParseException">The name contains the escape <c>#00</c>: names cannot contain NUL (§7.3.5).</exception>
-    private static byte[] DecodeNameEscapes(ReadOnlySpan<byte> name, int start)
+    private byte[] DecodeNameEscapes(ReadOnlySpan<byte> name, int start)
     {
         byte[] decoded = new byte[name.Length]; // escapes only ever shrink the name
         int count = 0;
@@ -313,7 +321,7 @@ internal sealed class PdfLexer
                 {
                     // Names cannot contain NUL (§7.3.5). Keeping "#00" literally would make /A#00B decode to the same
                     // key as the valid /A#2300B, so a malformed key could overwrite a valid dictionary entry.
-                    throw new PdfParseException("Invalid name escape #00: PDF names cannot contain NUL", start + 1 + pos);
+                    throw Error("Invalid name escape #00: PDF names cannot contain NUL", start + 1 + pos);
                 }
 
                 decoded[count++] = (byte)((hi << 4) | lo);
@@ -347,7 +355,7 @@ internal sealed class PdfLexer
             if (!InRange(pos, data.Length))
             {
                 ScanBudget?.Charge(pos - start);
-                throw new PdfParseException("Unterminated literal string", start);
+                throw Error("Unterminated literal string", start);
             }
 
             byte b = data[pos++];
@@ -454,7 +462,7 @@ internal sealed class PdfLexer
             if (!InRange(pos, data.Length))
             {
                 ScanBudget?.Charge(pos - start);
-                throw new PdfParseException("Unterminated hex string", start);
+                throw Error("Unterminated hex string", start);
             }
 
             byte b = data[pos++];
@@ -471,7 +479,7 @@ internal sealed class PdfLexer
             if (!TryHexValue(b, out int nibble))
             {
                 ScanBudget?.Charge(pos - start);
-                throw new PdfParseException($"Invalid character '{(char)b}' in hex string", pos - 1);
+                throw Error($"Invalid character '{(char)b}' in hex string", pos - 1);
             }
 
             if (pendingHigh < 0)

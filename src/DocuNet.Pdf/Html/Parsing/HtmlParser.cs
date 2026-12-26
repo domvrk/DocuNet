@@ -472,16 +472,16 @@ internal sealed class HtmlParser
     {
         if (ClosesParagraph.Contains(name))
         {
-            CloseInScope("p", ParagraphScope);
+            CloseBefore(n => n == "p", ParagraphScope.Contains);
         }
 
         switch (name)
         {
             case "li":
-                CloseListItem("li", null);
+                CloseBefore(n => n == "li", IsListItemBoundary);
                 break;
             case "dd" or "dt":
-                CloseListItem("dd", "dt");
+                CloseBefore(n => n is "dd" or "dt", IsListItemBoundary);
                 break;
             case "tr":
                 CloseBefore(n => n is "tr" or "caption" or "colgroup", n => n == Table || RowGroups.Contains(n));
@@ -516,41 +516,8 @@ internal sealed class HtmlParser
         }
     }
 
-    private void CloseInScope(string target, HashSet<string> scope)
-    {
-        for (int i = _stack.Count - 1; i > 0; i--)
-        {
-            string open = _stack[i].Name;
-            if (string.Equals(open, target, StringComparison.Ordinal))
-            {
-                TruncateStack(i);
-                return;
-            }
-
-            if (scope.Contains(open))
-            {
-                return;
-            }
-        }
-    }
-
-    private void CloseListItem(string first, string? second)
-    {
-        for (int i = _stack.Count - 1; i > 0; i--)
-        {
-            string open = _stack[i].Name;
-            if (open == first || open == second)
-            {
-                TruncateStack(i);
-                return;
-            }
-
-            if (Special.Contains(open) && open is not ("address" or "div" or "p"))
-            {
-                return;
-            }
-        }
-    }
+    private static bool IsListItemBoundary(string name) =>
+        Special.Contains(name) && name is not ("address" or "div" or "p");
 
     private void CloseBefore(Func<string, bool> target, Func<string, bool> boundary)
     {

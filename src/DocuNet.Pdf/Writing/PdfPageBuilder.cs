@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using DocuNet.Core.Imaging;
+using DocuNet.Core.Internal;
 
 namespace DocuNet.Pdf.Writing;
 
@@ -136,7 +137,7 @@ public sealed class PdfPageBuilder
         ValidateSize(maxWidth, nameof(maxWidth));
         PdfStandardFontMetrics.ValidateFontSize(fontSize, nameof(fontSize));
         PdfStandardFontMetrics.EnsureDefined(font);
-        ValidatePositive(lineHeightMultiplier, nameof(lineHeightMultiplier));
+        Guard.ThrowIfNotFinitePositive(lineHeightMultiplier);
         double lineHeight = fontSize * lineHeightMultiplier;
         ValidateLineHeight(lineHeight, nameof(lineHeightMultiplier));
         double firstBaseline = topY - fontSize;
@@ -531,14 +532,6 @@ public sealed class PdfPageBuilder
         {
             throw new ArgumentOutOfRangeException(
                 paramName, lineHeight, "The line height (font size × multiplier) must be a finite number of at least 0.001 points.");
-        }
-    }
-
-    private static void ValidatePositive(double value, string paramName)
-    {
-        if (!double.IsFinite(value) || value <= 0)
-        {
-            throw new ArgumentOutOfRangeException(paramName, value, "The value must be a positive, finite number.");
         }
     }
 

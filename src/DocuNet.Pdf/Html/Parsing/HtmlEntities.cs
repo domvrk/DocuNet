@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using DocuNet.Pdf.Writing;
 
 namespace DocuNet.Pdf.Html;
 
@@ -28,18 +29,19 @@ internal static class HtmlEntities
     /// <summary>Entities recognised without a trailing semicolon (the common legacy subset browsers accept), longest first.</summary>
     private static readonly string[] LegacyNames = ["nbsp", "copy", "quot", "QUOT", "amp", "reg", "AMP", "REG", "lt", "gt", "LT", "GT"];
 
-    /// <summary>The Windows-1252 characters that numeric references 0x80..0x9F stand for (HTML §13.2.5.80).</summary>
-    private static readonly ushort[] Windows1252 =
-    [
-        0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x8D, 0x017D, 0x8F,
-        0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x9D, 0x017E, 0x0178,
-    ];
-
     private static readonly Dictionary<string, string> Named = BuildTable();
 
-    /// <summary>Maps a code point of the Windows-1252 C1 range to its character (others unchanged).</summary>
-    public static int MapWindows1252(int codePoint) =>
-        codePoint is >= 0x80 and <= 0x9F ? Windows1252[codePoint - 0x80] : codePoint;
+    /// <summary>Maps a code point of the Windows-1252 C1 range to its character (HTML §13.2.5.80; undefined slots and others unchanged).</summary>
+    public static int MapWindows1252(int codePoint)
+    {
+        if (codePoint is >= 0x80 and <= 0x9F)
+        {
+            char mapped = PdfStandardFontMetrics.WinAnsiHigh[codePoint - 0x80];
+            return mapped == '\0' ? codePoint : mapped;
+        }
+
+        return codePoint;
+    }
 
     /// <summary>Decodes the character references in <paramref name="text"/>.</summary>
     /// <param name="text">Raw text or attribute value.</param>
