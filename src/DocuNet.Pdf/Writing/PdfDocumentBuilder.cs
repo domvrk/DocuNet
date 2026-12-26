@@ -251,7 +251,9 @@ public sealed class PdfDocumentBuilder
         ReadOnlySpan<byte> file = jpegBytes.Span;
         if (!_jpegFiles.TryGetValue(file.Length, out ImageEntry? entry) || !file.SequenceEqual(entry.Data))
         {
-            entry = CreateJpegEntry(file, info);
+            byte[]? profile = info.Components == 4 ? null : JpegDecoder.ReadIccProfile(file, MaxJpegIccProfileBytes);
+            entry = JpegEntry(
+                info.Width, info.Height, info.Components, file.ToArray(), profile, invertedInks: info is { Components: 4, AdobeTransform: not null });
             _jpegFiles[file.Length] = entry;
         }
 
@@ -259,31 +261,6 @@ public sealed class PdfDocumentBuilder
             ? new ImagePage(height, width, entry, info.Orientation)
             : new ImagePage(width, height, entry, info.Orientation));
         return this;
-    }
-
-    private static ImageEntry CreateJpegEntry(ReadOnlySpan<byte> file, JpegHeaderInfo info)
-    {
-        string colorSpace = info.Components switch
-        {
-            1 => "DeviceGray",
-            3 => "DeviceRGB",
-            _ => "DeviceCMYK",
-        };
-        var entries = ImageHeader(info.Width, info.Height, colorSpace, bitsPerComponent: 8);
-        entries.Add(new("Filter", new PdfName("DCTDecode")));
-        if (info is { Components: 4, AdobeTransform: not null })
-        {
-            PdfObject zero = new PdfInteger(0);
-            PdfObject one = new PdfInteger(1);
-            entries.Add(new("Decode", new PdfArray(one, zero, one, zero, one, zero, one, zero)));
-        }
-
-        // The JPEG's own APP2 ICC profile (read without touching the bytes, which are embedded verbatim) becomes the
-        // image's /ICCBased color space when it fits the component count.
-        byte[]? profile = info.Components == 4 ? null : JpegDecoder.ReadIccProfile(file, MaxJpegIccProfileBytes);
-        PixelFormat format = info.Components == 1 ? PixelFormat.Gray8 : PixelFormat.Rgb24;
-        return new ImageEntry(
-            entries, file.ToArray(), SoftMask: null, profile is not null && IccProfile.IsCompatible(profile, format) ? profile : null);
     }
 
     /// <summary>
@@ -546,6 +523,34 @@ public sealed class PdfDocumentBuilder
         }
 
         return entry;
+    }
+
+    /// <summary>An image XObject holding a complete JPEG file as it is (<c>/DCTDecode</c>).</summary>
+    /// <param name="width">Width in pixels.</param>
+    /// <param name="height">Height in pixels.</param>
+    /// <param name="components">Number of color components: 1 (gray), 3 (shown as RGB) or 4 (CMYK).</param>
+    /// <param name="jpeg">The JPEG file.</param>
+    /// <param name="profile">An ICC profile for the image, ignored when it does not fit the one or three components, or null.</param>
+    /// <param name="invertedInks">True to undo an inverted storage of the inks with <c>/Decode</c> (CMYK only).</param>
+    internal static ImageEntry JpegEntry(int width, int height, int components, byte[] jpeg, byte[]? profile, bool invertedInks = false)
+    {
+        string colorSpace = components switch
+        {
+            1 => "DeviceGray",
+            3 => "DeviceRGB",
+            _ => "DeviceCMYK",
+        };
+        var entries = ImageHeader(width, height, colorSpace, bitsPerComponent: 8);
+        entries.Add(new("Filter", new PdfName("DCTDecode")));
+        if (invertedInks)
+        {
+            PdfObject zero = new PdfInteger(0);
+            PdfObject one = new PdfInteger(1);
+            entries.Add(new("Decode", new PdfArray(one, zero, one, zero, one, zero, one, zero)));
+        }
+
+        PixelFormat format = components == 1 ? PixelFormat.Gray8 : PixelFormat.Rgb24;
+        return new ImageEntry(entries, jpeg, SoftMask: null, profile is not null && IccProfile.IsCompatible(profile, format) ? profile : null);
     }
 
     /// <summary>Writes a page showing the already written <paramref name="image"/> over its whole area.</summary>

@@ -113,7 +113,7 @@ internal sealed class BoxBuilder(StyleResolver resolver, HtmlImageLoader images)
 
     private void AddImage(FlowState state, HtmlElement element, ComputedStyle style, RgbaColor? background)
     {
-        RasterImage? image = images.Load(element.GetAttribute("src"));
+        HtmlImage? image = images.Load(element.GetAttribute("src"));
         if (image is null || image.Width == 0 || image.Height == 0)
         {
             if (element.GetAttribute("alt") is { Length: > 0 } alt)

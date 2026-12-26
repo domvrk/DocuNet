@@ -56,6 +56,9 @@ internal sealed class JpegHuffmanTable
         }
     }
 
+    /// <summary>True when every symbol is a size a DC coefficient can have; some decoders reject a DC table that has any other.</summary>
+    public bool HasOnlyDcSymbols => !_values.AsSpan().ContainsAnyExceptInRange((byte)0, (byte)11);
+
     /// <summary>Decodes the next symbol from <paramref name="reader"/>.</summary>
     public int Decode(ref JpegBitReader reader)
     {
