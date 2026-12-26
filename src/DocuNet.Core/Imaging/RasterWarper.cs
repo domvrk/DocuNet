@@ -58,7 +58,6 @@ internal static class RasterWarper
             Array.Clear(bgPixelArray);
         }
 
-        bool constantScale = HasConstantScale(inverse);
         bool vectorized = filter != ResizeFilter.NearestNeighbor && (long)dstWidth * dstHeight >= RasterWarpKernel.MinPixels && RasterWarpKernel.IsSupported(format);
 
         ParallelRows.ForRange(dstWidth, dstHeight, (startY, endY) =>
@@ -70,7 +69,6 @@ internal static class RasterWarper
             Span<double> rowAccumulator = stackalloc double[4];
             ReadOnlySpan<byte> bgPixel = bgPixelArray;
             Span<double> kernelWeights = stackalloc double[2 * MaxTaps];
-            (double scaleU, double scaleV) = constantScale ? LocalScales(inverse, 0, 0, inverse.M33) : default;
 
             for (int dy = startY; dy < endY; dy++)
             {
@@ -93,11 +91,7 @@ internal static class RasterWarper
                         }
                         else
                         {
-                            if (!constantScale)
-                            {
-                                (scaleU, scaleV) = LocalScales(inverse, u, v, w);
-                            }
-
+                            (double scaleU, double scaleV) = LocalScales(inverse, u, v, w);
                             if (vectorized && sampler.IsWellInside(u, v, scaleU, scaleV))
                             {
                                 int next = RasterWarpKernel.RenderRun(source, inverse, filter, kernelWeights, dstRow, dx, dy, dstWidth);
@@ -128,9 +122,6 @@ internal static class RasterWarper
 
         return result;
     }
-
-    /// <summary>True for a mapping without perspective terms: its <see cref="LocalScales"/> are the same everywhere.</summary>
-    internal static bool HasConstantScale(in ProjectiveTransform inverse) => inverse.M13 is 0.0 && inverse.M23 is 0.0;
 
     /// <summary>
     /// The local shrink factors along the source axes at the source point (<paramref name="u"/>, <paramref name="v"/>)

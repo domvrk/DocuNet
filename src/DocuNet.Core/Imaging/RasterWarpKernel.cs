@@ -12,24 +12,11 @@ namespace DocuNet.Core.Imaging;
 /// those of the scalar sampler, which handles everything else.
 /// </summary>
 /// <remarks>
-/// <para>
-/// Bilinear and Bicubic weights and all sums are computed with the operations of the scalar code in the same order and
-/// without fused multiply-add, which rounds differently, so every intermediate double is the same.
-/// </para>
-/// <para>
-/// Lanczos3 weights take two sines per tap. They are first computed without <see cref="Math.Sin"/> (see
-/// <see cref="FastLanczos3"/>), which changes their last bits. A pixel with a level closer than
-/// <see cref="RoundingGuard"/> to the point where its rounding changes is computed again with the scalar code's weights.
-/// </para>
+/// The weights and sums are computed with the operations of the scalar code in the same order and without fused
+/// multiply-add, which rounds differently, so every intermediate double is the same. A window of equal pixels skips them.
 /// </remarks>
 internal static class RasterWarpKernel
 {
-    /// <summary>
-    /// How far a level computed with <see cref="FastLanczos3"/> weights must be from a rounding boundary to be used. Such a
-    /// level is off by less than 3e-10, or 1e-6 where it was divided by a tiny alpha (see <see cref="FastLanczos3"/>).
-    /// </summary>
-    private const double RoundingGuard = 1e-5;
-
     /// <summary>
     /// The smallest output, in pixels, worth using this class for. A smaller one takes the scalar sampler less time than
     /// compiling this code takes on its first use in a process.
@@ -43,7 +30,7 @@ internal static class RasterWarpKernel
     internal const int Margin = 5;
 
     /// <summary>A filter's support and its weights at four distances (not negative).</summary>
-    internal interface IFilter
+    private interface IFilter
     {
         static abstract double Support { get; }
 
@@ -138,7 +125,8 @@ internal static class RasterWarpKernel
         double wOfRow = (dy + 0.5) * inverse.M23;
         double wOffset = inverse.M33;
 
-        bool constantScale = RasterWarper.HasConstantScale(inverse);
+        // Without perspective the scale is the same everywhere.
+        bool constantScale = inverse.M13 is 0.0 && inverse.M23 is 0.0;
         (double scaleU, double scaleV) = constantScale ? RasterWarper.LocalScales(inverse, 0, 0, wOffset) : default;
         Vector128<double> end = Vector128.Create((double)width, source.Height);
 
@@ -151,12 +139,7 @@ internal static class RasterWarpKernel
                 return dx;
             }
 
-            Vector128<double> position = (Vector128.Create(x) * perX) + ofRow + offset;
-            if (w is not 1.0)
-            {
-                position /= Vector128.Create(w);
-            }
-
+            Vector128<double> position = ((Vector128.Create(x) * perX) + ofRow + offset) / Vector128.Create(w);
             if (!constantScale)
             {
                 (scaleU, scaleV) = RasterWarper.LocalScales(inverse, position[0], position[1], w);
@@ -188,17 +171,6 @@ internal static class RasterWarpKernel
             {
                 TPixel.Store(flat, dstRow, dx);
                 continue;
-            }
-
-            if (typeof(TFilter) == typeof(Lanczos3) &&
-                TryWeights<FastLanczos3>(low[0], window.CountX, center[0], scaleU, wx) && TryWeights<FastLanczos3>(low[1], window.CountY, center[1], scaleV, wy))
-            {
-                Vector256<double> fast = TPixel.Sum(window, wx, wy);
-                if (IsClearOfRounding(fast))
-                {
-                    TPixel.Store(Round(fast), dstRow, dx);
-                    continue;
-                }
             }
 
             if (!TryWeights<TFilter>(low[0], window.CountX, center[0], scaleU, wx) || !TryWeights<TFilter>(low[1], window.CountY, center[1], scaleV, wy))
@@ -249,14 +221,6 @@ internal static class RasterWarpKernel
         return true;
     }
 
-    /// <summary>True when no level is within <see cref="RoundingGuard"/> of a point where rounding it to an integer changes.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool IsClearOfRounding(Vector256<double> levels)
-    {
-        Vector256<double> x = levels + Vector256.Create(0.5);
-        return !Vector256.LessThanAny(Vector256.Abs(x - Vector256.Round(x)), Vector256.Create(RoundingGuard));
-    }
-
     /// <summary>Levels rounded to bytes as the scalar encoder does.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static uint Round(Vector256<double> levels)
@@ -285,11 +249,8 @@ internal static class RasterWarpKernel
                 at += 4 * bytesPerPixel;
                 sum += TPixel.Weighted(group, 0, Vector256.Create(wx[k]));
                 sum += TPixel.Weighted(group, 1, Vector256.Create(wx[k + 1]));
-                if (countX - k > 2)
-                {
-                    sum += TPixel.Weighted(group, 2, Vector256.Create(wx[k + 2]));
-                    sum += TPixel.Weighted(group, 3, Vector256.Create(wx[k + 3]));
-                }
+                sum += TPixel.Weighted(group, 2, Vector256.Create(wx[k + 2]));
+                sum += TPixel.Weighted(group, 3, Vector256.Create(wx[k + 3]));
             }
 
             total += Vector256.Create(wy[j]) * sum;
@@ -320,11 +281,8 @@ internal static class RasterWarpKernel
                 Vector128<uint> group = Vector128.Create(TPixel.Read4(row0, x), TPixel.Read4(row1, x), TPixel.Read4(row2, x), TPixel.Read4(row3, x));
                 sum += Vector256.Create(wx[k]) * Column(group, 0);
                 sum += Vector256.Create(wx[k + 1]) * Column(group, 1);
-                if (countX - k > 2)
-                {
-                    sum += Vector256.Create(wx[k + 2]) * Column(group, 2);
-                    sum += Vector256.Create(wx[k + 3]) * Column(group, 3);
-                }
+                sum += Vector256.Create(wx[k + 2]) * Column(group, 2);
+                sum += Vector256.Create(wx[k + 3]) * Column(group, 3);
             }
 
             Vector256<double> weighted = Vector256.Create(wy.Slice(j, 4)) * sum;
@@ -470,48 +428,6 @@ internal static class RasterWarpKernel
             RasterResizer.FilterWeight(ResizeFilter.Lanczos3, x[1]),
             RasterResizer.FilterWeight(ResizeFilter.Lanczos3, x[2]),
             RasterResizer.FilterWeight(ResizeFilter.Lanczos3, x[3]));
-    }
-
-    /// <summary>Lanczos3 weights without calls to <see cref="Math.Sin"/>, equal to the exact ones except for their last bits.</summary>
-    /// <remarks>
-    /// <para>
-    /// With <c>s = sin(πx / 3)</c>, <c>sin(πx)</c> is <c>3s − 4s³</c>, so the weight <c>3 · sin(πx) · s / (πx)²</c> is
-    /// <c>s² · (9 − 12s²) / (πx)²</c>. The sine comes from its Taylor series up to the 19th power, on [0, π/2] after
-    /// mirroring, where the first omitted term is below 3e-16.
-    /// </para>
-    /// <para>
-    /// With that and the rounding of each step, a weight is off by less than 1e-14. An axis has at most 6 · scale + 2 taps,
-    /// its weights sum to at least 0.9 · scale and their magnitudes to less than 1.6 times that, so its normalized weights
-    /// are off by less than 3e-13 in total, and a level by less than 255 · 2 · 1.6 · 3e-13, or 3e-10. For the formats with
-    /// alpha the color sums, and so their errors, are 255 times larger. Dividing by an alpha a (at least 0.4 for a pixel
-    /// that is not written as fully transparent) gives an error below 2 · 256 · 3e-10 / a, or 4e-7.
-    /// </para>
-    /// </remarks>
-    internal readonly struct FastLanczos3 : IFilter
-    {
-        public static double Support => 3.0;
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static Vector256<double> Evaluate(Vector256<double> x)
-        {
-            Vector256<double> a = x * Vector256.Create(Math.PI / 3);
-            a = Avx.Min(a, Vector256.Create(Math.PI) - a);
-            Vector256<double> z = a * a;
-            Vector256<double> z2 = z * z;
-            Vector256<double> z4 = z2 * z2;
-            Vector256<double> p01 = Vector256.MultiplyAddEstimate(z, Vector256.Create(-1.0 / 6), Vector256<double>.One);
-            Vector256<double> p23 = Vector256.MultiplyAddEstimate(z, Vector256.Create(-1.0 / 5040), Vector256.Create(1.0 / 120));
-            Vector256<double> p45 = Vector256.MultiplyAddEstimate(z, Vector256.Create(-1.0 / 39916800), Vector256.Create(1.0 / 362880));
-            Vector256<double> p67 = Vector256.MultiplyAddEstimate(z, Vector256.Create(-1.0 / 1307674368000), Vector256.Create(1.0 / 6227020800));
-            Vector256<double> p89 = Vector256.MultiplyAddEstimate(z, Vector256.Create(-1.0 / 121645100408832000), Vector256.Create(1.0 / 355687428096000));
-            Vector256<double> p4To9 = Vector256.MultiplyAddEstimate(z4, p89, Vector256.MultiplyAddEstimate(z2, p67, p45));
-            Vector256<double> p = Vector256.MultiplyAddEstimate(z4, p4To9, Vector256.MultiplyAddEstimate(z2, p23, p01));
-            Vector256<double> sine = a * p;
-            Vector256<double> square = sine * sine;
-            Vector256<double> angle = x * Vector256.Create(Math.PI);
-            Vector256<double> weight = square * (Vector256.Create(9.0) - (Vector256.Create(12.0) * square)) / (angle * angle);
-            return Vector256.ConditionalSelect(Vector256.LessThan(x, Vector256.Create(1e-9)), Vector256<double>.One, weight);
-        }
     }
 
     private readonly struct Rgb : IPixel, IColorPixel

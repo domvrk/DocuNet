@@ -1,5 +1,3 @@
-using System.Runtime.Intrinsics;
-using System.Runtime.Intrinsics.X86;
 using DocuNet.Core.Imaging;
 using Xunit;
 
@@ -97,6 +95,23 @@ public sealed class RasterWarperTests
     }
 
     [Theory]
+    [MemberData(nameof(FormatsAndFilters))]
+    public void Unusual_Inverse_Mappings_Match_The_Plain_Sampler(PixelFormat format, ResizeFilter filter)
+    {
+        RasterImage checker = Create(130, 120, format, "checker");
+        RasterImage noise = Create(130, 120, format, "noise");
+
+        // The scale changes from row to row only.
+        AssertInverseMatches(noise, new ProjectiveTransform(1, 0, 0, 0.1, 1.5, 0.006, 8, 8, 1), 110, 100, filter);
+
+        // A shift by half a pixel with a constant weight of 49, whose reciprocal is not exact.
+        AssertInverseMatches(checker, new ProjectiveTransform(49, 0, 0, 0, 49, 0, 24.5, 24.5, 49), 110, 100, filter);
+
+        // The horizon lies between two neighboring pixels that both map into the source: the right one has no preimage.
+        AssertInverseMatches(noise, new ProjectiveTransform(-240, -200, -4, 1, 1, 0, 12_000, 10_000, 200), 110, 100, filter);
+    }
+
+    [Theory]
     [InlineData(1, 1)]
     [InlineData(1, 40)]
     [InlineData(40, 1)]
@@ -164,36 +179,14 @@ public sealed class RasterWarperTests
         }
     }
 
-    [Fact]
-    public void Fast_Lanczos_Weights_Stay_Within_Their_Error_Bound()
-    {
-        if (!Avx2.IsSupported)
-        {
-            return;
-        }
-
-        const int Steps = 300_000;
-        double largest = 0;
-        for (int step = 0; step <= Steps; step++)
-        {
-            // Evenly spaced distances over the support, and ever smaller ones around each whole distance.
-            double tiny = Math.Pow(2, -(step % 60));
-            Vector256<double> x = Vector256.Create(3.0 * step / Steps, tiny, Math.Abs((step % 4) - tiny), Math.Min(3, (step % 3) + tiny));
-            Vector256<double> weights = RasterWarpKernel.FastLanczos3.Evaluate(x);
-            for (int lane = 0; lane < 4; lane++)
-            {
-                largest = Math.Max(largest, Math.Abs(weights[lane] - RasterResizer.FilterWeight(ResizeFilter.Lanczos3, x[lane])));
-            }
-        }
-
-        // The rounding guard relies on 1e-14.
-        Assert.InRange(largest, 0, 1e-14);
-    }
-
     private static void AssertMatches(RasterImage source, ProjectiveTransform transform, int width, int height, ResizeFilter filter)
     {
         Assert.True(transform.TryInvert(out ProjectiveTransform inverse));
+        AssertInverseMatches(source, inverse, width, height, filter);
+    }
 
+    private static void AssertInverseMatches(RasterImage source, ProjectiveTransform inverse, int width, int height, ResizeFilter filter)
+    {
         byte[] actual = RasterWarper.Warp(source, inverse, width, height, filter, Background);
 
         Assert.Equal(PlainWarp(source, inverse, width, height, filter), actual);
