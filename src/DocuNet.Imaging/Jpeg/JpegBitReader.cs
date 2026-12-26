@@ -1,3 +1,6 @@
+using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
+
 namespace DocuNet.Imaging.Jpeg;
 
 /// <summary>
@@ -70,9 +73,73 @@ internal ref struct JpegBitReader
             return 0;
         }
 
-        int value = ReadBits(size);
-        return value < 1 << (size - 1) ? value - (1 << size) + 1 : value;
+        return Extend(ReadBits(size), size);
     }
+
+    /// <summary>
+    /// Decodes the AC coefficients of a block from zigzag position <paramref name="k"/> to <paramref name="end"/>, for as long
+    /// as single lookups in <paramref name="table"/> (see <see cref="JpegHuffmanTable.Coefficients"/>) resolve them.
+    /// </summary>
+    /// <returns>
+    /// A position past <paramref name="end"/> when the block is complete, else the position reached. The symbol there is still
+    /// unread and has to be decoded bit by bit: its code is long, it stands for something else, or it is an error.
+    /// </returns>
+    /// <remarks>
+    /// Nothing is read ahead that decoding symbol by symbol would not also have read by then, so what <see cref="Restart"/>
+    /// and <see cref="FinishScan"/> find after damaged data does not depend on this shortcut.
+    /// </remarks>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public int ReadCoefficients<TBlock>(ReadOnlySpan<int> table, int k, int end, scoped TBlock block)
+        where TBlock : struct, ICoefficientBlock, allows ref struct
+    {
+        // Local copies stay in registers. The unread bits are at the top of `bits`, with zeros below them.
+        int count = _bitCount;
+        ulong bits = count == 0 ? 0 : _buffer << (64 - count);
+        while (k <= end)
+        {
+            if (count < 8)
+            {
+                _buffer = bits >> (64 - count);
+                _bitCount = count;
+                Fill(); // to 57 bits or more
+                count = _bitCount;
+                bits = _buffer << (64 - count);
+            }
+
+            int entry = table[(int)(bits >> (64 - JpegHuffmanTable.CoefficientLookupBits))];
+            int length = entry & 0xFF;
+            int position = k + ((entry >> 12) & 15);
+            if (length == 0 || length > count - _paddingBits || position > end)
+            {
+                break;
+            }
+
+            int value = entry >> 16;
+            int size = (entry >> 8) & 15;
+            if (size != 0)
+            {
+                value = Extend((int)((bits << (length - size)) >> (64 - size)), size);
+            }
+
+            bits <<= length;
+            count -= length;
+            if (value == 0)
+            {
+                k = end + 1; // end of block
+                break;
+            }
+
+            block.Set(position, value);
+            k = position + 1;
+        }
+
+        _buffer = bits >> (64 - count);
+        _bitCount = count;
+        return k;
+    }
+
+    /// <summary>The signed value coded by <paramref name="size"/> magnitude bits (T.81 F.2.2.1 EXTEND).</summary>
+    public static int Extend(int bits, int size) => bits < 1 << (size - 1) ? bits - (1 << size) + 1 : bits;
 
     /// <summary>
     /// Handles a restart interval boundary: drops the remaining padding bits of the interval and consumes the
@@ -141,6 +208,21 @@ internal ref struct JpegBitReader
 
     private void Fill()
     {
+        // The usual case of the loop below in one step: the next bytes hold no FF, so they are all data.
+        if (!AtMarker && Position + 8 <= _data.Length)
+        {
+            ulong next8 = BinaryPrimitives.ReadUInt64BigEndian(_data[Position..]);
+            ulong zeroIfFF = ~next8;
+            if (((zeroIfFF - 0x0101010101010101) & next8 & 0x8080808080808080) == 0)
+            {
+                int bytes = (64 - _bitCount) / 8;
+                _buffer = bytes == 8 ? next8 : (_buffer << (bytes * 8)) | (next8 >> (64 - (bytes * 8)));
+                _bitCount += bytes * 8;
+                Position += bytes;
+                return;
+            }
+        }
+
         while (_bitCount <= 56)
         {
             byte next = 0;
@@ -174,4 +256,13 @@ internal ref struct JpegBitReader
             _bitCount += 8;
         }
     }
+}
+
+/// <summary>Takes the coefficients of a block from <see cref="JpegBitReader.ReadCoefficients"/>.</summary>
+internal interface ICoefficientBlock
+{
+    /// <summary>Stores a nonzero coefficient.</summary>
+    /// <param name="position">Its zigzag position.</param>
+    /// <param name="value">Its value as coded, of at most 10 bits.</param>
+    void Set(int position, int value);
 }

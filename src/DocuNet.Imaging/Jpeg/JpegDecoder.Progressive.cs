@@ -6,6 +6,9 @@ internal sealed partial class JpegDecoder
     /// <summary>The largest successive approximation bit position (T.81 Table B.3).</summary>
     private const int MaxPointTransform = 13;
 
+    /// <summary>The largest bit position at which no AC coefficient, of at most 10 bits, can be out of range.</summary>
+    private const int MaxSafePointTransform = 5;
+
     /// <summary>Reads and validates the header of a progressive scan, then decodes it into the coefficient buffers.</summary>
     private int ReadProgressiveScan(Frame frame, ReadOnlySpan<byte> segment, int count, int pos)
     {
@@ -50,6 +53,7 @@ internal sealed partial class JpegDecoder
         if (!parameters.IsDc)
         {
             component.Ac = _acTables[acId] ?? throw new ImageCodecException("JPEG: scan uses an undefined AC Huffman table");
+            component.AcLookup = _frame!.IsLarge && parameters.Low <= MaxSafePointTransform ? component.Ac.Coefficients : null;
         }
         else if (!parameters.IsRefinement)
         {
@@ -95,8 +99,6 @@ internal sealed partial class JpegDecoder
     /// </summary>
     private static void ReconstructPlanes(Frame frame, CancellationToken cancellationToken)
     {
-        ReadOnlySpan<byte> zigzag = JpegTables.ZigzagToNatural;
-        Span<int> block = stackalloc int[64];
         foreach (Component c in frame.Components)
         {
             c.Plane = new byte[c.PlaneWidth * c.BlocksY * 8];
@@ -107,24 +109,31 @@ internal sealed partial class JpegDecoder
                 continue;
             }
 
-            int position = 0;
-            for (int by = 0; by < c.BlocksY; by++)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                for (int bx = 0; bx < c.BlocksX; bx++)
-                {
-                    ReadOnlySpan<short> coefficients = c.Coefficients.AsSpan(position, 64);
-                    for (int k = 0; k < 64; k++)
-                    {
-                        block[zigzag[k]] = Dequantize(coefficients[k], quant[k]);
-                    }
-
-                    JpegDct.Inverse(block, c.Plane.AsSpan((by * 8 * c.PlaneWidth) + (bx * 8)), c.PlaneWidth);
-                    position += 64;
-                }
-            }
-
+            ForEachRow(c.PlaneWidth * 8, c.BlocksY, (startY, endY) => ReconstructRows(c, quant, startY, endY, cancellationToken));
             c.Coefficients = [];
+        }
+    }
+
+    /// <summary>Dequantizes and inverse-transforms rows of blocks.</summary>
+    private static void ReconstructRows(Component c, ushort[] quant, int startY, int endY, CancellationToken cancellationToken)
+    {
+        ReadOnlySpan<byte> zigzag = JpegTables.ZigzagToNatural;
+        Span<int> block = stackalloc int[64];
+        int position = startY * c.BlocksX * 64;
+        for (int by = startY; by < endY; by++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            for (int bx = 0; bx < c.BlocksX; bx++)
+            {
+                ReadOnlySpan<short> coefficients = c.Coefficients.AsSpan(position, 64);
+                for (int k = 0; k < 64; k++)
+                {
+                    block[zigzag[k]] = Dequantize(coefficients[k], quant[k]);
+                }
+
+                JpegDct.Inverse(block, c.Plane.AsSpan((by * 8 * c.PlaneWidth) + (bx * 8)), c.PlaneWidth);
+                position += 64;
+            }
         }
     }
 
@@ -165,6 +174,14 @@ internal sealed partial class JpegDecoder
 
             return new ScanParameters(start, end, high, low);
         }
+    }
+
+    /// <summary>A block of quantized coefficients in zigzag order, in their first scan.</summary>
+    private readonly ref struct ProgressiveBlock(Span<short> block, int low) : ICoefficientBlock
+    {
+        private readonly Span<short> _block = block;
+
+        public void Set(int position, int value) => _block[position] = (short)(value << low);
     }
 
     /// <summary>Decodes the entropy-coded segment of one progressive scan into the coefficient buffers.</summary>
@@ -227,6 +244,14 @@ internal sealed partial class JpegDecoder
             {
                 HandleRestart(n);
                 Span<short> block = Block(c, n % blocksX, n / blocksX);
+                if (_endOfBandRun > 0 && (!_parameters.IsRefinement || !block[_parameters.Start..(_parameters.End + 1)].ContainsAnyExcept((short)0)))
+                {
+                    // Nothing is coded for this block; the run was checked to end within the restart interval when it was read.
+                    _endOfBandRun--;
+                    _frame.CompletedMcus++;
+                    continue;
+                }
+
                 if (_parameters.IsDc)
                 {
                     block[0] = DecodeDc(c, block[0]);
@@ -346,15 +371,18 @@ internal sealed partial class JpegDecoder
         /// <summary>First scan of an AC band (T.81 G.1.2.2).</summary>
         private void DecodeAc(Component c, scoped Span<short> block)
         {
-            if (_endOfBandRun > 0)
-            {
-                _endOfBandRun--;
-                return;
-            }
-
             int k = _parameters.Start;
             while (k <= _parameters.End)
             {
+                if (c.AcLookup is { } lookup)
+                {
+                    k = _reader.ReadCoefficients(lookup, k, _parameters.End, new ProgressiveBlock(block, _parameters.Low));
+                    if (k > _parameters.End)
+                    {
+                        return;
+                    }
+                }
+
                 int symbol = c.Ac!.Decode(ref _reader);
                 int run = symbol >> 4;
                 int size = symbol & 15;
