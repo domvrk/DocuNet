@@ -139,6 +139,7 @@ public sealed class PdfDocument : IPdfObjectResolver, IConcurrentPageSource, IDi
     private int _liveStreamsPruneAt = 256;
     private long _objectParseCount;
     private long _indirectLengthLookupCount;
+    private long _pageTreeKidsRead;
     private readonly HashSet<int> _loading = []; // objects currently being parsed: guards against reference cycles
     private readonly Lock _sync = new();
     private readonly PdfCrossReferenceTable _xref;
@@ -146,6 +147,7 @@ public sealed class PdfDocument : IPdfObjectResolver, IConcurrentPageSource, IDi
     private bool _repairAttempted;
     private int _loadDepth;
     private IReadOnlyList<PdfPage>? _pages;
+    private PageTreeWalk? _interruptedWalk; // see ContinueOn
 
     // For IConcurrentPageSource.OrderMattered: the deepest load so far within the current one, and how many loads objects
     // (where more than one) and object streams take on top of each other.
@@ -156,7 +158,8 @@ public sealed class PdfDocument : IPdfObjectResolver, IConcurrentPageSource, IDi
     private bool _orderMatteredBefore; // it did when the state was restored
     private PageRun? _run; // the only one that may load objects now, if any
 
-    private PdfDocument(PdfByteSource data, PdfStreamBackend? backend, PdfFilterPipeline filters, bool lenient, CancellationToken cancellationToken = default)
+    private PdfDocument(PdfByteSource data, PdfStreamBackend? backend, PdfFilterPipeline filters, bool lenient, CancellationToken cancellationToken = default,
+        PdfDecodeMemo? memo = null)
     {
         IsLenient = lenient;
         _backend = backend;
@@ -167,6 +170,7 @@ public sealed class PdfDocument : IPdfObjectResolver, IConcurrentPageSource, IDi
         _structuralMeter = new PdfDecodeMeter(Math.Max(structuralLimit, data.Length * StructuralDecodeBytesPerFileByte), cancellationToken)
         {
             TolerateObjectStreamChecksums = lenient,
+            Memo = memo,
         };
         (_source, _xref) = ReadCrossReference(data, headerOffset, filters, _structuralMeter, cancellationToken);
         Trailer = _xref.Trailer;
@@ -187,7 +191,8 @@ public sealed class PdfDocument : IPdfObjectResolver, IConcurrentPageSource, IDi
             ? catalogVersion.Value
             : headerVersion;
 
-        // The token only cancels opening, not the objects loaded later.
+        // The token only cancels opening, not the objects loaded later; those are never decoded twice for a second opening.
+        _structuralMeter.Memo = null;
         _structuralMeter.CancellationToken = CancellationToken.None;
     }
 
@@ -337,15 +342,41 @@ public sealed class PdfDocument : IPdfObjectResolver, IConcurrentPageSource, IDi
     {
         ArgumentNullException.ThrowIfNull(input);
         ArgumentOutOfRangeException.ThrowIfNegative(maxInputBytes);
-        PdfStreamBackend backend = PdfStreamBackend.Open(input, maxInputBytes);
+        return OpenBackend(PdfStreamBackend.Open(input, maxInputBytes), options);
+    }
+
+    /// <summary>Opens the document in <paramref name="backend"/>, which it owns from now on; when opening fails it is disposed.</summary>
+    /// <param name="backend">The PDF.</param>
+    /// <param name="options">How the file is read.</param>
+    /// <param name="memo">Keeps the results of the caller's filters for another opening of the same PDF, or has those of an earlier one.</param>
+    /// <param name="cancellationToken">Cancels reading (or rebuilding) the cross-reference data.</param>
+    internal static PdfDocument OpenBackend(
+        PdfStreamBackend backend, PdfOpenOptions options, PdfDecodeMemo? memo = null, CancellationToken cancellationToken = default)
+    {
         try
         {
-            return new PdfDocument(PdfByteSource.FromBackend(backend), backend, options.Filters ?? PdfFilterPipeline.Default, options.Lenient);
+            cancellationToken.ThrowIfCancellationRequested();
+            return new PdfDocument(
+                PdfByteSource.FromBackend(backend), backend, options.Filters ?? PdfFilterPipeline.Default, options.Lenient, cancellationToken, memo);
         }
         catch
         {
             backend.Dispose();
             throw;
+        }
+    }
+
+    /// <summary>
+    /// After a <see cref="SparseReadMissException"/>, goes on reading from <paramref name="copy"/>, a complete copy of the same
+    /// bytes, which this document owns from now on. All that was loaded is kept, and <see cref="TryGetPages"/> goes on at the
+    /// child of the page tree that could not be read.
+    /// </summary>
+    internal void ContinueOn(PdfStreamBackend copy)
+    {
+        lock (_sync)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _backend!.TakeOver(copy);
         }
     }
 
@@ -387,17 +418,7 @@ public sealed class PdfDocument : IPdfObjectResolver, IConcurrentPageSource, IDi
         ArgumentNullException.ThrowIfNull(input);
         ArgumentOutOfRangeException.ThrowIfNegative(maxInputBytes);
         PdfStreamBackend backend = await PdfStreamBackend.OpenAsync(input, maxInputBytes, cancellationToken).ConfigureAwait(false);
-        try
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            return new PdfDocument(
-                PdfByteSource.FromBackend(backend), backend, options.Filters ?? PdfFilterPipeline.Default, options.Lenient, cancellationToken);
-        }
-        catch
-        {
-            backend.Dispose();
-            throw;
-        }
+        return OpenBackend(backend, options, memo: null, cancellationToken);
     }
 
     /// <summary>Returns indirect object <paramref name="objectNumber"/> with generation 0 (see <see cref="GetObject(PdfObjectId)"/>).</summary>
@@ -674,6 +695,18 @@ public sealed class PdfDocument : IPdfObjectResolver, IConcurrentPageSource, IDi
         }
     }
 
+    /// <summary>How many children page tree walks moved past (for tests).</summary>
+    internal long PageTreeKidsRead
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _pageTreeKidsRead;
+            }
+        }
+    }
+
     /// <summary>True when the object cache holds a stream with more than <paramref name="rawBytes"/> raw bytes (for tests).</summary>
     internal bool CachesStreamLargerThan(int rawBytes)
     {
@@ -724,6 +757,7 @@ public sealed class PdfDocument : IPdfObjectResolver, IConcurrentPageSource, IDi
             _evictedObjectStreams.Clear();
             _failedObjectStreams.Clear();
             _liveStreams.Clear();
+            _interruptedWalk = null;
             _cachedStreamBytes = 0;
             _cachedObjectStreamBytes = 0;
             _source = PdfByteSource.FromMemory(ReadOnlyMemory<byte>.Empty);
@@ -736,7 +770,8 @@ public sealed class PdfDocument : IPdfObjectResolver, IConcurrentPageSource, IDi
     /// a huge (or hostile) page tree is rejected without being loaded completely.
     /// </summary>
     /// <returns>False when the document has more than <paramref name="maxPages"/> pages.</returns>
-    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled during the walk, which a later call starts over.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled during the walk, which a later call starts over
+    /// (but goes on with after a <see cref="SparseReadMissException"/>, see <see cref="ContinueOn"/>).</exception>
     internal bool TryGetPages(int maxPages, out IReadOnlyList<PdfPage> pages, CancellationToken cancellationToken = default)
     {
         using (EnterLoads())
@@ -1250,61 +1285,117 @@ public sealed class PdfDocument : IPdfObjectResolver, IConcurrentPageSource, IDi
     /// <returns>The pages, or null as soon as more than <paramref name="maxPages"/> pages are found.</returns>
     private List<PdfPage>? LoadPages(int maxPages, CancellationToken cancellationToken = default)
     {
-        var pages = new List<PdfPage>();
-        if (!Catalog.TryGetDictionary("Pages", out PdfDictionary root, this))
+        PageTreeWalk? walk = _interruptedWalk;
+        _interruptedWalk = null;
+        if (walk is null)
         {
-            return IsLenient ? LoadOrphanPages(maxPages, cancellationToken) : pages;
+            if (!Catalog.TryGetDictionary("Pages", out PdfDictionary root, this))
+            {
+                return IsLenient ? LoadOrphanPages(maxPages, cancellationToken) : [];
+            }
+
+            walk = new PageTreeWalk { Node = root };
         }
 
-        var visited = new HashSet<PdfDictionary>(ReferenceEqualityComparer.Instance); // guards against cyclic /Kids
-        var stack = new Stack<(PdfDictionary Node, PdfPageInheritance Inherited)>();
-        stack.Push((root, default));
-
-        while (stack.Count > 0)
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            (PdfDictionary node, PdfPageInheritance inherited) = stack.Pop();
-            if (!visited.Add(node))
+            if (!Walk(walk, maxPages, cancellationToken))
             {
-                continue;
+                return null;
             }
 
-            PdfPageInheritance attributes = inherited.Apply(node, this);
-            bool hasKids = node.TryGetArray("Kids", out PdfArray kids, this);
+            return walk.Pages.Count == 0 && IsLenient ? LoadOrphanPages(maxPages, cancellationToken) : walk.Pages;
+        }
+        catch (SparseReadMissException)
+        {
+            _interruptedWalk = walk;
+            throw;
+        }
+    }
 
-            if (node.IsName("Type", "Page", this) || (!hasKids && !node.IsName("Type", "Pages", this) && IsUntypedLeafPage(node)))
+    /// <summary>
+    /// Goes on with <paramref name="walk"/>, which moves past a node or a child only once all of it was read: when reading
+    /// fails, the walk can be continued from there.
+    /// </summary>
+    /// <returns>False as soon as more than <paramref name="maxPages"/> pages are found.</returns>
+    private bool Walk(PageTreeWalk walk, int maxPages, CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested(); // each child may have to be read and parsed
+            if (walk.Node is { } node)
             {
-                if (pages.Count >= maxPages)
+                if (!VisitNode(walk, node, maxPages))
                 {
-                    return null;
+                    return false;
                 }
 
-                pages.Add(new PdfPage(this, pages.Count, node, attributes));
-                continue;
+                walk.Node = null;
             }
-
-            if (!hasKids)
+            else if (!walk.Parents.TryPeek(out PageTreeParent? parent))
             {
-                continue; // a /Pages node with a missing or malformed /Kids array contributes no pages
+                return true;
             }
-
-            if (!_source.IsInMemory)
+            else if (parent.NextKid >= parent.Kids.Count)
             {
-                LoadInFileOrder(kids, cancellationToken);
+                walk.Parents.Pop();
             }
-
-            // Push children in reverse so they are popped (and numbered) in document order.
-            for (int i = kids.Count - 1; i >= 0; i--)
+            else
             {
-                cancellationToken.ThrowIfCancellationRequested(); // each child may have to be read and parsed
-                if (kids.TryGetDictionary(i, out PdfDictionary kid, this))
+                if (!parent.Prefetched && !_source.IsInMemory && !(_backend?.IsSparse ?? false))
                 {
-                    stack.Push((kid, attributes));
+                    LoadInFileOrder(parent.Kids, cancellationToken);
+                    parent.Prefetched = true;
+                }
+
+                bool isNode = parent.Kids.TryGetDictionary(parent.NextKid, out PdfDictionary kid, this);
+                parent.NextKid++;
+                _pageTreeKidsRead++;
+                if (isNode)
+                {
+                    walk.Node = kid;
+                    walk.Inherited = parent.Attributes;
                 }
             }
         }
+    }
 
-        return pages.Count == 0 && IsLenient ? LoadOrphanPages(maxPages, cancellationToken) : pages;
+    /// <summary>Adds <paramref name="node"/> to the pages or, when it has children, to the parents of <paramref name="walk"/>.</summary>
+    /// <returns>False when there are <paramref name="maxPages"/> pages already.</returns>
+    private bool VisitNode(PageTreeWalk walk, PdfDictionary node, int maxPages)
+    {
+        if (walk.Visited.Contains(node))
+        {
+            return true;
+        }
+
+        PdfPageInheritance attributes = walk.Inherited.Apply(node, this);
+        bool hasKids = node.TryGetArray("Kids", out PdfArray kids, this);
+        bool isPage = node.IsName("Type", "Page", this) || (!hasKids && !node.IsName("Type", "Pages", this) && IsUntypedLeafPage(node));
+
+        if (isPage)
+        {
+            if (walk.Pages.Count >= maxPages)
+            {
+                return false;
+            }
+
+            // Construct PdfPage before marking visited: ReadUserUnit and MediaBox/CropBox element resolution may read
+            // indirect objects and throw SparseReadMissException; marking visited first would drop the page on resume.
+            var page = new PdfPage(this, walk.Pages.Count, node, attributes);
+            walk.Visited.Add(node);
+            walk.Pages.Add(page);
+        }
+        else
+        {
+            walk.Visited.Add(node);
+            if (hasKids) // a /Pages node with a missing or malformed /Kids array contributes no pages
+            {
+                walk.Parents.Push(new PageTreeParent(kids, attributes));
+            }
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -1457,6 +1548,37 @@ public sealed class PdfDocument : IPdfObjectResolver, IConcurrentPageSource, IDi
         long CachedStreamBytes,
         PdfCrossReferenceTable? RepairXref,
         bool RepairAttempted);
+
+    /// <summary>How far <see cref="LoadPages"/> came.</summary>
+    private sealed class PageTreeWalk
+    {
+        public List<PdfPage> Pages { get; } = [];
+
+        /// <summary>The nodes seen: guards against cyclic /Kids.</summary>
+        public HashSet<PdfDictionary> Visited { get; } = new(ReferenceEqualityComparer.Instance);
+
+        /// <summary>The nodes whose children are being walked, the innermost on top.</summary>
+        public Stack<PageTreeParent> Parents { get; } = new();
+
+        /// <summary>The node to visit before the next child of the innermost parent, if any, and what it inherits.</summary>
+        public PdfDictionary? Node { get; set; }
+
+        public PdfPageInheritance Inherited { get; set; }
+    }
+
+    private sealed class PageTreeParent(PdfArray kids, PdfPageInheritance attributes)
+    {
+        public PdfArray Kids { get; } = kids;
+
+        /// <summary>What the children inherit.</summary>
+        public PdfPageInheritance Attributes { get; } = attributes;
+
+        /// <summary>The index of the first child that was not read yet.</summary>
+        public int NextKid { get; set; }
+
+        /// <summary>True once <see cref="LoadInFileOrder"/> has prefetched <see cref="Kids"/>.</summary>
+        public bool Prefetched { get; set; }
+    }
 
     /// <summary>Restores the thread's previous token when disposed (see <see cref="ObserveCancellation"/>).</summary>
     internal readonly ref struct CancellationScope(CancellationToken previous)

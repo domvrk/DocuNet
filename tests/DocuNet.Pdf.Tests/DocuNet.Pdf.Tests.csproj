@@ -16,6 +16,8 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- A large input that takes little memory, shared with the imaging tests. -->
+    <Compile Include="..\DocuNet.Imaging.Tests\LargeInputStream.cs" Link="LargeInputStream.cs" />
     <!-- Synthetic ICC profile builder shared with the imaging tests. -->
     <Compile Include="..\DocuNet.Imaging.Tests\IccTestProfiles.cs" Link="IccTestProfiles.cs" />
     <!-- JPEG files the encoder cannot write (CMYK, YCCK), shared with the imaging tests. -->

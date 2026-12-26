@@ -246,7 +246,13 @@ public sealed class PdfFilterPipeline
     internal byte[] DecodeStructural(PdfStream stream, IPdfObjectResolver? resolver, PdfDecodeMeter? meter, bool tolerateChecksum = false)
     {
         ArgumentNullException.ThrowIfNull(stream);
-        PdfDecodedStream decoded = Decode(stream.RawData, GetFilters(stream.Dictionary, resolver), strict: true, _maxDecodedStreamBytes, meter, tolerateChecksum);
+        IReadOnlyList<PdfFilterStep> filters = GetFilters(stream.Dictionary, resolver);
+        PdfDecodedStream DecodeNow() => Decode(stream.RawData, filters, strict: true, _maxDecodedStreamBytes, meter, tolerateChecksum);
+
+        // Only a caller's filters are worth remembering; the built-in ones are simply run again.
+        PdfDecodedStream decoded = meter?.Memo is { } memo && !AllocatesDecodedData(filters)
+            ? memo.GetOrDecode(stream.RawData, filters, tolerateChecksum, meter, DecodeNow)
+            : DecodeNow();
         if (!decoded.IsFullyDecoded)
         {
             throw new PdfFilterException($"A structural stream cannot use the image filter /{decoded.RemainingFilters[0].Name}");

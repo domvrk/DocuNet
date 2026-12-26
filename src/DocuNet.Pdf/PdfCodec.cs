@@ -2,6 +2,8 @@ using DocuNet.Core.Codecs;
 using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
 using DocuNet.Imaging;
+using DocuNet.Imaging.Internal;
+using DocuNet.Pdf.Filters;
 using DocuNet.Pdf.Parsing;
 using DocuNet.Pdf.Rendering;
 using DocuNet.Pdf.Writing;
@@ -256,7 +258,8 @@ public sealed class PdfCodec : IFormatCodec, ILeadingSignatureCodec
     /// <inheritdoc />
     /// <remarks>
     /// Like <see cref="Identify"/>, but reads only a <see cref="MemoryStream"/> or <see cref="FileStream"/> in place; any
-    /// other input is copied first with asynchronous reads only, as by <see cref="DecodeAsync"/>.
+    /// other input is copied first with asynchronous reads only, as by <see cref="DecodeAsync"/>. Of a seekable one of 128 MiB
+    /// or more the end and the start are read before that, and it is not copied when the cross-reference data and the page tree are there.
     /// </remarks>
     /// <exception cref="ImageCodecException">The input exceeds <see cref="ImageDecodeLimits.MaxInputBytes"/> or <see cref="ImageDecodeLimits.MaxPages"/>.</exception>
     /// <exception cref="PdfParseException">The input is not a readable PDF, or has no pages.</exception>
@@ -270,8 +273,59 @@ public sealed class PdfCodec : IFormatCodec, ILeadingSignatureCodec
 
     private async ValueTask<DocumentInfo> IdentifyCoreAsync(Stream input, CancellationToken cancellationToken)
     {
-        using PdfDocument pdf = await PdfDocument.OpenStreamingAsync(input, _openOptions, _limits.MaxInputBytes, cancellationToken).ConfigureAwait(false);
-        return Describe(pdf, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        SparseReadStream? sparse = await SparseReadStream.OpenAsync(
+            input, Math.Min(_limits.MaxInputBytes, Array.MaxLength), cancellationToken).ConfigureAwait(false);
+        PdfDecodeMemo? memo = sparse is null ? null : new PdfDecodeMemo(); // otherwise the document is opened once
+        PdfDocument? pdf = null;
+        try
+        {
+            if (sparse?.TryParse(IdentifyHeld) is { } info)
+            {
+                return info;
+            }
+
+            // The start and the end were not enough. What was read of them is not read again: the document goes on with the
+            // copy where it was, or is opened again without running the caller's filters again when it was not open yet.
+            PdfStreamBackend copy = await PdfStreamBackend.OpenAsync(sparse ?? input, _limits.MaxInputBytes, cancellationToken).ConfigureAwait(false);
+            if (!TryContinueOn(copy))
+            {
+                pdf?.Dispose();
+                pdf = null;
+                pdf = PdfDocument.OpenBackend(copy, _openOptions, memo, cancellationToken);
+            }
+
+            return Describe(pdf!, cancellationToken);
+        }
+        finally
+        {
+            pdf?.Dispose();
+        }
+
+        DocumentInfo IdentifyHeld(Stream held)
+        {
+            pdf = PdfDocument.OpenBackend(PdfStreamBackend.Open(held, _limits.MaxInputBytes), _openOptions, memo, cancellationToken);
+            return Describe(pdf, cancellationToken);
+        }
+
+        bool TryContinueOn(PdfStreamBackend copy)
+        {
+            try
+            {
+                if (pdf is null || !sparse!.EndsLike(copy.Length, PdfByteSource.FromBackend(copy).GetBytes))
+                {
+                    return false;
+                }
+
+                pdf.ContinueOn(copy);
+                return true;
+            }
+            catch
+            {
+                copy.Dispose();
+                throw;
+            }
+        }
     }
 
     private DocumentInfo Describe(PdfDocument pdf, CancellationToken cancellationToken = default)

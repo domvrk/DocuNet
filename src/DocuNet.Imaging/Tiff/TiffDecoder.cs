@@ -134,9 +134,17 @@ internal sealed class TiffDecoder : ICoordinatedDisposable
     public static DocumentInfo Identify(Stream input, ImageDecodeLimits limits, CancellationToken cancellationToken = default) =>
         Identify(TiffByteSource.Open(input, limits), limits, cancellationToken);
 
-    /// <summary>Asynchronous counterpart of <see cref="Identify(Stream, ImageDecodeLimits, CancellationToken)"/>, accessing streams as <see cref="DecodeAsync"/> does.</summary>
-    public static async ValueTask<DocumentInfo> IdentifyAsync(Stream input, ImageDecodeLimits limits, CancellationToken cancellationToken) =>
-        Identify(await TiffByteSource.OpenAsync(input, limits, cancellationToken).ConfigureAwait(false), limits, cancellationToken);
+    /// <summary>
+    /// Asynchronous counterpart of <see cref="Identify(Stream, ImageDecodeLimits, CancellationToken)"/>, accessing streams as
+    /// <see cref="DecodeAsync"/> does, unless the start and the end of a large one are enough (see <see cref="SparseReadStream"/>).
+    /// </summary>
+    public static async ValueTask<DocumentInfo> IdentifyAsync(Stream input, ImageDecodeLimits limits, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        SparseReadStream? sparse = await SparseReadStream.OpenAsync(input, limits.MaxInputBytes, cancellationToken).ConfigureAwait(false);
+        return sparse?.TryParse(stream => Identify(stream, limits, cancellationToken))
+            ?? Identify(await TiffByteSource.OpenAsync(sparse ?? input, limits, cancellationToken).ConfigureAwait(false), limits, cancellationToken);
+    }
 
     private static DocumentInfo Identify(TiffByteSource source, ImageDecodeLimits limits, CancellationToken cancellationToken)
     {

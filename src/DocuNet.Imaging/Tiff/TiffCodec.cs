@@ -162,7 +162,8 @@ public sealed class TiffCodec : IFormatCodec
     /// <inheritdoc />
     /// <remarks>
     /// Like <see cref="Identify"/>, but reads only a <see cref="MemoryStream"/> or <see cref="FileStream"/> in place; any
-    /// other input is copied first with asynchronous reads only, as by <see cref="DecodeAsync"/>.
+    /// other input is copied first with asynchronous reads only, as by <see cref="DecodeAsync"/>. Of a seekable one of 128 MiB
+    /// or more the end and the start are read before that, and it is not copied when all directories are there.
     /// </remarks>
     /// <exception cref="ImageCodecException">The headers are not those of a supported TIFF, or exceed the decode limits.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
