@@ -1,4 +1,6 @@
 #pragma warning disable S6966 // these tests compare the synchronous methods with the asynchronous ones
+using System.Runtime.Intrinsics;
+using System.Security.Cryptography;
 using DocuNet.Core.Codecs;
 using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
@@ -170,8 +172,288 @@ public sealed class GifEncoderTests
         AssertSameImage(image, DecodeSingle(Codec, Encode(Codec, image)));
     }
 
+    /// <summary>The hashes are those of the first version of the encoder, which later ones reproduce byte for byte.</summary>
+    [Theory]
+    [InlineData(DitherMode.None, "DA1993BBF1D51585")]
+    [InlineData(DitherMode.FloydSteinberg, "6883BC0955AEADED")]
+    [InlineData(DitherMode.Atkinson, "AE6B284FF61F140F")]
+    [InlineData(DitherMode.JarvisJudiceNinke, "6014FA9BC845ABB5")]
+    [InlineData(DitherMode.Stucki, "1626A78593C4013A")]
+    [InlineData(DitherMode.Bayer4x4, "D845761281D71E42")]
+    [InlineData(DitherMode.Bayer8x8, "D845761281D71E42")]
+    public void The_Encoded_Bytes_Do_Not_Change(DitherMode dither, string expected)
+    {
+        var codec = new GifCodec(encoderOptions: new GifEncoderOptions { Dither = dither });
+        Assert.Equal(expected, Hash(Encode(codec, ManyColors(150, 110, seed: 1))));
+    }
+
+    /// <summary>Flat areas, some of whose colors are in the palette, between noise that spreads errors into them.</summary>
+    [Theory]
+    [InlineData(DitherMode.None, "9E1E978CAE63CC9C")]
+    [InlineData(DitherMode.FloydSteinberg, "86CA47C9D2AA6152")]
+    [InlineData(DitherMode.Atkinson, "C7CC5291F7687149")]
+    [InlineData(DitherMode.JarvisJudiceNinke, "036BB31E145F3300")]
+    [InlineData(DitherMode.Stucki, "3AF87EF10BF9674A")]
+    [InlineData(DitherMode.Bayer4x4, "FBF4A605FB9A7C6A")]
+    [InlineData(DitherMode.Bayer8x8, "54225510EE8D5B90")]
+    public void The_Encoded_Bytes_Of_Flat_Areas_Next_To_Noise_Do_Not_Change(DitherMode dither, string expected)
+    {
+        var codec = new GifCodec(encoderOptions: new GifEncoderOptions { Dither = dither });
+        Assert.Equal(expected, Hash(Encode(codec, FlatAreasAndNoise())));
+    }
+
+    /// <summary>Up to 32,768 colors are counted one by one; with more, similar ones are counted together.</summary>
+    [Theory]
+    [InlineData(32_767, 1, "8B17364F5564C931")]
+    [InlineData(32_768, 1, "265C1E591500E7F6")]
+    [InlineData(32_769, 1, "DA6DA71ED636C84A")]
+    [InlineData(32_767, 299, "BB2D1D1AD36CFF46")]
+    [InlineData(32_768, 299, "2A4F7FFE00DCF24F")]
+    [InlineData(32_769, 299, "2428F57D844458B2")]
+    [InlineData(90_000, 1, "C58D23D04938E988")]
+    [InlineData(90_000, 3, "786BC00AC3A218A2")]
+    [InlineData(90_000, 299, "F74E3E83D3D320FB")]
+    [InlineData(65_792, 771, "7E05BB8F095DA970")] // 32,768 groups with 7 bits per channel
+    [InlineData(65_793, 771, "142070E09E20D06B")]
+    [InlineData(45_495, 515, "6223895C6034495C")] // 32,768 groups with 6 bits
+    [InlineData(45_496, 515, "640739F89CA29F94")]
+    public void The_Encoded_Bytes_Do_Not_Change_Around_The_Limit_For_Counted_Colors(int colors, int step, string expected)
+    {
+        var image = new RasterImage(300, 300, PixelFormat.Rgb24);
+        for (int i = 0; i < 90_000; i++)
+        {
+            int color = i % colors * step;
+            image.SetPixel(i % 300, i / 300, new RgbaColor((byte)(color >> 16), (byte)(color >> 8), (byte)color));
+        }
+
+        var codec = new GifCodec(encoderOptions: new GifEncoderOptions { Dither = DitherMode.None });
+        Assert.Equal(expected, Hash(Encode(codec, image)));
+    }
+
+    [Theory]
+    [InlineData(PixelFormat.Rgb24)]
+    [InlineData(PixelFormat.Bgr24)]
+    [InlineData(PixelFormat.Bgra32)]
+    [InlineData(PixelFormat.Gray8)]
+    [InlineData(PixelFormat.GrayAlpha16)]
+    [InlineData(PixelFormat.Mono1)]
+    [InlineData(PixelFormat.Rgb48)]
+    [InlineData(PixelFormat.Rgba64)]
+    [InlineData(PixelFormat.Gray16)]
+    public void Every_Format_Encodes_Like_The_Same_Image_In_Rgba(PixelFormat format)
+    {
+        RasterImage image = ManyColors(77, 41, seed: 2).ConvertTo(format);
+        Assert.Equal(Encode(Codec, image.ConvertTo(PixelFormat.Rgba32)), Encode(Codec, image));
+    }
+
+    [Theory]
+    [InlineData(1, 0, 256)]
+    [InlineData(2, 0, 256)]
+    [InlineData(3, 0, 256)]
+    [InlineData(5, 0, 256)]
+    [InlineData(255, 0, 256)]
+    [InlineData(256, 0, 256)]
+    [InlineData(200, 0, 8)] // few levels: duplicate colors and many equal distances
+    [InlineData(256, 253, 3)]
+    [InlineData(256, 120, 7)] // all in one cell: too many candidates for a list
+    [InlineData(70, 125, 6)] // across the border of two cells
+    public void The_Nearest_Color_Is_Found_And_Ties_Are_Broken_By_Green(int count, int lowest, int levels)
+    {
+        var rng = new Random(count + levels);
+        int RandomColor(int from, int range) =>
+            ((from + rng.Next(range)) << 16) | ((from + rng.Next(range)) << 8) | (from + rng.Next(range));
+        var search = new GifPalettizer.NearestColorSearch([.. Enumerable.Range(0, count).Select(_ => RandomColor(lowest, levels))]);
+
+        // Colors close to the palette and far from it, each asked for twice, and more of them than are remembered.
+        for (int n = 0; n < 12_000; n++)
+        {
+            int color = n switch { 0 => 0, 1 => 0xFFFFFF, _ => n % 2 == 0 ? RandomColor(lowest, levels) : RandomColor(0, 256) };
+            int green = (color >> 8) & 0xFF;
+            int least = int.MaxValue;
+            int expected = -1;
+            for (int i = 0; i < count; i++)
+            {
+                // Of equally close colors, the first one with at least as much green, else the last one.
+                int distance = Distance(search[i], color);
+                if (distance < least || (distance == least && ((search[expected] >> 8) & 0xFF) < green))
+                {
+                    (least, expected) = (distance, i);
+                }
+            }
+
+            Assert.Equal((expected, expected), (search.Find(color), search.Find(color)));
+        }
+
+        static int Distance(int a, int b)
+        {
+            int red = (a >> 16) - (b >> 16);
+            int green = ((a >> 8) & 0xFF) - ((b >> 8) & 0xFF);
+            int blue = (a & 0xFF) - (b & 0xFF);
+            return (red * red) + (green * green) + (blue * blue);
+        }
+    }
+
+    [Fact]
+    public void A_Color_That_Is_Only_Closest_In_The_Corner_Of_A_Cell_Is_Found()
+    {
+        // The corner (15, 15, 15) is equally far from both; the second one wins because it has at least as much green.
+        var search = new GifPalettizer.NearestColorSearch([0x000000, 0x1E1E1E]);
+        Assert.Equal((1, 0), (search.Find(0x0F0F0F), search.Find(0x0F0F0E)));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(255)]
+    [InlineData(256)]
+    public void Palette_Colors_Near_A_Cell_Are_Measured_The_Same_With_And_Without_Vectors(int count)
+    {
+        var rng = new Random(count);
+        var search = new GifPalettizer.NearestColorSearch([.. Enumerable.Range(0, count).Select(_ => rng.Next(1 << 24))]);
+        for (int cell = 0; cell < 4096; cell++)
+        {
+            (int red, int green, int blue) = ((cell >> 8) * 16, ((cell >> 4) & 15) * 16, (cell & 15) * 16);
+            int[] nearest = new int[256];
+            int[] nearestWithout = new int[256];
+            Assert.Equal(search.MeasureCellWithoutVectors(red, green, blue, nearestWithout), search.MeasureCell(red, green, blue, nearest));
+            Assert.Equal(nearestWithout[..count], nearest[..count]);
+        }
+    }
+
+    [Theory]
+    [InlineData(16)] // the divisors of the error diffusion kernels
+    [InlineData(8)]
+    [InlineData(48)]
+    [InlineData(42)]
+    public void Accumulated_Errors_Are_Divided_Exactly(int divisor)
+    {
+        var rounding = new GifPalettizer.RoundedDivision(divisor);
+        for (int error = 0; error <= 255 * divisor; error++)
+        {
+            Assert.Equal(
+                Vector128.Create(Expected(error), Expected(-error), Expected(error / 2), 0),
+                rounding.Divide(Vector128.Create(error, -error, error / 2, 0)));
+            Assert.Equal((Expected(error), Expected(-error)), (rounding.Divide(error), rounding.Divide(-error)));
+        }
+
+        int Expected(int error) => (int)Math.Floor((error + (divisor / 2)) / (double)divisor);
+    }
+
+    [Theory]
+    [InlineData(1, 40)]
+    [InlineData(2, 40)]
+    [InlineData(200, 3)] // many exact colors and runs
+    [InlineData(200, 256)]
+    public void Errors_Spread_The_Same_With_And_Without_Vectors(int width, int levels)
+    {
+        // The kernel of Jarvis, Judice and Ninke, which reaches farthest.
+        (int Dx, int Dy)[] offsets = [(1, 0), (2, 0), (-2, 1), (-1, 1), (0, 1), (1, 1), (2, 1), (-2, 2), (-1, 2), (0, 2), (1, 2), (2, 2)];
+        int[] weights = [7, 5, 3, 5, 7, 5, 3, 1, 3, 5, 3, 1];
+        int rowLength = width + 4;
+        int[] targets = [.. offsets.Select(o => (o.Dy * rowLength) + o.Dx + 2)];
+        var rng = new Random(levels);
+        int RandomColor() => (rng.Next(levels) << 16) | (rng.Next(levels) << 8) | rng.Next(levels);
+        int[] keys = new int[width];
+        for (int x = 0; x < width; x++)
+        {
+            keys[x] = rng.Next(8) switch { 0 => -1, < 4 when x > 0 => keys[x - 1], _ => RandomColor() }; // -1: transparent
+        }
+
+        Vector128<int>[] errors = [.. Enumerable.Range(0, 3 * rowLength).Select(_ => rng.Next(4) == 0
+            ? Vector128.Create(rng.Next(-2000, 2000), rng.Next(-2000, 2000), rng.Next(-2000, 2000), 0)
+            : Vector128<int>.Zero)];
+        Vector128<int>[] errorsWithout = [.. errors];
+        byte[] row = new byte[width];
+        byte[] rowWithout = new byte[width];
+        var search = new GifPalettizer.NearestColorSearch([.. keys.Where(k => k >= 0).Append(0x010203).Take(60)]);
+        var rounding = new GifPalettizer.RoundedDivision(48);
+
+        GifPalettizer.DiffuseRow(keys, row, search, 255, errors, 2, targets, weights, rounding);
+        GifPalettizer.DiffuseRowWithoutVectors(keys, rowWithout, search, 255, errorsWithout, 2, targets, weights, rounding);
+
+        Assert.Equal(rowWithout, row);
+        Assert.Equal(errorsWithout[rowLength..], errors[rowLength..]); // those of the row itself are not needed any more
+    }
+
     // ---------------------------------------------------------------------------------------------------------
     // Animations
+
+    [Fact]
+    public void Pages_In_Memory_Encode_Like_Pages_Rendered_One_By_One()
+    {
+        var rng = new Random(5);
+        RasterImage[] images = [.. Enumerable.Range(0, 50).Select(i => (i % 4) switch
+        {
+            0 => Colors(100 + rng.Next(60), 100 + rng.Next(60), 1 + rng.Next(256), transparency: i % 8 == 0, seed: i),
+            1 => Pattern(120, 130, PixelFormat.Mono1),
+            _ => ManyColors(100 + rng.Next(60), 100 + rng.Next(60), seed: i),
+        })];
+        var metadata = images.Select((_, i) => i % 3 == 0 ? null : new AnimationFrameMetadata
+        {
+            Delay = TimeSpan.FromMilliseconds(rng.Next(500)),
+            DisposalMethod = (FrameDisposalMethod)rng.Next(4),
+        }).ToArray();
+        var rendered = new List<int>();
+        DocumentPage InMemory(int i) => DocumentPage.FromRaster(images[i], metadata[i]);
+        DocumentPage Rendered(int i) => DocumentPage.FromVector(72, 72, _ =>
+        {
+            rendered.Add(i);
+            return images[i];
+        }).WithFrameMetadata(metadata[i]);
+
+        byte[] Encoded(Func<int, DocumentPage> page)
+        {
+            using var document = new Document(Enumerable.Range(0, images.Length).Select(page));
+            return Encode(Codec, document);
+        }
+
+        byte[] expected = Encoded(Rendered);
+        Assert.Equal(expected, Encoded(InMemory));
+
+        rendered.Clear();
+        Assert.Equal(expected, Encoded(i => i is 0 or 5 or 6 or 30 ? Rendered(i) : InMemory(i)));
+        Assert.Equal([0, 5, 6, 30], rendered);
+    }
+
+    [Fact]
+    public async Task Documents_Encoded_At_The_Same_Time_Do_Not_Disturb_Each_Other()
+    {
+        using var document = new Document(Enumerable.Range(0, 20).Select(i => DocumentPage.FromRaster(ManyColors(90, 90, seed: i))));
+        byte[] expected = Encode(Codec, document);
+
+        byte[][] results = await Task.WhenAll(Enumerable.Range(0, 32).Select(_ => Task.Run(() => Encode(Codec, document))));
+
+        Assert.All(results, result => Assert.Equal(expected, result));
+    }
+
+    [Fact]
+    public async Task Cancellation_Stops_An_Animation_Halfway()
+    {
+        // Far more work than can be done before the token is cancelled.
+        RasterImage image = ManyColors(500, 500, seed: 3);
+        using var document = new Document(Enumerable.Range(0, 400).Select(_ => DocumentPage.FromRaster(image)));
+        using var cancellation = new CancellationTokenSource();
+        using var output = new MemoryStream();
+        Task encoding = Task.Run(async () => await Codec.EncodeAsync(document, output, null, cancellation.Token));
+
+        await Task.Delay(20);
+        await cancellation.CancelAsync();
+        var exception = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => encoding);
+
+        Assert.Equal(cancellation.Token, exception.CancellationToken);
+        Assert.Equal(0, output.Length);
+    }
+
+    [Fact]
+    public void A_Page_Too_Large_For_The_Format_Is_Reported_Among_Pages_In_Memory()
+    {
+        RasterImage image = ManyColors(200, 200, seed: 4);
+        using var document = new Document(Enumerable.Range(0, 20).Select(i =>
+            DocumentPage.FromRaster(i is 9 or 11 ? new RasterImage(65_536, 1, PixelFormat.Mono1) : image)));
+
+        var exception = Assert.Throws<ImageCodecException>(() => Encode(Codec, document));
+
+        Assert.StartsWith("GIF: page 9 is 65536x1 pixels", exception.Message, StringComparison.Ordinal);
+    }
 
     [Fact]
     public void A_Still_Image_Has_No_Animation_Blocks()
@@ -536,7 +818,7 @@ public sealed class GifEncoderTests
         var cancelled = new CancellationToken(canceled: true);
         foreach (RasterImage image in new[] { Colors(20, 20, 5, transparency: false), Smooth(64, 64, PixelFormat.Rgb24) })
         {
-            Assert.ThrowsAny<OperationCanceledException>(() => GifPalettizer.Convert(image, DitherMode.FloydSteinberg, cancelled));
+            Assert.ThrowsAny<OperationCanceledException>(() => new GifPalettizer().Convert(image, DitherMode.FloydSteinberg, cancelled));
         }
 
         Assert.ThrowsAny<OperationCanceledException>(() => GifLzw.Encode(new byte[10], 2, new MemoryStream(), cancelled));
@@ -591,6 +873,48 @@ public sealed class GifEncoderTests
         {
             RgbaColor color = i < colors ? palette[i] : palette[rng.Next(colors)];
             image.SetPixel(i % width, i / width, transparency && i >= colors && rng.Next(4) == 0 ? RgbaColor.Transparent : color);
+        }
+
+        return image;
+    }
+
+    private static string Hash(byte[] data) => Convert.ToHexString(SHA256.HashData(data))[..16];
+
+    private static RasterImage FlatAreasAndNoise()
+    {
+        var rng = new Random(6);
+        var image = new RasterImage(160, 120, PixelFormat.Rgba32);
+        for (int y = 0; y < 120; y++)
+        {
+            for (int x = 0; x < 160; x++)
+            {
+                bool noisy = ((x / 40) + (y / 30)) % 2 == 0 && x % 40 < 25;
+                image.SetPixel(x, y, (noisy, x / 40 % 3) switch
+                {
+                    (true, _) => new RgbaColor((byte)rng.Next(256), (byte)rng.Next(256), (byte)rng.Next(256)),
+                    (_, 0) => new RgbaColor(255, 255, 255),
+                    (_, 1) => new RgbaColor(0, 0, 0),
+                    _ => new RgbaColor(9, 9, 9, (byte)(y < 60 ? 0 : 255)),
+                });
+            }
+        }
+
+        return image;
+    }
+
+    /// <summary>Smooth shades with noise and every alpha value: far more than 256 colors.</summary>
+    private static RasterImage ManyColors(int width, int height, int seed)
+    {
+        var rng = new Random(seed);
+        var image = new RasterImage(width, height, PixelFormat.Rgba32);
+        for (int y = 0; y < height; y++)
+        {
+            for (int x = 0; x < width; x++)
+            {
+                int noise = rng.Next(20);
+                var color = new RgbaColor((byte)((x * 230 / width) + noise), (byte)((y * 230 / height) + noise), (byte)(235 - (x * 200 / width) - noise), (byte)(255 - (x * y % 200)));
+                image.SetPixel(x, y, color);
+            }
         }
 
         return image;

@@ -33,7 +33,8 @@ internal static class GifEncoder
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        IndexedFrame frame = RenderFrame(document, 0, dpi, options.Dither, cancellationToken);
+        var palettizer = new GifPalettizer();
+        IndexedFrame frame = RenderFrame(palettizer, document, 0, dpi, options.Dither, cancellationToken);
         byte[] globalPalette = frame.Palette;
         int globalPaletteBits = PaletteBits(globalPalette);
 
@@ -51,7 +52,7 @@ internal static class GifEncoder
         for (int i = 0; i < pageCount; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            IndexedFrame? next = i + 1 < pageCount ? RenderFrame(document, i + 1, dpi, options.Dither, cancellationToken) : null;
+            IndexedFrame? next = i + 1 < pageCount ? RenderFrame(palettizer, document, i + 1, dpi, options.Dither, cancellationToken) : null;
             if (next is not null)
             {
                 width = Math.Max(width, next.Width);
@@ -97,11 +98,12 @@ internal static class GifEncoder
     }
 
     /// <summary>Renders a page and reduces it to color indices, keeping no reference to the raster.</summary>
-    private static IndexedFrame RenderFrame(Document document, int pageIndex, double dpi, DitherMode dither, CancellationToken cancellationToken)
+    private static IndexedFrame RenderFrame(
+        GifPalettizer palettizer, Document document, int pageIndex, double dpi, DitherMode dither, CancellationToken cancellationToken)
     {
         RasterImage image = document.Pages[pageIndex].RenderToRaster(dpi, cancellationToken);
         CheckSize(image.Width, image.Height, $"page {pageIndex}");
-        return GifPalettizer.Convert(image, dither, cancellationToken);
+        return palettizer.Convert(image, dither, cancellationToken);
     }
 
     /// <summary>
