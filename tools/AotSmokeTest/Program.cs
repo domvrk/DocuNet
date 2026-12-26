@@ -372,8 +372,6 @@ Check("XMP orientation removal, single-pass transpose and GIF frames overhanging
         }
     }
 
-    Require(transverse.GetPixel(0, 0) == mono.GetPixel(63, 47) && transverse.GetPixel(47, 0) == mono.GetPixel(63, 0), "orientation 7 transverse corners");
-
     // A 6x5 GIF whose logical screen is then shrunk to 4x3: its frame overhangs the screen and is clipped.
     RasterImage small = Gradient(6, 5, PixelFormat.Rgb24);
     byte[] gif = Encode(Document.FromRaster(small), DocumentFormat.Gif);

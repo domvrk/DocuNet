@@ -715,7 +715,7 @@ public sealed class CodecRegistry
         DecodeOptions? decodeOptions = null,
         EncodeOptions? encodeOptions = null)
     {
-        CheckRotateArguments(input, output, RotationAngle.None);
+        CheckReencodeStreams(input, output);
         FlipModeHelpers.ThrowIfUndefined(mode);
         Reencode(input, output, doc => doc.Flip(mode), decodeOptions, encodeOptions);
     }
@@ -739,7 +739,7 @@ public sealed class CodecRegistry
         EncodeOptions? encodeOptions = null,
         CancellationToken cancellationToken = default)
     {
-        CheckRotateArguments(input, output, RotationAngle.None);
+        CheckReencodeStreams(input, output);
         FlipModeHelpers.ThrowIfUndefined(mode);
         return ReencodeAsync(input, output, doc => doc.Flip(mode), decodeOptions, encodeOptions, cancellationToken);
     }
@@ -766,7 +766,7 @@ public sealed class CodecRegistry
         DecodeOptions? decodeOptions = null,
         EncodeOptions? encodeOptions = null)
     {
-        CheckRotateArguments(input, output, RotationAngle.None);
+        CheckReencodeStreams(input, output);
         Reencode(input, output, doc => doc.AutoOrient(), decodeOptions, encodeOptions);
     }
 
@@ -786,7 +786,7 @@ public sealed class CodecRegistry
         EncodeOptions? encodeOptions = null,
         CancellationToken cancellationToken = default)
     {
-        CheckRotateArguments(input, output, RotationAngle.None);
+        CheckReencodeStreams(input, output);
         return ReencodeAsync(input, output, doc => doc.AutoOrient(), decodeOptions, encodeOptions, cancellationToken);
     }
 
@@ -817,7 +817,7 @@ public sealed class CodecRegistry
         await codec.EncodeAsync(mapped, output, encodeOptions ?? EncodeOptions.Default, cancellationToken).ConfigureAwait(false);
     }
 
-    private static void CheckRotateArguments(Stream input, Stream output, RotationAngle angle)
+    private static void CheckReencodeStreams(Stream input, Stream output)
     {
         ArgumentNullException.ThrowIfNull(input);
         ArgumentNullException.ThrowIfNull(output);
@@ -830,7 +830,11 @@ public sealed class CodecRegistry
         {
             throw new ArgumentException("Output stream must be writable.", nameof(output));
         }
+    }
 
+    private static void CheckRotateArguments(Stream input, Stream output, RotationAngle angle)
+    {
+        CheckReencodeStreams(input, output);
         RotationAngleHelpers.ThrowIfUndefined(angle);
     }
 

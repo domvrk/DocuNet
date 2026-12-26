@@ -309,7 +309,7 @@ public sealed class ExifEntry
         }
 
         // Validate serialization eagerly so ExifProfile.ToByteArray() never fails on mismatched types.
-        _ = ExifProfile.EncodeValue(dataType, value, bigEndian: false, dualString, out _);
+        _ = ExifProfile.EncodeValue(dataType, value, bigEndian: false, out _);
 
         // A 1-element array has the same encoding as its scalar; store the scalar, as the parser does.
         if (dataType != ExifDataType.Undefined && value is Array { Length: 1 } single)
@@ -544,7 +544,7 @@ public sealed class ExifProfile
                 return false;
             }
 
-            if (entry.RawValue is byte[] bytes && bytes.GetType() == typeof(byte[]))
+            if (entry.RawValue is byte[] bytes)
             {
                 value = (byte[])bytes.Clone();
                 return true;
@@ -867,10 +867,6 @@ public sealed class ExifProfile
         var encodedGps = EncodeEntries(gpsSub, BigEndian);
 
         int ifd0Count = encodedIfd0.Count + (hasExifSub ? 1 : 0) + (hasGpsSub ? 1 : 0);
-        if (ifd0Count > ushort.MaxValue || encodedExif.Count > ushort.MaxValue || encodedGps.Count > ushort.MaxValue)
-        {
-            throw new InvalidOperationException("An EXIF directory cannot hold more than 65535 entries.");
-        }
 
         // Every directory and every out-of-line value starts on an even (word) offset, as TIFF requires.
         int ifd0Start = 8;
@@ -1239,7 +1235,7 @@ public sealed class ExifProfile
         var encoded = new List<(ushort, ExifDataType, uint, byte[])>(entries.Count);
         foreach (ExifEntry e in entries)
         {
-            byte[] payload = EncodeValue(e.DataType, e.RawValue, bigEndian, AllowsEmbeddedNul(e.Ifd, e.TagId), out uint count);
+            byte[] payload = EncodeValue(e.DataType, e.RawValue, bigEndian, out uint count);
             encoded.Add((e.TagId, e.DataType, count, payload));
         }
 
@@ -1249,18 +1245,14 @@ public sealed class ExifProfile
     // Array cases match exact runtime types: the CLR treats int[] as uint[] (and sbyte[] as byte[], etc.).
     private static bool IsExact<T>(object value) => value.GetType() == typeof(T);
 
-    internal static byte[] EncodeValue(ExifDataType type, object value, bool bigEndian, bool dualString, out uint count)
+    internal static byte[] EncodeValue(ExifDataType type, object value, bool bigEndian, out uint count)
     {
         switch (type)
         {
             case ExifDataType.Ascii when value is string s:
             {
-                // Text after an embedded NUL could never be read back, so it is dropped (setters reject such strings),
-                // except for the EXIF 2.32 Copyright dual string, which keeps its embedded NULs.
-                int nul = dualString ? -1 : s.IndexOf('\0');
-                ReadOnlySpan<char> clean = nul >= 0 ? s.AsSpan(0, nul) : s.AsSpan();
-                byte[] bytes = new byte[Encoding.UTF8.GetByteCount(clean) + 1];
-                Encoding.UTF8.GetBytes(clean, bytes);
+                byte[] bytes = new byte[Encoding.UTF8.GetByteCount(s) + 1];
+                Encoding.UTF8.GetBytes(s, bytes);
                 count = (uint)bytes.Length;
                 return bytes;
             }

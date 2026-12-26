@@ -391,7 +391,7 @@ internal sealed class HtmlParser
             CloseImplicitly(name);
         }
 
-        if (string.Equals(name, "br", StringComparison.Ordinal) || VoidElements.Contains(name))
+        if (VoidElements.Contains(name))
         {
             Insert(element);
             return;

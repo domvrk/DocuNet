@@ -726,7 +726,6 @@ internal sealed class TiffDecoder : ICoordinatedDisposable
             case CcittRleCompression or CcittGroup3Compression:
                 return DecompressCcittGroup3(page, source.Span, target, buffers, cancellationToken);
             default:
-                CheckCompression(page.Compression);
                 throw new ImageCodecException($"TIFF: unsupported compression {page.Compression}");
         }
     }

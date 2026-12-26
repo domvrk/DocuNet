@@ -175,9 +175,6 @@ public sealed partial class RasterImage
                 RasterSimd.InvertAllBytes(src, dst);
                 ZeroMono1Padding(result);
                 break;
-            default:
-                ApplyColorMatrixTo(result, ColorMatrix.CreateInvert());
-                break;
         }
     }
 

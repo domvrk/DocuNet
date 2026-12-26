@@ -168,7 +168,7 @@ internal static class CssParser
 
             int close = FindBlockEnd(css, open);
             string prelude = css[position..open];
-            string block = css[(open + 1)..Math.Min(close, css.Length)];
+            string block = css[(open + 1)..close];
             position = close + 1;
             List<CssSelector>? selectors = CssSelector.ParseList(prelude.Trim());
             if (selectors is null)
@@ -213,7 +213,7 @@ internal static class CssParser
 
         int close = FindBlockEnd(css, open);
         string prelude = css[nameEnd..open].Trim().ToLowerInvariant();
-        string block = css[(open + 1)..Math.Min(close, css.Length)];
+        string block = css[(open + 1)..close];
         if (name == "media" && nesting < MaxNesting && MediaMatches(prelude))
         {
             ParseRules(block, sheet, ref order, nesting + 1, budget);

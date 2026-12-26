@@ -339,7 +339,8 @@ public sealed class RasterImageFilterTests
             Assert.InRange(pixel.A - first.A, -1, 1);
         }
 
-        Assert.Equal((1, 1), (new RasterImage(1, 1, PixelFormat.Gray8).BoxBlur(RasterImage.MaxBoxBlurRadius).Width, 1));
+        RasterImage single = new RasterImage(1, 1, PixelFormat.Gray8).BoxBlur(RasterImage.MaxBoxBlurRadius);
+        Assert.Equal((1, 1), (single.Width, single.Height));
     }
 
     // ---------------------------------------------------------------- Sharpening

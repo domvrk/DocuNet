@@ -233,7 +233,7 @@ internal static class JpegDct
 
     private static byte ClampToByte(float value)
     {
-        if (float.IsNaN(value) || value <= 0f)
+        if (value <= 0f)
         {
             return 0;
         }

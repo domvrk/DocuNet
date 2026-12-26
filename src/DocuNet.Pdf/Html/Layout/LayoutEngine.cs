@@ -502,9 +502,8 @@ internal sealed class LayoutEngine
         if (style.Width.Kind == CssLengthKind.Points && box is not TableBox)
         {
             double fixedWidth = style.Width.Value + (style.BorderBox ? 0 : extras);
-            min = box is ImageBox ? fixedWidth : Math.Max(fixedWidth, Math.Min(min, fixedWidth));
+            min = fixedWidth;
             max = fixedWidth;
-            min = Math.Min(min, max);
         }
 
         if (style.MaxWidth.Kind == CssLengthKind.Points)

@@ -71,7 +71,7 @@ internal static class PdfPredictor
 
         // Validate the layout against the input before allocating anything sized by the parameters.
         int stride = rowLength + 1;
-        if (rowLength >= data.Length || data.Length % stride != 0)
+        if (data.Length % stride != 0)
         {
             if (!lenient)
             {

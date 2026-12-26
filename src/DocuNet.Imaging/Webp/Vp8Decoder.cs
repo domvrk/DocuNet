@@ -360,7 +360,7 @@ internal sealed class Vp8Decoder
             for (int mbX = 0; mbX < _mbWidth; mbX++)
             {
                 Macroblock block = ParseModes(mbX);
-                bool skip = _useSkipProbability && block.Skip;
+                bool skip = block.Skip;
                 if (!skip)
                 {
                     skip = ParseResiduals(mbX, block, tokens);

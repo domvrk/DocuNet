@@ -87,7 +87,7 @@ public sealed class FlateDecodeFilter : IPdfStreamFilter
 
         // In strict mode, verify the RFC 1950 4-byte Adler-32 trailer is present and matches.
         // (.NET's ZLibStream can return 0 on EOF when the trailing checksum bytes are truncated.)
-        if (context.Strict && !rawDeflate)
+        if (context.Strict)
         {
             VerifyZlibAdler32(input.Span, result);
         }

@@ -341,9 +341,10 @@ public sealed class HtmlCssTests
     [Fact]
     public void Broken_Css_Does_Not_Throw_And_Valid_Rules_Still_Apply()
     {
-        ComputedStyle style = StyleOf("<style>p { color: ; } }}} { ;; #t { color: blue } p[ { x } #t { font-size: 18pt </style><p id=t>x", "t");
-        Assert.NotNull(style);
-        Assert.NotNull(HtmlToPdfConverter.Convert("<style>@media { { { p { color: red </style><p>x"));
+        ComputedStyle style = StyleOf("<style>p { color: ; } }}} { ;; } #t { color: blue } p[ { x } #t { font-size: 18pt </style><p id=t>x", "t");
+        Assert.Equal(new RgbaColor(0, 0, 255), style.Color);
+        Assert.Equal(18, style.FontSize, 4);
+        Assert.NotEmpty(HtmlToPdfConverter.Convert("<style>@media { { { p { color: red </style><p>x"));
     }
 
     [Fact]
@@ -352,7 +353,7 @@ public sealed class HtmlCssTests
         Assert.Equal(new RgbaColor(255, 0, 0), StyleOf("<font id=t color=red>x</font>", "t").Color);
         Assert.Equal(TextAlignKind.Center, StyleOf("<p id=t align=center>x", "t").TextAlign);
         Assert.Equal(75, StyleOf("<table id=t width=100><tr><td>x</table>", "t").Width.Value, 6);
-        Assert.Equal(new RgbaColor(0, 0, 255), StyleOf("<style>p { color: blue }</style><p><font id=t color=red style='color: blue'>x", "t").Color);
+        Assert.Equal(new RgbaColor(0, 0, 255), StyleOf("<style>font { color: blue }</style><p><font id=t color=red>x", "t").Color);
     }
 
     /// <summary><c>&lt;font size="+2147483647"&gt;</c> wrapped around in <c>3 + size</c> and became the smallest size instead of the largest.</summary>

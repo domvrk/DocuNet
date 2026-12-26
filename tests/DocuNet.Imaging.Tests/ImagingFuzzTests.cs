@@ -71,7 +71,7 @@ public sealed class ImagingFuzzTests
             Encode(new JpegCodec(), Smooth(37, 29, PixelFormat.Rgb24)),
             Encode(new JpegCodec(encoderOptions: new JpegEncoderOptions { ChromaSubsampling = JpegChromaSubsampling.Yuv444, RestartInterval = 3 }), Pattern(24, 16, PixelFormat.Rgb24)),
             Encode(new JpegCodec(), Smooth(17, 13, PixelFormat.Gray8)),
-            File.ReadAllBytes(TestDataPath("pdfs", "05-embedded-images.pdf")) is { } pdf ? ExtractJpeg(pdf) : [],
+            ExtractJpeg(File.ReadAllBytes(TestDataPath("pdfs", "05-embedded-images.pdf"))),
             Encode(new JpegCodec(encoderOptions: new JpegEncoderOptions { Progressive = true }), Smooth(37, 29, PixelFormat.Rgb24)),
             Encode(new JpegCodec(encoderOptions: new JpegEncoderOptions { Progressive = true, RestartInterval = 3 }), Pattern(24, 16, PixelFormat.Gray8)),
             JpegTestWriter.Merge(JpegTestWriter.SmoothPlanes(20, 17), progressive: false, extraSegments: JpegTestWriter.Adobe(0)),

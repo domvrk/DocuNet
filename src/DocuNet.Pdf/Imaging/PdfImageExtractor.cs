@@ -1001,7 +1001,6 @@ public static class PdfImageExtractor
         int width = Math.Max(color.Width, stencil.Width);
         int height = Math.Max(color.Height, stencil.Height);
         byte[] output = new byte[CheckPixelBuffer(width, height, PixelFormat.Rgba32, limits, image.Name)];
-        CheckPixelBuffer(color.Width, color.Height, PixelFormat.Rgba32, limits, image.Name);
         RasterImage source = color.Format == PixelFormat.Rgba32 ? color : color.ConvertTo(PixelFormat.Rgba32);
         for (int y = 0; y < height; y++)
         {

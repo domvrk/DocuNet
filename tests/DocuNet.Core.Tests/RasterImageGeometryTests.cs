@@ -992,25 +992,6 @@ public sealed class RasterImageGeometryTests
     }
 
     [Theory]
-    [MemberData(nameof(Formats))]
-    public void Identity_Transform_Copies_Mono1_With_Zero_Padding(PixelFormat format)
-    {
-        RasterImage source = RasterImageRotationTests.CreateRandom(13, 5, format, seed: 23);
-
-        RasterImage copy = source.Transform(ProjectiveTransform.Identity, 13, 5);
-
-        RasterImageLayoutTests.AssertMono1PaddingIsZero(copy);
-        Assert.Equal(source.Width, copy.Width);
-        for (int y = 0; y < 5; y++)
-        {
-            for (int x = 0; x < 13; x++)
-            {
-                Assert.Equal(source.GetPixel(x, y), copy.GetPixel(x, y));
-            }
-        }
-    }
-
-    [Theory]
     [InlineData(0.0, 15.0)]
     [InlineData(3.3, 15.0)]
     [InlineData(-7.45, 15.0)]

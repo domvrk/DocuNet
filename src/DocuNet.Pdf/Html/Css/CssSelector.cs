@@ -418,11 +418,6 @@ internal sealed class CssSelector
             }
         }
 
-        if (combinators.Count != compounds.Count - 1)
-        {
-            return null;
-        }
-
         compounds.Reverse();
         combinators.Reverse();
         return new CssSelector(compounds, combinators);
