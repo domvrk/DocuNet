@@ -1,3 +1,4 @@
+using System.Buffers;
 using DocuNet.Core.Internal;
 
 namespace DocuNet.Core.Imaging;
@@ -132,46 +133,70 @@ public sealed partial class RasterImage
         if (Format.HasAlpha())
         {
             int alphaIndex = channels - 1;
-            double[] straight = new double[Width * channels];
-            double[] sharpenedStraight = new double[Width * channels];
             RasterFilters.Separable(this, RasterFilters.GaussianKernel(sigma), (y, blurred) =>
             {
-                RasterFilters.DecodeStraightRow(this, y, straight);
-                for (int i = 0; i < straight.Length; i += channels)
+                // Rows arrive concurrently, so the scratch is per call.
+                double[] scratch = ArrayPool<double>.Shared.Rent(2 * blurred.Length);
+                try
                 {
-                    double blurredAlpha = blurred[i + alphaIndex];
-                    for (int c = 0; c < alphaIndex; c++)
+                    Span<double> straight = scratch.AsSpan(0, blurred.Length);
+                    Span<double> sharpenedStraight = scratch.AsSpan(blurred.Length, blurred.Length);
+                    RasterFilters.DecodeStraightRow(this, y, straight);
+                    for (int i = 0; i < straight.Length; i += channels)
                     {
-                        // Straight color against the straight (un-premultiplied) blur, so an alpha edge over a flat
-                        // color is not mistaken for a color edge.
-                        double value = straight[i + c];
-                        double difference = blurredAlpha > 0 ? value - (blurred[i + c] * 255.0 / blurredAlpha) : 0.0;
-                        sharpenedStraight[i + c] = Math.Abs(difference) >= threshold ? value + (amount * difference) : value;
+                        double blurredAlpha = blurred[i + alphaIndex];
+                        for (int c = 0; c < alphaIndex; c++)
+                        {
+                            // Straight color against the straight (un-premultiplied) blur, so an alpha edge over a flat
+                            // color is not mistaken for a color edge.
+                            double value = straight[i + c];
+                            double difference = blurredAlpha > 0 ? value - (blurred[i + c] * 255.0 / blurredAlpha) : 0.0;
+                            sharpenedStraight[i + c] = Math.Abs(difference) >= threshold ? value + (amount * difference) : value;
+                        }
+
+                        sharpenedStraight[i + alphaIndex] = straight[i + alphaIndex]; // alpha is kept
                     }
 
-                    sharpenedStraight[i + alphaIndex] = straight[i + alphaIndex]; // alpha is kept
+                    // A transparent pixel stays transparent black.
+                    RasterFilters.EncodeStraightRow(sharpenedStraight, Format, result.GetRowSpan(y), Width);
                 }
-
-                // A transparent pixel stays transparent black.
-                RasterFilters.EncodeStraightRow(sharpenedStraight, Format, result.GetRowSpan(y), Width);
+                finally
+                {
+                    ArrayPool<double>.Shared.Return(scratch);
+                }
             });
 
             return result;
         }
 
-        float[] original = new float[Width * channels];
-        double[] sharpened = new double[Width * channels];
         RasterFilters.Separable(this, RasterFilters.GaussianKernel(sigma), (y, blurred) =>
         {
-            RasterFilters.DecodeRow(this, y, original);
-            for (int i = 0; i < original.Length; i++)
+            // Rows arrive concurrently, so the scratch is per call.
+            float[] originalBuffer = ArrayPool<float>.Shared.Rent(blurred.Length);
+            double[]? sharpenedBuffer = null;
+            try
             {
-                double value = original[i];
-                double difference = value - blurred[i];
-                sharpened[i] = Math.Abs(difference) >= threshold ? value + (amount * difference) : value;
-            }
+                sharpenedBuffer = ArrayPool<double>.Shared.Rent(blurred.Length);
+                Span<float> original = originalBuffer.AsSpan(0, blurred.Length);
+                Span<double> sharpened = sharpenedBuffer.AsSpan(0, blurred.Length);
+                RasterFilters.DecodeRow(this, y, original);
+                for (int i = 0; i < original.Length; i++)
+                {
+                    double value = original[i];
+                    double difference = value - blurred[i];
+                    sharpened[i] = Math.Abs(difference) >= threshold ? value + (amount * difference) : value;
+                }
 
-            RasterFilters.EncodeRow(sharpened, Format, result.GetRowSpan(y), Width);
+                RasterFilters.EncodeRow(sharpened, Format, result.GetRowSpan(y), Width);
+            }
+            finally
+            {
+                ArrayPool<float>.Shared.Return(originalBuffer);
+                if (sharpenedBuffer is not null)
+                {
+                    ArrayPool<double>.Shared.Return(sharpenedBuffer);
+                }
+            }
         });
 
         return result;
