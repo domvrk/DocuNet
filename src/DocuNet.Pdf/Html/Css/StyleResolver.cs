@@ -118,19 +118,26 @@ internal sealed class StyleResolver
     };
 
     private readonly CssStyleSheet _author = new();
-    private readonly HtmlToPdfOptions _options;
+
+    /// <summary>
+    /// The initial values, with the options' font, size, color and line height as they were on construction. The options
+    /// are mutable (an <see cref="HtmlToPdfOptions.ImageResolver"/> can change them midway), so they are not read again:
+    /// all styles of one resolver use the same defaults.
+    /// </summary>
     private readonly ComputedStyle _initial;
+
     private readonly List<CssRule> _matches = [];
     private readonly List<Entry> _entries = [];
     private readonly HashSet<string> _applied = new(StringComparer.Ordinal);
     private readonly Dictionary<IReadOnlyList<CssDeclaration>, CssRule> _ruleBlocks = new(ReferenceEqualityComparer.Instance);
     private readonly HtmlConversionBudget _budget;
+    private readonly RuleMatcher _userAgentMatcher = new(UserAgentSheet.Value);
+    private readonly RuleMatcher _authorMatcher;
     private double _rootFontSize;
 
     /// <exception cref="HtmlToPdfException">The style sheets exceed <see cref="HtmlToPdfOptions.MaxCssWork"/>.</exception>
     public StyleResolver(HtmlDocument document, HtmlToPdfOptions options, HtmlConversionBudget? budget = null)
     {
-        _options = options;
         _budget = budget ?? new HtmlConversionBudget(options);
         int order = 0;
         foreach (string css in document.StyleSheets)
@@ -138,8 +145,9 @@ internal sealed class StyleResolver
             CssParser.ParseStyleSheet(css, _author, ref order, _budget);
         }
 
-        _rootFontSize = options.DefaultFontSize;
+        _authorMatcher = new RuleMatcher(_author);
         _initial = CreateInitial(options);
+        _rootFontSize = _initial.FontSize;
         RootParent = _initial.Clone();
         RootParent.Display = DisplayKind.Block;
     }
@@ -210,10 +218,10 @@ internal sealed class StyleResolver
     {
         _entries.Clear();
         _matches.Clear();
-        UserAgentSheet.Value.CollectMatches(element, _matches, _budget);
+        _userAgentMatcher.CollectMatches(element, _matches, _budget);
         AddRuleEntries(TierUserAgent, TierUserAgent);
         _matches.Clear();
-        _author.CollectMatches(element, _matches, _budget);
+        _authorMatcher.CollectMatches(element, _matches, _budget);
         AddRuleEntries(TierAuthor, TierAuthorImportant);
 
         AddEntries(PresentationalHints.Collect(element), TierHints, TierHints, specificity: 0, order: 0);
@@ -510,7 +518,7 @@ internal sealed class StyleResolver
 
     private bool ApplyFontSize(ComputedStyle style, ComputedStyle parent, string value)
     {
-        double medium = _options.DefaultFontSize;
+        double medium = _initial.FontSize;
         double? size = value switch
         {
             "xx-small" => medium * 3 / 5,
@@ -564,7 +572,7 @@ internal sealed class StyleResolver
     {
         if (value == Normal)
         {
-            style.LineHeightMultiplier = _options.DefaultLineHeight;
+            style.LineHeightMultiplier = _initial.LineHeightMultiplier;
             return true;
         }
 
