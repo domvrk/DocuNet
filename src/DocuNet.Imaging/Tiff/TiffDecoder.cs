@@ -300,19 +300,7 @@ internal sealed class TiffDecoder : ICoordinatedDisposable
     private List<DocumentPage> ReadPages(DecodeOptions options, CancellationToken cancellationToken)
     {
         List<long> ifdOffsets = ReadIfdChain(ReadFirstIfdOffset(), cancellationToken);
-
-        int start = options.StartPage ?? 0;
-        if (start < 0 || options.PageCount < 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(options), "StartPage and PageCount must not be negative.");
-        }
-
-        if (start >= ifdOffsets.Count)
-        {
-            throw new ArgumentOutOfRangeException(nameof(options), $"StartPage {start} is beyond the last page ({ifdOffsets.Count} pages).");
-        }
-
-        int count = Math.Min(options.PageCount ?? int.MaxValue, ifdOffsets.Count - start);
+        (int start, int count) = ImageIO.ResolvePageRange(options, ifdOffsets.Count);
 
         var pages = new List<DocumentPage>(count);
         for (int i = start; i < start + count; i++)
@@ -839,22 +827,7 @@ internal sealed class TiffDecoder : ICoordinatedDisposable
         for (int rowStart = 0; rowStart < strip.Length; rowStart += rowBytes)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            Span<byte> row = strip.Slice(rowStart, rowBytes);
-            if (page.BitsPerSample == 8)
-            {
-                for (int i = stride; i < row.Length; i++)
-                {
-                    row[i] += row[i - stride];
-                }
-            }
-            else
-            {
-                for (int i = stride * 2; i + 1 < row.Length; i += 2)
-                {
-                    int value = BinaryPrimitives.ReadUInt16BigEndian(row[i..]) + BinaryPrimitives.ReadUInt16BigEndian(row[(i - (stride * 2))..]);
-                    BinaryPrimitives.WriteUInt16BigEndian(row[i..], (ushort)value);
-                }
-            }
+            ImageIO.UndoHorizontalDifferencing(strip.Slice(rowStart, rowBytes), stride, page.BitsPerSample);
         }
     }
 

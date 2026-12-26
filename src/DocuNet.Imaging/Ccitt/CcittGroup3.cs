@@ -73,7 +73,7 @@ public static class CcittGroup3
         ReadOnlySpan<byte> input, Span<byte> output, int width, int rows, CcittGroup3Options? options, CcittCoding.LineBuffers? scratch,
         CancellationToken cancellationToken = default)
     {
-        int rowBytes = CcittCoding.CheckDecodeArguments(output.Length, width, rows, nameof(output));
+        int rowBytes = CcittCoding.CheckBufferArguments(output.Length, width, rows, nameof(output));
         options ??= CcittGroup3Options.Default;
         CheckMode(options.Mode);
         if (rows == 0)
@@ -255,16 +255,7 @@ public static class CcittGroup3
     public static RasterImage DecodeImage(
         ReadOnlySpan<byte> input, int width, int height, CcittGroup3Options? options = null, ImageDecodeLimits? limits = null)
     {
-        limits ??= ImageDecodeLimits.Default;
-        if (input.Length > limits.MaxInputBytes)
-        {
-            throw ImageCodecException.LimitExceeded($"{Fmt}: the {input.Length} byte stream exceeds the {limits.MaxInputBytes} byte input limit");
-        }
-
-        ImageIO.CheckDimensions(width, height, limits, Fmt);
-        int pixelBytes = ImageIO.CheckPixelBuffer(width, height, PixelFormat.Mono1, limits, Fmt);
-        ImageIO.CheckBuffer(CcittCoding.ScratchBytes(width), limits, Fmt, "change-position buffers");
-        byte[] pixels = new byte[pixelBytes];
+        byte[] pixels = CcittCoding.AllocateDecodeImageBuffer(input.Length, width, height, limits, Fmt);
         Decode(input, pixels, width, height, (options ?? CcittGroup3Options.Default) with { BlackIs1 = false });
         return new RasterImage(width, height, PixelFormat.Mono1, pixels);
     }
@@ -291,7 +282,7 @@ public static class CcittGroup3
     /// <summary><see cref="Encode(ReadOnlySpan{byte}, int, int, CcittGroup3Options?)"/>, checking for cancellation before every row.</summary>
     internal static byte[] EncodeRows(ReadOnlySpan<byte> input, int width, int rows, CcittGroup3Options? options, CancellationToken cancellationToken)
     {
-        int stride = CcittCoding.CheckEncodeArguments(input.Length, width, rows, nameof(input));
+        int stride = CcittCoding.CheckBufferArguments(input.Length, width, rows, nameof(input));
         options ??= CcittGroup3Options.Default;
         CheckMode(options.Mode);
         bool modifiedHuffman = options.Mode == CcittGroup3Mode.ModifiedHuffman;

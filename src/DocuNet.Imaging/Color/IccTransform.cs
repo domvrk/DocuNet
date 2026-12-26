@@ -470,7 +470,7 @@ internal sealed class IccTransform
             return 1;
         }
 
-        return linear <= 0.0031308 ? 12.92 * linear : (1.055 * Math.Pow(linear, 1 / 2.4)) - 0.055;
+        return ColorSpaceConverter.LinearToSrgb(linear);
     }
 
     private static byte[] BuildEncodeLut()
@@ -496,7 +496,7 @@ internal static class Matrix3
         0.0389, -0.0685, 1.0296,
     ];
 
-    private static readonly double[] BradfordConeInverse = Invert(BradfordCone)!;
+    private static readonly double[] BradfordConeInverse = ColorSpaceConverter.Invert3x3(BradfordCone)!;
 
     /// <summary>The Bradford chromatic adaptation matrix mapping XYZ under <paramref name="source"/> white to <paramref name="target"/> white.</summary>
     public static double[] Bradford(IccXyz source, IccXyz target)
@@ -527,27 +527,6 @@ internal static class Matrix3
         (m[3] * x) + (m[4] * y) + (m[5] * z),
         (m[6] * x) + (m[7] * y) + (m[8] * z),
     ];
-
-    /// <summary>The inverse matrix, or null when the matrix is singular.</summary>
-    public static double[]? Invert(double[] m)
-    {
-        double c00 = (m[4] * m[8]) - (m[5] * m[7]);
-        double c01 = (m[5] * m[6]) - (m[3] * m[8]);
-        double c02 = (m[3] * m[7]) - (m[4] * m[6]);
-        double det = (m[0] * c00) + (m[1] * c01) + (m[2] * c02);
-        if (Math.Abs(det) < 1e-12 || !double.IsFinite(det))
-        {
-            return null;
-        }
-
-        double inv = 1 / det;
-        return
-        [
-            c00 * inv, ((m[2] * m[7]) - (m[1] * m[8])) * inv, ((m[1] * m[5]) - (m[2] * m[4])) * inv,
-            c01 * inv, ((m[0] * m[8]) - (m[2] * m[6])) * inv, ((m[2] * m[3]) - (m[0] * m[5])) * inv,
-            c02 * inv, ((m[1] * m[6]) - (m[0] * m[7])) * inv, ((m[0] * m[4]) - (m[1] * m[3])) * inv,
-        ];
-    }
 
     public static bool IsFinite(double[] m) => Array.TrueForAll(m, double.IsFinite);
 }

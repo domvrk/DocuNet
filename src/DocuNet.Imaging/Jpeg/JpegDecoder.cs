@@ -628,21 +628,14 @@ internal sealed partial class JpegDecoder
             return ReadProgressiveScan(frame, segment, count, pos);
         }
 
-        var scan = new Component[count];
-        for (int i = 0; i < count; i++)
+        Component[] scan = ReadScanComponents(frame, segment, count, (component, _, _, dcId, acId) =>
         {
-            byte id = segment[1 + (i * 2)];
-            byte tables = segment[2 + (i * 2)];
-            Component component = Array.Find(frame.Components, c => c.Id == id)
-                ?? throw new ImageCodecException($"JPEG: scan references unknown component {id}");
             if (component.Decoded)
             {
-                throw new ImageCodecException($"JPEG: component {id} is coded by more than one scan");
+                throw new ImageCodecException($"JPEG: component {component.Id} is coded by more than one scan");
             }
 
             component.Decoded = true;
-            int dcId = tables >> 4;
-            int acId = tables & 15;
             if (dcId > 3 || acId > 3)
             {
                 throw new ImageCodecException("JPEG: invalid Huffman table id in SOS");
@@ -655,9 +648,7 @@ internal sealed partial class JpegDecoder
             {
                 throw new ImageCodecException("JPEG: baseline (SOF0) frames may not use 16-bit quantization tables");
             }
-
-            scan[i] = component;
-        }
+        }, checkMcuLimit: false);
 
         int spectralStart = segment[1 + (count * 2)];
         int spectralEnd = segment[2 + (count * 2)];
@@ -672,6 +663,53 @@ internal sealed partial class JpegDecoder
         }
 
         return DecodeEntropyData(frame, () => new ScanDecoder(frame, scan, _restartInterval, _data, pos, _cancellationToken).Run());
+    }
+
+    /// <summary>Resolves the scan's components from the SOS segment, configures each via <paramref name="configure"/>, and optionally checks the MCU block limit.</summary>
+    private static Component[] ReadScanComponents(
+        Frame frame, ReadOnlySpan<byte> segment, int count, Action<Component, Component[], int, int, int> configure, bool checkMcuLimit = true)
+    {
+        var scan = new Component[count];
+        for (int i = 0; i < count; i++)
+        {
+            byte id = segment[1 + (i * 2)];
+            byte tables = segment[2 + (i * 2)];
+            Component component = Array.Find(frame.Components, c => c.Id == id)
+                ?? throw new ImageCodecException($"JPEG: scan references unknown component {id}");
+            configure(component, scan, i, tables >> 4, tables & 15);
+            scan[i] = component;
+        }
+
+        if (checkMcuLimit && count > 1 && Frame.BlocksPerMcu(scan) > 10)
+        {
+            throw new ImageCodecException("JPEG: an MCU may hold at most 10 blocks");
+        }
+
+        return scan;
+    }
+
+    /// <summary>Called before each MCU: checks for cancellation and expects a restart marker where one is due.</summary>
+    private static void HandleScanRestart(
+        ref JpegBitReader reader, Component[] scan, int restartInterval, int mcu, CancellationToken cancellationToken, int endOfBandRun = 0)
+    {
+        if (mcu % McusPerCancellationCheck == 0)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+
+        if (restartInterval > 0 && mcu > 0 && mcu % restartInterval == 0)
+        {
+            if (endOfBandRun > 0)
+            {
+                throw new ImageCodecException("JPEG: an end-of-band run continues past the end of its restart interval or scan");
+            }
+
+            reader.Restart(((mcu / restartInterval) - 1) % 8);
+            foreach (Component c in scan)
+            {
+                c.DcPredictor = 0;
+            }
+        }
     }
 
     private ushort[] QuantTableFor(Component component) =>
@@ -1147,22 +1185,8 @@ internal sealed partial class JpegDecoder
         private static int BlockOffset(Component c, int blockX, int blockY) => (blockY * 8 * c.PlaneWidth) + (blockX * 8);
 
         /// <summary>Called before each MCU: expects a restart marker where one is due (and checks for cancellation).</summary>
-        private void HandleRestart(ref JpegBitReader reader, int mcu)
-        {
-            if (mcu % McusPerCancellationCheck == 0)
-            {
-                _cancellationToken.ThrowIfCancellationRequested();
-            }
-
-            if (_restartInterval > 0 && mcu > 0 && mcu % _restartInterval == 0)
-            {
-                reader.Restart(((mcu / _restartInterval) - 1) % 8);
-                foreach (Component c in _scan)
-                {
-                    c.DcPredictor = 0;
-                }
-            }
-        }
+        private void HandleRestart(ref JpegBitReader reader, int mcu) =>
+            HandleScanRestart(ref reader, _scan, _restartInterval, mcu, _cancellationToken);
 
         private static void DecodeBlock(ref JpegBitReader reader, Component c, Span<int> block, Span<byte> output, int stride)
         {

@@ -78,17 +78,7 @@ internal sealed class TiffEncoder
 
     public static void Encode(Document document, Stream output, double dpi, TiffCompression compression)
     {
-        ArgumentNullException.ThrowIfNull(document);
-        ArgumentNullException.ThrowIfNull(output);
-        if (document.PageCount == 0)
-        {
-            throw new ArgumentException("TIFF: the document has no pages to encode", nameof(document));
-        }
-
-        if (!Enum.IsDefined(compression))
-        {
-            throw new ArgumentOutOfRangeException(nameof(compression), compression, "Unsupported TIFF compression.");
-        }
+        ValidateArguments(document, output, compression);
 
         var encoder = new TiffEncoder(output, compression);
         encoder.WriteHeader();
@@ -111,17 +101,7 @@ internal sealed class TiffEncoder
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
     public static async ValueTask EncodeAsync(Document document, Stream output, double dpi, TiffCompression compression, CancellationToken cancellationToken)
     {
-        ArgumentNullException.ThrowIfNull(document);
-        ArgumentNullException.ThrowIfNull(output);
-        if (document.PageCount == 0)
-        {
-            throw new ArgumentException("TIFF: the document has no pages to encode", nameof(document));
-        }
-
-        if (!Enum.IsDefined(compression))
-        {
-            throw new ArgumentOutOfRangeException(nameof(compression), compression, "Unsupported TIFF compression.");
-        }
+        ValidateArguments(document, output, compression);
 
         cancellationToken.ThrowIfCancellationRequested();
         var encoder = new TiffEncoder(output, compression);
@@ -139,6 +119,21 @@ internal sealed class TiffEncoder
         }
 
         await output.FlushAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static void ValidateArguments(Document document, Stream output, TiffCompression compression)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        ArgumentNullException.ThrowIfNull(output);
+        if (document.PageCount == 0)
+        {
+            throw new ArgumentException("TIFF: the document has no pages to encode", nameof(document));
+        }
+
+        if (!Enum.IsDefined(compression))
+        {
+            throw new ArgumentOutOfRangeException(nameof(compression), compression, "Unsupported TIFF compression.");
+        }
     }
 
     /// <summary>

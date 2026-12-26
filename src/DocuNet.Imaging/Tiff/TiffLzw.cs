@@ -1,3 +1,5 @@
+using DocuNet.Imaging.Internal;
+
 namespace DocuNet.Imaging.Tiff;
 
 /// <summary>TIFF LZW (TIFF 6.0 §13): 9-12 bit codes packed MSB first, 256 = clear table, 257 = end of information.</summary>
@@ -223,22 +225,9 @@ internal static class TiffLzw
     }
 
     /// <summary>The decoder's string table, allocated once and reused for every strip of a file.</summary>
-    internal sealed class Scratch
+    internal sealed class Scratch : LzwStringTable
     {
-        public Scratch()
-        {
-            for (int i = 0; i < 256; i++)
-            {
-                Suffix[i] = (byte)i;
-                First[i] = (byte)i;
-                Length[i] = 1;
-            }
-        }
-
-        public short[] Prefix { get; } = new short[TableSize];
-        public byte[] Suffix { get; } = new byte[TableSize];
-        public short[] Length { get; } = new short[TableSize];
-        public byte[] First { get; } = new byte[TableSize];
+        public Scratch() => Initialize(256);
     }
 
     /// <summary>The encoder's string table and output buffer, allocated once and reused for every strip of a file.</summary>

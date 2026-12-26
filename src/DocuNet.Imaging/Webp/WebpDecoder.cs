@@ -26,18 +26,7 @@ internal static class WebpDecoder
             return Document.FromRaster(AttachMetadata(image, file), DocumentFormat.WebP);
         }
 
-        int start = options.StartPage ?? 0;
-        if (start < 0 || options.PageCount < 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(options), "StartPage and PageCount must not be negative.");
-        }
-
-        if (start >= file.Frames.Count)
-        {
-            throw new ArgumentOutOfRangeException(nameof(options), $"StartPage {start} is beyond the last page ({file.Frames.Count} pages).");
-        }
-
-        int count = Math.Min(options.PageCount ?? int.MaxValue, file.Frames.Count - start);
+        (int start, int count) = ImageIO.ResolvePageRange(options, file.Frames.Count);
         // A loop count of 1 plays once: like a GIF without a looping extension, that has no animation metadata.
         AnimationMetadata? animation = file.LoopCount == 1 ? null : new AnimationMetadata { RepeatCount = Math.Max(file.LoopCount - 1, 0) };
         List<DocumentPage> pages = count == 0 ? [] : DecodeFrames(data, file, start, count, limits, cancellationToken);
