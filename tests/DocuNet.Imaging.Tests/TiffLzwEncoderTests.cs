@@ -230,7 +230,7 @@ public sealed class TiffLzwEncoderTests
     }
 
     /// <summary>The straightforward encoder that <see cref="TiffLzw.Encode"/> replaced; its output is the expected one, bit for bit.</summary>
-    private static byte[] ReferenceEncode(byte[] data)
+    internal static byte[] ReferenceEncode(byte[] data)
     {
         var output = new List<byte>();
         var table = new Dictionary<int, int>();

@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Numerics;
 using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
 using DocuNet.Imaging.Ccitt;
@@ -27,6 +28,18 @@ internal sealed class TiffEncoder
 {
     private const int TargetStripBytes = 64 * 1024;
 
+    /// <summary>
+    /// The fewest strips (half a megabyte) to compress on several threads. Smaller images are quick on one, and loading the
+    /// threading code could slow down the first of them in a process.
+    /// </summary>
+    internal const int MinParallelStrips = 8;
+
+    /// <summary>
+    /// How much uncompressed data the threads may hold together. It limits the threads only when single rows are much
+    /// longer than <see cref="TargetStripBytes"/>.
+    /// </summary>
+    private const int MaxParallelBytes = 16 * 1024 * 1024;
+
     /// <summary>Size of the header; the first IFD starts right after it.</summary>
     private const uint HeaderSize = 8;
 
@@ -47,8 +60,11 @@ internal sealed class TiffEncoder
     private readonly List<ReadOnlyMemory<byte>> _pending = [];
     private readonly MemoryStream _small = new();
 
-    /// <summary>The LZW string table and output buffer, created by the first LZW strip and reused by all later ones.</summary>
-    private TiffLzw.EncodeScratch? _lzwScratch;
+    /// <summary>
+    /// The LZW string table and output buffer of each worker of <see cref="ParallelItems"/>, created by its first LZW strip
+    /// and reused by its later ones, on every page. They are mutable, so workers must not share them.
+    /// </summary>
+    private readonly TiffLzw.EncodeScratch?[] _lzwScratches = new TiffLzw.EncodeScratch?[Environment.ProcessorCount];
 
     /// <summary>Bytes written so far: the current offset relative to the start of the TIFF file.</summary>
     private long _position;
@@ -232,18 +248,20 @@ internal sealed class TiffEncoder
         int stripCount = (image.Height + rowsPerStrip - 1) / rowsPerStrip;
         uint[] stripByteCounts = new uint[stripCount];
 
-        for (int s = 0; s < stripCount; s++)
+        byte[][] packedStrips = new byte[stripCount][];
+        ParallelItems.ForEach(stripCount, MaxWorkers(stripCount, rowsPerStrip * stride), (s, worker) =>
         {
             cancellationToken.ThrowIfCancellationRequested();
             int firstRow = s * rowsPerStrip;
             int rows = Math.Min(rowsPerStrip, image.Height - firstRow);
             ReadOnlySpan<byte> raw = image.ReadOnlyData.Slice(firstRow * stride, rows * stride);
             byte[] packed = usePredictor
-                ? CompressDifferenced(raw, stride, samples, cancellationToken)
-                : Compress(raw, stride, cancellationToken);
+                ? CompressDifferenced(raw, stride, samples, worker, cancellationToken)
+                : Compress(raw, stride, worker, cancellationToken);
             stripByteCounts[s] = (uint)packed.Length;
-            strips.Add(packed);
-        }
+            packedStrips[s] = packed;
+        });
+        strips.AddRange(packedStrips);
 
         List<IfdEntry> entries = CommonEntries(image, samples, bits, photometric, rowsPerStrip, new uint[stripCount], stripByteCounts, pageIndex, pageCount);
         if (usePredictor)
@@ -432,8 +450,23 @@ internal sealed class TiffEncoder
         WriteUInt32(nextIfd);
     }
 
+    /// <summary>The most threads to compress strips on: only Deflate and LZW use more than one, as the others are fast.</summary>
+    internal static int MaxWorkers(TiffCompression compression, int stripCount, int stripBytes)
+    {
+        if (compression is not (TiffCompression.Lzw or TiffCompression.Deflate) || stripCount < MinParallelStrips)
+        {
+            return 1;
+        }
+
+        // ArrayPool<byte>.Shared rounds rentals up to power-of-two buckets (min 16 bytes), so budget the actual rented size.
+        long rentedBytes = BitOperations.RoundUpToPowerOf2((uint)Math.Max(16, stripBytes));
+        return (int)Math.Max(1, MaxParallelBytes / rentedBytes);
+    }
+
+    private int MaxWorkers(int stripCount, int stripBytes) => MaxWorkers(_compression, stripCount, stripBytes);
+
     /// <summary>Applies the horizontal predictor to a pooled copy of <paramref name="raw"/> and compresses that.</summary>
-    private byte[] CompressDifferenced(ReadOnlySpan<byte> raw, int stride, int samples, CancellationToken cancellationToken)
+    private byte[] CompressDifferenced(ReadOnlySpan<byte> raw, int stride, int samples, int worker, CancellationToken cancellationToken)
     {
         byte[] rented = ArrayPool<byte>.Shared.Rent(raw.Length);
         try
@@ -441,7 +474,7 @@ internal sealed class TiffEncoder
             Span<byte> differenced = rented.AsSpan(0, raw.Length); // the rented array may be longer
             raw.CopyTo(differenced);
             ApplyHorizontalDifferencing(differenced, stride, samples);
-            return Compress(differenced, stride, cancellationToken);
+            return Compress(differenced, stride, worker, cancellationToken);
         }
         finally
         {
@@ -450,13 +483,13 @@ internal sealed class TiffEncoder
     }
 
     /// <summary>Compresses one strip. The result is always a new array: it is queued until the page is written.</summary>
-    private byte[] Compress(ReadOnlySpan<byte> raw, int stride, CancellationToken cancellationToken)
+    private byte[] Compress(ReadOnlySpan<byte> raw, int stride, int worker, CancellationToken cancellationToken)
     {
         switch (_compression)
         {
             case TiffCompression.Lzw:
-                _lzwScratch ??= new TiffLzw.EncodeScratch();
-                return TiffLzw.Encode(raw, _lzwScratch);
+                _lzwScratches[worker] ??= new TiffLzw.EncodeScratch();
+                return TiffLzw.Encode(raw, _lzwScratches[worker]!);
             case TiffCompression.Deflate:
                 return ImageIO.ZlibCompress(raw, cancellationToken);
             case TiffCompression.PackBits:
