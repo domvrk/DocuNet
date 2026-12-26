@@ -711,11 +711,25 @@ public sealed class PdfRendererTests
         Assert.Equal(0, Count(raster, c => !IsWhite(c), region: (65, 0, 80, 100)));
         AssertNear(new RgbaColor(255, 0, 0), At(raster, 90, 90)); // after Q the clip is gone
 
-        // Per ISO 32000-1 §9.3.6, a clipping text object with no glyph outlines (spaces or no strings) preserves the clip.
-        RasterImage spacesOnly = RenderContent("BT 7 Tr /F1 12 Tf ( ) Tj ET 1 0 0 rg 0 0 100 100 re f", StandardFonts);
-        Assert.Equal(100 * 100, Count(spacesOnly, IsRed));
+        // A clipping text object with no text-showing operators leaves the clip unchanged.
+        // Showing spaces, an empty string, or zero-size text clips everything away (§9.3.6).
         RasterImage unshown = RenderContent("BT 7 Tr ET 1 0 0 rg 0 0 100 100 re f", StandardFonts);
         Assert.Equal(100 * 100, Count(unshown, IsRed));
+        RasterImage spacesOnly = RenderContent("BT 7 Tr /F1 12 Tf ( ) Tj ET 1 0 0 rg 0 0 100 100 re f", StandardFonts);
+        Assert.Equal(0, Count(spacesOnly, IsRed));
+    }
+
+    [Theory]
+    [InlineData("BT 7 Tr /F1 12 Tf ( ) Tj ET")]
+    [InlineData("BT 7 Tr /F1 12 Tf () Tj ET")]
+    [InlineData("BT 7 Tr /F1 0 Tf (H) Tj ET")]
+    [InlineData("BT 4 Tr /F1 12 Tf [] TJ ET")]
+    [InlineData("BT 7 Tr /F1 12 Tf ( ) ' ET")]
+    [InlineData("BT 7 Tr /F1 12 Tf 0 0 () \" ET")]
+    public void Clipping_Text_Showing_No_Visible_Glyphs_Clips_Subsequent_Drawing(string textObject)
+    {
+        RasterImage raster = RenderContent($"{textObject} 1 0 0 rg 0 0 100 100 re f", StandardFonts);
+        Assert.Equal(0, Count(raster, IsRed));
     }
 
     [Theory]

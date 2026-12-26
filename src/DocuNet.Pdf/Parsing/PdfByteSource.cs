@@ -141,6 +141,7 @@ internal sealed class PdfByteSource
 
         long remaining = Math.Max(0, Length - offset);
         int size = (int)Math.Min(initialWindow, remaining);
+        long rejectedDeclaredStreamEnd = -1;
         while (true)
         {
             byte[] window = new byte[size];
@@ -148,7 +149,11 @@ internal sealed class PdfByteSource
             bool truncated = size < remaining;
             try
             {
-                return parse(new PdfLexer(window, 0, truncated) { ScanBudget = budget });
+                return parse(new PdfLexer(window, 0, truncated)
+                {
+                    ScanBudget = budget,
+                    RejectedDeclaredStreamEnd = rejectedDeclaredStreamEnd,
+                });
             }
             catch (PdfWindowExhaustedException ex) when (truncated)
             {
@@ -170,7 +175,8 @@ internal sealed class PdfByteSource
                             throw new PdfParseException("Stream is missing its 'endstream' keyword", offset + ex.EndStreamSearchFrom);
                         }
 
-                        next = Math.Max((long)size * 2, needed - offset + EndStreamSlack);
+                        rejectedDeclaredStreamEnd = ex.DeclaredStreamEnd;
+                        next = Math.Max(size, needed - offset + EndStreamSlack);
                     }
                 }
                 else if (ex.EndStreamSearchFrom >= 0)
@@ -407,6 +413,14 @@ internal sealed class PdfStreamBackend : IDisposable
 
     /// <summary>True once disposed.</summary>
     public bool IsDisposed => _disposed;
+
+    /// <summary>Opens a seekable stream without the <see cref="Array.MaxLength"/> cap (for testing 64-bit offsets).</summary>
+    internal static PdfStreamBackend OpenUnboundedForTest(Stream input)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        long origin = input.Position;
+        return new PdfStreamBackend(input, origin, Math.Max(0, input.Length - origin), ownsStream: false);
+    }
 
     /// <summary>
     /// Opens <paramref name="input"/>: in place when seekable, otherwise by copying it (memory, then a temporary file).
