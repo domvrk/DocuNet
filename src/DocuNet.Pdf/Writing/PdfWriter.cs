@@ -44,6 +44,9 @@ public sealed class PdfWriter
     /// <summary>Largest offset a classic 10-digit cross-reference entry can hold.</summary>
     private const long MaxXrefOffset = 9_999_999_999;
 
+    /// <summary>How many bytes of small writes a writer made by <see cref="CreateBuffered"/> collects.</summary>
+    private const int OutputBufferSize = 64 * 1024;
+
     private static readonly byte[] BinaryComment = [(byte)'%', 0xE2, 0xE3, 0xCF, 0xD3, (byte)'\n'];
 
     private readonly Stream _output;
@@ -57,7 +60,8 @@ public sealed class PdfWriter
 
     /// <summary>
     /// True while output is queued in <see cref="_pending"/> instead of written: always for a writer made by
-    /// <see cref="CreateAsync"/>, and during the synchronous part of each asynchronous method.
+    /// <see cref="CreateAsync"/> or a deferring <see cref="CreateBuffered"/>, and during the synchronous part of each
+    /// asynchronous method.
     /// </summary>
     private bool _deferOutput;
 
@@ -73,7 +77,7 @@ public sealed class PdfWriter
     /// seekable stream, whose <see cref="Stream.Position"/> is used instead.
     /// </param>
     public PdfWriter(Stream output, string version = "1.4", long initialOffset = 0)
-        : this(output, version, initialOffset, deferOutput: false)
+        : this(output, version, initialOffset, deferOutput: false, bufferOutput: false)
     {
     }
 
@@ -93,16 +97,25 @@ public sealed class PdfWriter
     public static async ValueTask<PdfWriter> CreateAsync(
         Stream output, string version = "1.4", long initialOffset = 0, CancellationToken cancellationToken = default)
     {
-        PdfWriter writer = CreateDeferred(output, version, initialOffset);
+        var writer = new PdfWriter(output, version, initialOffset, deferOutput: true, bufferOutput: false);
         await writer.WritePendingAsync(cancellationToken).ConfigureAwait(false);
         return writer;
     }
 
-    /// <summary>A writer that queues all output (its header included) until <see cref="WritePendingAsync"/> or <see cref="FlushAsync"/>.</summary>
-    internal static PdfWriter CreateDeferred(Stream output, string version = "1.4", long initialOffset = 0) =>
-        new(output, version, initialOffset, deferOutput: true);
+    /// <summary>
+    /// A writer for callers that write the whole document themselves: small writes are collected into blocks of about
+    /// 64 KB, larger ones go straight to <paramref name="output"/>, and <see cref="Finish"/>, <see cref="FinishAsync"/>
+    /// or <see cref="FlushAsync"/> writes the rest. A document given up part-way loses what is still collected.
+    /// </summary>
+    /// <param name="output">The destination; it is written forward only and is not disposed.</param>
+    /// <param name="version">The PDF version written in the header.</param>
+    /// <param name="deferOutput">
+    /// True to write asynchronously only: all output (the header included) is queued until the next asynchronous call.
+    /// </param>
+    internal static PdfWriter CreateBuffered(Stream output, string version = "1.4", bool deferOutput = false) =>
+        new(output, version, initialOffset: 0, deferOutput, bufferOutput: true);
 
-    private PdfWriter(Stream output, string version, long initialOffset, bool deferOutput)
+    private PdfWriter(Stream output, string version, long initialOffset, bool deferOutput, bool bufferOutput)
     {
         ArgumentNullException.ThrowIfNull(output);
         ArgumentException.ThrowIfNullOrWhiteSpace(version);
@@ -120,7 +133,9 @@ public sealed class PdfWriter
             }
         }
 
-        _output = output;
+        // The buffer is never disposed: that would close the caller's stream, or retry a write that failed. Writes to a
+        // plain MemoryStream are cheaper than allocating a buffer for them.
+        _output = bufferOutput && output.GetType() != typeof(MemoryStream) ? new BufferedStream(output, OutputBufferSize) : output;
         _deferOutput = deferOutput;
         Position = output.CanSeek ? output.Position : initialOffset;
         WriteRaw(Encoding.ASCII.GetBytes($"%PDF-{version}\n"));

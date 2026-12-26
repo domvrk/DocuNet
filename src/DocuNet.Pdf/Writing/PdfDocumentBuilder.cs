@@ -298,7 +298,10 @@ public sealed class PdfDocumentBuilder
     /// <summary>Adds pages laid out by the HTML renderer.</summary>
     internal void AddRenderedPages(IEnumerable<DrawnPage> pages) => _pages.AddRange(pages);
 
-    /// <summary>Writes the document to <paramref name="output"/> (which need not be seekable).</summary>
+    /// <summary>
+    /// Writes the document to <paramref name="output"/> (which need not be seekable). Small writes are collected into
+    /// blocks of about 64 KB; a save that fails leaves an incomplete PDF (or nothing yet) on the output.
+    /// </summary>
     /// <exception cref="InvalidOperationException">No pages were added.</exception>
     public void Save(Stream output)
     {
@@ -308,7 +311,7 @@ public sealed class PdfDocumentBuilder
             throw new InvalidOperationException("A PDF document needs at least one page.");
         }
 
-        var stream = new PageStream(new PdfWriter(output));
+        var stream = new PageStream(PdfWriter.CreateBuffered(output));
         foreach (IPageEntry page in _pages)
         {
             WritePage(stream, page);
@@ -321,11 +324,12 @@ public sealed class PdfDocumentBuilder
     /// Writes image pages straight to <paramref name="output"/> as they are produced, holding only the current page's
     /// encoded image: the forward-only counterpart of <see cref="AddImagePage"/> followed by <see cref="Save"/>, with
     /// identical output (same objects, image and ICC profile deduplication, and this builder's <c>/Info</c> metadata). Only
-    /// the keys and references of written images are kept to find repeated ones, not their data.
+    /// the keys and references of written images are kept to find repeated ones, not their data. Small writes are
+    /// collected into blocks of about 64 KB, so a failure part-way leaves an incomplete PDF (or nothing yet) on the output.
     /// </summary>
     /// <param name="output">The destination; it need not be seekable.</param>
-    /// <param name="pages">The pages, rendered in order: each is rendered, encoded and written (and its raster dropped)
-    /// before the next is rendered.</param>
+    /// <param name="pages">The pages, rendered in order: each is rendered, encoded and handed to the buffered
+    /// writer (and its raster dropped) before the next is rendered.</param>
     /// <param name="dpi">The resolution vector pages are rendered at.</param>
     /// <param name="options">How the images are compressed.</param>
     /// <returns>The number of pages written.</returns>
@@ -339,7 +343,7 @@ public sealed class PdfDocumentBuilder
             throw new InvalidOperationException("A PDF document needs at least one page.");
         }
 
-        var stream = new PageStream(new PdfWriter(output));
+        var stream = new PageStream(PdfWriter.CreateBuffered(output));
         for (int i = 0; i < pages.Count; i++)
         {
             WriteStreamedPage(stream, RenderImagePage(stream, pages[i], dpi, options));
@@ -352,8 +356,9 @@ public sealed class PdfDocumentBuilder
     /// <summary>
     /// Asynchronously writes the document to <paramref name="output"/> (which need not be seekable), with the same bytes
     /// as <see cref="Save"/> but only asynchronous writes and flushes, so async-only streams (ASP.NET Core response bodies
-    /// with <c>AllowSynchronousIO = false</c>, blob upload streams) work. Each page is written before the next is
-    /// serialized, and cancellation is checked between pages; a cancelled save leaves an incomplete PDF on the output.
+    /// with <c>AllowSynchronousIO = false</c>, blob upload streams) work. Small writes are collected into blocks of about
+    /// 64 KB. Cancellation is checked between pages; a cancelled or failed save leaves an incomplete
+    /// PDF (or nothing yet) on the output.
     /// </summary>
     /// <exception cref="InvalidOperationException">No pages were added.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
@@ -371,7 +376,7 @@ public sealed class PdfDocumentBuilder
     private async Task SaveCoreAsync(Stream output, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var stream = new PageStream(PdfWriter.CreateDeferred(output));
+        var stream = new PageStream(PdfWriter.CreateBuffered(output, deferOutput: true));
         await stream.Writer.WritePendingAsync(cancellationToken).ConfigureAwait(false);
         foreach (IPageEntry page in _pages)
         {
@@ -386,8 +391,8 @@ public sealed class PdfDocumentBuilder
 
     /// <summary>
     /// Asynchronous counterpart of <see cref="StreamImagePages"/>, with identical output: each page is rendered, encoded
-    /// and written with asynchronous writes only (its raster dropped) before the next is rendered, and cancellation is
-    /// checked between pages. The output is flushed asynchronously at the end.
+    /// and handed to the buffered writer (its raster dropped) before the next is rendered, the output is written
+    /// asynchronously only, and cancellation is checked between pages. The output is flushed asynchronously at the end.
     /// </summary>
     /// <returns>The number of pages written.</returns>
     /// <exception cref="InvalidOperationException">There are no pages (nothing has been written then).</exception>
@@ -409,7 +414,7 @@ public sealed class PdfDocumentBuilder
         Stream output, IReadOnlyList<DocumentPage> pages, double dpi, PdfImageEncodingOptions? options, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var stream = new PageStream(PdfWriter.CreateDeferred(output));
+        var stream = new PageStream(PdfWriter.CreateBuffered(output, deferOutput: true));
         await stream.Writer.WritePendingAsync(cancellationToken).ConfigureAwait(false);
         for (int i = 0; i < pages.Count; i++)
         {

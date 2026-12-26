@@ -160,10 +160,14 @@ public sealed class AsyncCodecTests
     {
         const int pageCount = 6;
         int rendered = 0;
+
+        // Noise, so each encoded page is larger than the PDF writer's 64 KB output buffer and reaches the output at once.
+        var noise = new RasterImage(200, 200, PixelFormat.Rgb24);
+        new Random(1).NextBytes(noise.Data);
         var pages = Enumerable.Range(0, pageCount).Select(i => DocumentPage.FromVector(72, 72, _ =>
         {
             Interlocked.Increment(ref rendered);
-            return Pattern(64, 64, PixelFormat.Rgb24);
+            return noise;
         }));
         using var document = new Document(pages, DocumentFormat.Unknown);
 

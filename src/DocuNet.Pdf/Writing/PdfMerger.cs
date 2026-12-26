@@ -101,7 +101,8 @@ public sealed record PdfMergeOptions
 /// (<c>1.0</c> to <c>1.7</c>, <c>2.0</c>) are carried over. Encrypted inputs (any trailer <c>/Encrypt</c> entry) are
 /// rejected when opened. The first input is opened and validated before anything is written, so a rejected first input
 /// leaves the output empty. When merging fails part-way (including an invalid stream found later in a lazily enumerated sequence), the
-/// output holds an incomplete PDF.
+/// output holds an incomplete PDF: small writes are collected into blocks of about 64 KB, so what was copied last may be
+/// missing, and the output may still be empty.
 /// </para>
 /// </remarks>
 public static class PdfMerger
@@ -332,7 +333,7 @@ public static class PdfMerger
                 // input, or a merge of only page-less inputs, writes nothing at all (not even the %PDF- header).
                 if (writer is null)
                 {
-                    writer = await io.CreateWriterAsync(output, headerVersion).ConfigureAwait(false);
+                    writer = io.CreateWriter(output, headerVersion);
                     pagesRoot = writer.Allocate();
                 }
 
@@ -417,9 +418,7 @@ public static class PdfMerger
     /// </summary>
     private sealed class MergeOutput(bool useAsync, CancellationToken cancellationToken)
     {
-        public ValueTask<PdfWriter> CreateWriterAsync(Stream output, string version) => useAsync
-            ? PdfWriter.CreateAsync(output, version, cancellationToken: cancellationToken)
-            : ValueTask.FromResult(new PdfWriter(output, version));
+        public PdfWriter CreateWriter(Stream output, string version) => PdfWriter.CreateBuffered(output, version, deferOutput: useAsync);
 
         public ValueTask<PdfDocument> OpenAsync(Stream input, PdfMergeOptions options) => useAsync
             ? new ValueTask<PdfDocument>(PdfDocument.OpenStreamingAsync(input, options.OpenOptions, options.MaxInputBytes, cancellationToken))
