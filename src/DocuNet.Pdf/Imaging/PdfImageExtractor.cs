@@ -346,7 +346,7 @@ public static class PdfImageExtractor
         }
 
         byte[] matte = new byte[parentSpace.Model == ColorModel.Gray ? 1 : 3];
-        WritePixel(matte, 0, parentSpace.Model, pixel);
+        WritePixel(matte, parentSpace.Model, pixel);
         return matte;
     }
 
@@ -569,7 +569,8 @@ public static class PdfImageExtractor
 
         return colorSpace.Model == ColorModel.Cmyk
             ? DecodeCmyk(image, samples, layout, colorSpace, limits, mask, alpha, warnings, out matteHandledInParentSpace)
-            : DecodeDirect(image, samples, layout, colorSpace, limits, warnings.CancellationToken);
+            : DecodeDirect(
+                image, samples, layout, colorSpace, limits, warnings.CancellationToken, samplesArePrivate: document.AllocatesDecodedData(image.Filters));
     }
 
     /// <summary>Converts CMYK samples to RGB, undoing the soft mask's <c>/Matte</c> (if any) in CMYK space.</summary>
@@ -610,7 +611,8 @@ public static class PdfImageExtractor
             }
         }
 
-        return DecodeDirect(image, samples, layout, colorSpace, limits, warnings.CancellationToken, cmykMatte, cmykAlpha);
+        return DecodeDirect(
+            image, samples, layout, colorSpace, limits, warnings.CancellationToken, cmykMatte: cmykMatte, cmykAlpha: cmykAlpha);
     }
 
     /// <summary>
@@ -801,6 +803,11 @@ public static class PdfImageExtractor
         return matte;
     }
 
+    /// <summary>Converts gray, RGB or CMYK samples to Gray8 or Rgb24 pixels.</summary>
+    /// <remarks>
+    /// With <paramref name="samplesArePrivate"/> (nothing else refers to <paramref name="samples"/>), samples that already
+    /// are the pixels become the image's buffer without a copy.
+    /// </remarks>
     private static RasterImage DecodeDirect(
         PdfImageXObject image,
         byte[] samples,
@@ -808,6 +815,7 @@ public static class PdfImageExtractor
         ColorSpaceInfo colorSpace,
         ImageDecodeLimits limits,
         CancellationToken cancellationToken,
+        bool samplesArePrivate = false,
         byte[]? cmykMatte = null,
         RasterImage? cmykAlpha = null)
     {
@@ -816,30 +824,42 @@ public static class PdfImageExtractor
 
         PixelFormat format = colorSpace.Model == ColorModel.Gray ? PixelFormat.Gray8 : PixelFormat.Rgb24;
         int outputBytes = CheckPixelBuffer(layout.Width, layout.Height, format, limits, image.Name);
-        byte[] output = new byte[outputBytes];
-        Span<byte> pixel = stackalloc byte[4];
+        var converter = new PdfSampleConverter(layout.BitsPerComponent, luts, (long)layout.Width * layout.Height * layout.Components);
+        bool isCmyk = colorSpace.Model == ColorModel.Cmyk;
+        if (samplesArePrivate && !isCmyk && converter.IsIdentityMapping && samples.Length == outputBytes)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return new RasterImage(layout.Width, layout.Height, format, samples);
+        }
 
-        int o = 0;
+        // An unpacked CMYK row takes 4 bytes per pixel: more than the pixels of a one-row image, or its packed samples.
+        int cmykRowBytes = isCmyk ? CheckBuffer((long)layout.Width * layout.Components, limits, image.Name, "CMYK row buffer") : 0;
+        byte[] output = new byte[outputBytes];
+        int outputStride = format.CalculateStride(layout.Width);
+        byte[] cmykRow = new byte[cmykRowBytes];
         for (int y = 0; y < layout.Height; y++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             ReadOnlySpan<byte> row = samples.AsSpan(y * layout.RowBytes, layout.RowBytes);
-            ReadOnlySpan<byte> alphaRow = cmykAlpha is not null ? cmykAlpha.GetReadOnlyRowSpan(y) : default;
-            for (int x = 0; x < layout.Width; x++)
+            Span<byte> outputRow = output.AsSpan(y * outputStride, outputStride);
+            if (!isCmyk)
             {
-                for (int c = 0; c < layout.Components; c++)
-                {
-                    pixel[c] = luts[c][ReadSample(row, (x * layout.Components) + c, layout.BitsPerComponent)];
-                }
-
-                // Undo CMYK /Matte premixing in CMYK space before the nonlinear CMYK -> RGB conversion (§11.6.5.3).
-                if (cmykMatte is not null)
-                {
-                    Unpremultiply(pixel[..4], cmykMatte, alphaRow[x]);
-                }
-
-                o = WritePixel(output, o, colorSpace.Model, pixel);
+                converter.MapRow(row, outputRow);
+                continue;
             }
+
+            converter.MapRow(row, cmykRow);
+            if (cmykMatte is not null)
+            {
+                // Undo CMYK /Matte premixing in CMYK space before the nonlinear CMYK -> RGB conversion (§11.6.5.3).
+                ReadOnlySpan<byte> alphaRow = cmykAlpha!.GetReadOnlyRowSpan(y);
+                for (int x = 0; x < layout.Width; x++)
+                {
+                    Unpremultiply(cmykRow.AsSpan(x * 4, 4), cmykMatte, alphaRow[x]);
+                }
+            }
+
+            PdfSampleConverter.CmykToRgb(cmykRow, outputRow);
         }
 
         return new RasterImage(layout.Width, layout.Height, format, output);
@@ -877,41 +897,56 @@ public static class PdfImageExtractor
 
         PixelFormat format = colorSpace.Base.Model == ColorModel.Gray ? PixelFormat.Gray8 : PixelFormat.Rgb24;
         byte[] output = new byte[CheckPixelBuffer(layout.Width, layout.Height, format, limits, image.Name)];
+        int outputStride = format.CalculateStride(layout.Width);
 
-        int o = 0;
+        // The output of every possible sample: a gray level, or an index into the RGB colors.
+        byte[] levels = new byte[maxSample + 1];
+        uint[] colors = new uint[256];
+        Span<byte> color = stackalloc byte[3];
+        for (int s = 0; s <= maxSample; s++)
+        {
+            WritePixel(color, colorSpace.Base.Model, palette.AsSpan(indexOf[s] * baseComponents, baseComponents));
+            levels[s] = format == PixelFormat.Gray8 ? color[0] : (byte)s;
+            colors[s] = (uint)(color[0] | (color[1] << 8) | (color[2] << 16));
+        }
+
+        var converter = new PdfSampleConverter(bpc, [levels], (long)layout.Width * layout.Height);
+
+        // One byte per pixel, so always smaller than the RGB output checked above.
+        byte[] indexRow = format == PixelFormat.Gray8 ? [] : new byte[layout.Width];
         for (int y = 0; y < layout.Height; y++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             ReadOnlySpan<byte> row = samples.AsSpan(y * layout.RowBytes, layout.RowBytes);
-            for (int x = 0; x < layout.Width; x++)
+            Span<byte> outputRow = output.AsSpan(y * outputStride, outputStride);
+            if (format == PixelFormat.Gray8)
             {
-                int index = indexOf[ReadSample(row, x, bpc)];
-                o = WritePixel(output, o, colorSpace.Base.Model, palette.AsSpan(index * baseComponents, baseComponents));
+                converter.MapRow(row, outputRow);
+            }
+            else
+            {
+                converter.MapRow(row, indexRow);
+                PdfSampleConverter.PaletteToRgb(indexRow, colors, outputRow);
             }
         }
 
         return new RasterImage(layout.Width, layout.Height, format, output);
     }
 
-    /// <summary>Writes one pixel of <paramref name="model"/> components as Gray8 or Rgb24 and returns the next offset.</summary>
-    private static int WritePixel(byte[] output, int offset, ColorModel model, ReadOnlySpan<byte> pixel)
+    /// <summary>Writes one pixel of <paramref name="model"/> components as Gray8 or Rgb24.</summary>
+    private static void WritePixel(Span<byte> output, ColorModel model, ReadOnlySpan<byte> pixel)
     {
         switch (model)
         {
             case ColorModel.Gray:
-                output[offset] = pixel[0];
-                return offset + 1;
+                output[0] = pixel[0];
+                break;
             case ColorModel.Rgb:
-                output[offset] = pixel[0];
-                output[offset + 1] = pixel[1];
-                output[offset + 2] = pixel[2];
-                return offset + 3;
-            default: // CMYK: a simple, device-independent conversion
-                int k = 255 - pixel[3];
-                output[offset] = (byte)(((255 - pixel[0]) * k + 127) / 255);
-                output[offset + 1] = (byte)(((255 - pixel[1]) * k + 127) / 255);
-                output[offset + 2] = (byte)(((255 - pixel[2]) * k + 127) / 255);
-                return offset + 3;
+                pixel[..3].CopyTo(output);
+                break;
+            default:
+                PdfSampleConverter.CmykToRgb(pixel[..4], output[..3]);
+                break;
         }
     }
 
@@ -951,21 +986,25 @@ public static class PdfImageExtractor
 
         // The soft mask may have its own resolution; sample it nearest-neighbour onto the image grid
         // (§11.6.5.3), at the pixel centres as for an explicit /Mask, so a mask of another size is not shifted.
+        // The column table takes 4 bytes per column, so never more than the RGBA pixels checked above.
+        int[] maskColumns = new int[color.Width];
+        for (int x = 0; x < maskColumns.Length; x++)
+        {
+            maskColumns[x] = NearestSample(x, gray.Width, color.Width);
+        }
+
         for (int y = 0; y < color.Height; y++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            int maskY = NearestSample(y, gray.Height, color.Height);
-            ReadOnlySpan<byte> maskRow = gray.GetReadOnlyRowSpan(maskY);
-            int rowOffset = y * rgba.Stride;
-            for (int x = 0; x < color.Width; x++)
+            ReadOnlySpan<byte> maskRow = gray.GetReadOnlyRowSpan(NearestSample(y, gray.Height, color.Height));
+            Span<byte> row = pixels.Slice(y * rgba.Stride, rgba.Stride);
+            for (int x = 0; x < maskColumns.Length; x++)
             {
-                int maskX = NearestSample(x, gray.Width, color.Width);
-                int a = maskRow[maskX];
-                int p = rowOffset + (x * 4);
-                pixels[p + 3] = (byte)a;
+                byte a = maskRow[maskColumns[x]];
+                row[(x * 4) + 3] = a;
                 if (matte is not null)
                 {
-                    Unpremultiply(pixels.Slice(p, 3), matte, a);
+                    Unpremultiply(row.Slice(x * 4, 3), matte, a);
                 }
             }
         }
@@ -1043,13 +1082,6 @@ public static class PdfImageExtractor
             samples[c] = (byte)Math.Clamp(value, 0, 255);
         }
     }
-
-    private static int ReadSample(ReadOnlySpan<byte> row, int index, int bpc) => bpc switch
-    {
-        8 => row[index],
-        16 => row[index * 2], // keep the high byte
-        _ => (row[(index * bpc) >> 3] >> (8 - bpc - ((index * bpc) & 7))) & ((1 << bpc) - 1),
-    };
 
     /// <summary>
     /// Builds one lookup table per component mapping each (8-bit-capped) sample to its 0..255 output through
@@ -1407,6 +1439,13 @@ public static class PdfImageExtractor
 
             return true;
         }
+
+        private static int ReadSample(ReadOnlySpan<byte> row, int index, int bpc) => bpc switch
+        {
+            8 => row[index],
+            16 => row[index * 2], // keep the high byte
+            _ => (row[(index * bpc) >> 3] >> (8 - bpc - ((index * bpc) & 7))) & ((1 << bpc) - 1),
+        };
     }
 
     private readonly record struct SampleLayout(int Width, int Height, int Components, int BitsPerComponent, int RowBytes);
