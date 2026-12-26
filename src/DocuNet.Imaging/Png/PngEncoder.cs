@@ -143,10 +143,10 @@ internal static class PngEncoder
             if (adaptive)
             {
                 long bestScore = long.MaxValue;
-                for (int filter = 0; filter < 5; filter++)
+                for (int filter = 0; filter < PngFilters.Count; filter++)
                 {
-                    ApplyFilter(filter, row, prior, bpp, candidates[filter]);
-                    long score = Score(candidates[filter]);
+                    PngFilters.Apply(filter, row, prior, bpp, candidates[filter]);
+                    long score = PngFilters.Score(candidates[filter]);
                     if (score < bestScore)
                     {
                         bestScore = score;
@@ -166,36 +166,6 @@ internal static class PngEncoder
         }
 
         return result;
-    }
-
-    private static long Score(ReadOnlySpan<byte> filtered)
-    {
-        long sum = 0;
-        foreach (byte b in filtered)
-        {
-            sum += b < 128 ? b : 256 - b; // |(sbyte)b| without the Math.Abs(-128) overflow
-        }
-
-        return sum;
-    }
-
-    private static void ApplyFilter(int filter, ReadOnlySpan<byte> row, ReadOnlySpan<byte> prior, int bpp, Span<byte> output)
-    {
-        for (int i = 0; i < row.Length; i++)
-        {
-            int left = i >= bpp ? row[i - bpp] : 0;
-            int up = prior[i];
-            int upLeft = i >= bpp ? prior[i - bpp] : 0;
-            int predicted = filter switch
-            {
-                1 => left,
-                2 => up,
-                3 => (left + up) >> 1,
-                4 => PngDecoder.Paeth(left, up, upLeft),
-                _ => 0,
-            };
-            output[i] = (byte)(row[i] - predicted);
-        }
     }
 
     private static void WriteChunk(Stream output, ReadOnlySpan<byte> type, ReadOnlySpan<byte> data)
