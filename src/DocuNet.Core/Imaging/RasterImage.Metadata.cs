@@ -1,4 +1,8 @@
 using System.Buffers;
+using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 
 namespace DocuNet.Core.Imaging;
 
@@ -375,15 +379,20 @@ public sealed partial class RasterImage
                 src[..width].CopyTo(dst);
                 dst[..width].Reverse();
                 break;
+            case 2:
+                src.CopyTo(dst);
+                MemoryMarshal.Cast<byte, ushort>(dst).Reverse();
+                break;
             case 3:
-                for (int x = 0, s = (width - 1) * 3; x < width; x++, s -= 3)
-                {
-                    int d = x * 3;
-                    dst[d] = src[s];
-                    dst[d + 1] = src[s + 1];
-                    dst[d + 2] = src[s + 2];
-                }
-
+                MirrorRow24(src, dst);
+                break;
+            case 4:
+                src.CopyTo(dst);
+                MemoryMarshal.Cast<byte, uint>(dst).Reverse();
+                break;
+            case 8:
+                src.CopyTo(dst);
+                MemoryMarshal.Cast<byte, ulong>(dst).Reverse();
                 break;
             default:
                 for (int x = 0, s = (width - 1) * bytesPerPixel; x < width; x++, s -= bytesPerPixel)
@@ -395,17 +404,51 @@ public sealed partial class RasterImage
         }
     }
 
+    /// <summary>Mirrors one row of 3-byte pixels, 5 pixels at a time from vectors of 16 bytes.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void MirrorRow24(ReadOnlySpan<byte> src, Span<byte> dst)
+    {
+        int d = 0;
+        int end = src.Length;
+        if (Vector128.IsHardwareAccelerated)
+        {
+            // The first byte of each vector belongs to the pixel before; the next store overwrites the zero it leaves.
+            Vector128<byte> indices = Vector128.Create((byte)13, 14, 15, 10, 11, 12, 7, 8, 9, 4, 5, 6, 1, 2, 3, 0xFF);
+            for (; end >= 16; end -= 15, d += 15)
+            {
+                Vector128.Shuffle(Vector128.Create(src.Slice(end - 16, 16)), indices).CopyTo(dst.Slice(d, 16));
+            }
+        }
+
+        for (; end > 0; end -= 3, d += 3)
+        {
+            dst[d] = src[end - 3];
+            dst[d + 1] = src[end - 2];
+            dst[d + 2] = src[end - 1];
+        }
+    }
+
     /// <summary>
     /// Mirrors one <see cref="PixelFormat.Mono1"/> row: reversing its bytes and the bits within each byte puts the source
     /// padding bits first, so the reversed row is then shifted left by the padding width (shifting zeros in at the end).
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void MirrorMono1Row(ReadOnlySpan<byte> srcRow, Span<byte> dstRow, int padBits)
     {
         int stride = srcRow.Length;
-        for (int i = 0; i < stride; i++)
+        int i = 0;
+        for (; i + 8 < stride; i += 8)
         {
-            int current = ReverseBits(srcRow[stride - 1 - i]);
-            int next = i + 1 < stride ? ReverseBits(srcRow[stride - 2 - i]) : 0;
+            // Read little-endian and written big-endian, 8 bytes at a time come out in reverse order.
+            ulong current = ReverseBits(BinaryPrimitives.ReadUInt64LittleEndian(srcRow[(stride - 8 - i)..]));
+            ulong next = ReverseBits(srcRow[stride - 9 - i]);
+            BinaryPrimitives.WriteUInt64BigEndian(dstRow[i..], (current << padBits) | (next >> (8 - padBits)));
+        }
+
+        for (; i < stride; i++)
+        {
+            ulong current = ReverseBits(srcRow[stride - 1 - i]);
+            ulong next = i + 1 < stride ? ReverseBits(srcRow[stride - 2 - i]) : 0;
             dstRow[i] = (byte)((current << padBits) | (next >> (8 - padBits)));
         }
     }
