@@ -153,10 +153,17 @@ internal static class TiffLzw
     }
 
     /// <summary>Encodes <paramref name="data"/> as one LZW stream (clear code first, end-of-information last).</summary>
-    public static byte[] Encode(ReadOnlySpan<byte> data)
+    /// <param name="data">The bytes to encode.</param>
+    /// <param name="scratch">
+    /// The string table and output buffer, reused across strips to avoid per-strip allocations. It carries nothing from one
+    /// strip to the next, but must not be used by two threads at once.
+    /// </param>
+    public static byte[] Encode(ReadOnlySpan<byte> data, EncodeScratch scratch)
     {
-        var writer = new BitWriter();
-        var table = new Dictionary<int, int>();
+        BitWriter writer = scratch.Writer;
+        StringHash table = scratch.Strings;
+        writer.Reset();
+        table.Clear();
         int next = FirstFree;
         int width = 9;
 
@@ -183,14 +190,15 @@ internal static class TiffLzw
             }
 
             int key = (current << 8) | b;
-            if (table.TryGetValue(key, out int code))
+            int slot = table.Find(key, out int code);
+            if (code >= 0)
             {
                 current = code;
                 continue;
             }
 
             Emit(current);
-            table[key] = next++;
+            table.Set(slot, key, next++);
             current = b;
 
             if (next == TableSize - 2)
@@ -231,11 +239,70 @@ internal static class TiffLzw
         public byte[] First { get; } = new byte[TableSize];
     }
 
-    private sealed class BitWriter
+    /// <summary>The encoder's string table and output buffer, allocated once and reused for every strip of a file.</summary>
+    internal sealed class EncodeScratch
     {
-        private readonly MemoryStream _output = new();
+        internal StringHash Strings { get; } = new();
+        internal BitWriter Writer { get; } = new();
+    }
+
+    /// <summary>
+    /// The encoder's string table: an open-addressing hash from (prefix code, byte) to code. It has twice as many slots as
+    /// there are codes, so it is never more than half full and probing always ends at a free slot.
+    /// </summary>
+    internal sealed class StringHash
+    {
+        private const int SizeBits = 13;
+
+        private readonly int[] _keys = new int[1 << SizeBits]; // key + 1, so that 0 is free
+        private readonly short[] _codes = new short[1 << SizeBits];
+
+        /// <summary>
+        /// Looks up <paramref name="key"/>; returns its slot, or the free one to pass to <see cref="Set"/> when
+        /// <paramref name="code"/> is -1.
+        /// </summary>
+        public int Find(int key, out int code)
+        {
+            int[] keys = _keys;
+            int slot = (int)(((uint)key * 2654435761u) >> (32 - SizeBits));
+            while (keys[slot] != 0)
+            {
+                if (keys[slot] == key + 1)
+                {
+                    code = _codes[slot];
+                    return slot;
+                }
+
+                slot = (slot + 1) & ((1 << SizeBits) - 1);
+            }
+
+            code = -1;
+            return slot;
+        }
+
+        public void Set(int slot, int key, int code)
+        {
+            _keys[slot] = key + 1;
+            _codes[slot] = (short)code;
+        }
+
+        public void Clear() => Array.Clear(_keys);
+    }
+
+    /// <summary>Packs codes MSB first into a growing buffer that is kept between strips.</summary>
+    internal sealed class BitWriter
+    {
+        private byte[] _output = new byte[4096];
+        private int _length;
         private int _buffer;
         private int _count;
+
+        public void Reset()
+        {
+            _length = 0;
+            _buffer = 0;
+            _count = 0;
+        }
 
         public void Write(int code, int width)
         {
@@ -243,22 +310,34 @@ internal static class TiffLzw
             _count += width;
             while (_count >= 8)
             {
-                _output.WriteByte((byte)(_buffer >> (_count - 8)));
+                WriteByte((byte)(_buffer >> (_count - 8)));
                 _count -= 8;
             }
 
             _buffer &= (1 << _count) - 1;
         }
 
+        /// <summary>Pads the last byte with zero bits and returns a copy of the output.</summary>
         public byte[] ToArray()
         {
             if (_count > 0)
             {
-                _output.WriteByte((byte)(_buffer << (8 - _count)));
+                WriteByte((byte)(_buffer << (8 - _count)));
                 _count = 0;
             }
 
-            return _output.ToArray();
+            return _output.AsSpan(0, _length).ToArray();
+        }
+
+        private void WriteByte(byte value)
+        {
+            if (_length == _output.Length)
+            {
+                // Doubles, up to the largest array the runtime allows; beyond that Resize throws as a MemoryStream would.
+                Array.Resize(ref _output, (int)Math.Max(_length + 1L, Math.Min(_length * 2L, Array.MaxLength)));
+            }
+
+            _output[_length++] = value;
         }
     }
 }
