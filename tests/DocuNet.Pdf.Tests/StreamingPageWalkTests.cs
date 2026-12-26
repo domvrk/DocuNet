@@ -68,7 +68,7 @@ public sealed class StreamingPageWalkTests
         input.Reset();
 
         Assert.Equal(PageCount, document.PageCount);
-        Assert.InRange(input.Reads, PageCount, PageCount + 1);
+        Assert.InRange(input.Reads, PageCount - 1, PageCount + 1); // OpenStreaming may already cache the last page's block
         Assert.InRange(input.BytesRead, 1, (PageCount + 1L) * WindowSize);
         Assert.Equal(WindowSize, input.LargestRead);
     }
@@ -128,7 +128,7 @@ public sealed class StreamingPageWalkTests
     [Fact]
     public void A_Failing_Read_Reaches_The_Caller_And_The_Walk_Can_Be_Repeated()
     {
-        byte[] pdf = FlatPdf(300, KidOrder.Shuffled, gap: 900);
+        byte[] pdf = FlatPdf(12, KidOrder.Shuffled, gap: 300_000);
         int[] expected = PageWidths(PdfDocument.Open(pdf));
         for (int read = 1; read <= 4; read++)
         {
@@ -188,6 +188,7 @@ public sealed class StreamingPageWalkTests
     {
         var pdf = new PdfTestBuilder();
         pdf.Object(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        pdf.Write("%" + new string('y', 2 * WindowSize) + "\n"); // keep object 3 outside the header block cached by OpenStreaming
         pdf.Object(3, $"<< /Type /Page /MediaBox [0 0 5 5] /Note ({new string('x', 4 * WindowSize)}) >>");
         pdf.Object(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
         pdf.XrefTable(4, "/Root 1 0 R");

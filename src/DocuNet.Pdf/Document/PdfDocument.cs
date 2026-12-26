@@ -995,7 +995,7 @@ public sealed class PdfDocument : IPdfObjectResolver, IConcurrentPageSource, IDi
             {
                 _repairXref = PdfXrefReader.Rebuild(_source, _filters, _structuralMeter, _structuralMeter.CancellationToken);
             }
-            catch (OperationCanceledException)
+            catch (Exception ex) when (ex is OperationCanceledException or IOException || PdfParseException.IsInput(ex))
             {
                 _repairAttempted = false; // a later load tries again
                 throw;
@@ -1063,7 +1063,7 @@ public sealed class PdfDocument : IPdfObjectResolver, IConcurrentPageSource, IDi
 
             return true;
         }
-        catch (PdfParseException)
+        catch (PdfParseException ex) when (!ex.IsInputFailure)
         {
             return false;
         }
@@ -1078,7 +1078,7 @@ public sealed class PdfDocument : IPdfObjectResolver, IConcurrentPageSource, IDi
                 ? value
                 : PdfNull.Instance;
         }
-        catch (Exception ex) when ((ex is PdfParseException or PdfFilterException) && !PdfFilterException.IsLimit(ex))
+        catch (Exception ex) when ((ex is PdfParseException or PdfFilterException) && !PdfFilterException.IsLimit(ex) && !PdfParseException.IsInput(ex))
         {
             return PdfNull.Instance;
         }
@@ -1139,7 +1139,7 @@ public sealed class PdfDocument : IPdfObjectResolver, IConcurrentPageSource, IDi
         {
             objectStream = new PdfObjectStream(stream, _filters, this, _structuralMeter);
         }
-        catch (Exception ex) when (ex is PdfParseException or PdfFilterException)
+        catch (Exception ex) when (ex is PdfParseException { IsInputFailure: false } or PdfFilterException)
         {
             // An indirect /N, /First or /Filter that was cut off by the cycle or depth guard may resolve next time.
             if (cutOffLoads == _cutOffLoads)
@@ -1236,7 +1236,7 @@ public sealed class PdfDocument : IPdfObjectResolver, IConcurrentPageSource, IDi
             {
                 _objectCache[member] = objectStream.GetObject(i);
             }
-            catch (PdfParseException)
+            catch (PdfParseException ex) when (!ex.IsInputFailure)
             {
                 _objectCache[member] = PdfNull.Instance;
             }

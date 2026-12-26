@@ -114,7 +114,7 @@ internal static class PdfPageRenderer
                 ? page.GetDecodedContentSegments(page.Document.MaxDecodedStreamBytes, warnings)
                 : [page.GetDecodedContentBytes(page.Document.MaxDecodedStreamBytes, warnings)];
         }
-        catch (PdfParseException)
+        catch (PdfParseException ex) when (!ex.IsInputFailure)
         {
             return [];
         }
@@ -252,7 +252,7 @@ internal static class PdfPageRenderer
     /// </summary>
     public static bool IsSkippable(Exception ex, PdfWarnings warnings) => ex switch
     {
-        PdfParseException => true,
+        PdfParseException parse => !parse.IsInputFailure,
         PdfFilterException filter => !filter.IsLimitExceeded,
         ImageCodecException codec => warnings.Lenient && !codec.IsLimitExceeded,
         _ => false,

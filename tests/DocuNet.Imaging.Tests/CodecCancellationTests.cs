@@ -81,10 +81,11 @@ public sealed class CodecCancellationTests
                 Assert.ThrowsAny<OperationCanceledException>(() => JpegDecoder.Decode(file, ImageDecodeLimits.Default, Cancelled));
                 break;
             default:
-                // A TIFF page is decoded when rendered, reading its strips from the stream: cancel during the first read.
+                // A TIFF page is decoded when rendered, reading its strips from the stream: cancel during the first read. (The
+                // file is larger than what Decode has read already.)
                 using (var cancellation = new CancellationTokenSource())
                 {
-                    using var input = new CancelOnReadStream(file, cancellation);
+                    using var input = new CancelOnReadStream(Encode(Codec(name), Noise(1000, 1000)), cancellation);
                     using Document document = new TiffCodec().Decode(input);
                     input.Armed = true;
                     Assert.ThrowsAny<OperationCanceledException>(() => document.Pages[0].RenderToRaster(72, cancellation.Token));
@@ -133,6 +134,13 @@ public sealed class CodecCancellationTests
         Assert.ThrowsAny<OperationCanceledException>(() => CcittGroup4.EncodeRows(row, 64, 4, null, Cancelled));
         Assert.ThrowsAny<OperationCanceledException>(() => CcittGroup3.DecodeRows(CcittGroup3.Encode(row, 64, 4), target, 64, 4, null, null, Cancelled));
         Assert.ThrowsAny<OperationCanceledException>(() => CcittGroup4.DecodeRows(CcittGroup4.Encode(row, 64, 4), target, 64, 4, null, null, Cancelled));
+    }
+
+    private static RasterImage Noise(int width, int height)
+    {
+        var image = new RasterImage(width, height, PixelFormat.Rgb24);
+        new Random(1).NextBytes(image.Data);
+        return image;
     }
 
     /// <summary>Cancels when the reader is told that there is no more input.</summary>

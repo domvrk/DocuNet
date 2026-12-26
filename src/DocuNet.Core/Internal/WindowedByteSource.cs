@@ -35,11 +35,11 @@ internal sealed class WindowedByteSourceProfile
 /// released by <see cref="Dispose"/>.
 /// </para>
 /// <para>
-/// Small reads go through a 64 KiB <see cref="Window"/> so that walking tables or headers does not issue one stream read
-/// per field. Several threads may read at the same time, each through its own window: a lock is held only while the
-/// shared stream is positioned and read, and each such read is complete before the next starts. Reads that name no
-/// window share <see cref="DefaultWindow"/> and must be serialised by the caller, and <see cref="Dispose"/> must not
-/// overlap a read on another thread.
+/// Small reads go through <see cref="StreamBlocks"/>, which all readers share, so that neither walking tables or headers
+/// nor going back and forth between them and the data issues one stream read each time. Several threads may read at the
+/// same time: a lock is held while the blocks and the stream are used, and each stream read is complete before the next
+/// starts. A thread that reads through a <see cref="Window"/> of its own has a copy of the block it used last, and does not
+/// wait for the others while it stays inside that. <see cref="Dispose"/> must not overlap a read on another thread.
 /// </para>
 /// </remarks>
 internal sealed class WindowedByteSource : IDisposable
@@ -47,14 +47,16 @@ internal sealed class WindowedByteSource : IDisposable
     /// <summary>The largest non-seekable input kept in memory before spilling to a temporary file (4 MiB).</summary>
     internal const int SpillThresholdBytes = 4 * 1024 * 1024;
 
-    private const int WindowSize = 64 * 1024;
     private const int CopyChunkSize = 81920;
 
     private readonly WindowedByteSourceProfile _profile;
     private readonly long _origin;
 
-    /// <summary>Held while <see cref="_stream"/> is used, whose position all readers share.</summary>
+    /// <summary>Held while <see cref="_stream"/>, whose position all readers share, or <see cref="_blocks"/> are used.</summary>
     private readonly Lock _streamLock = new();
+
+    /// <summary>What was read from the stream last, unless the data is in memory.</summary>
+    private readonly StreamBlocks? _blocks;
     private Stream? _stream;
     private volatile bool _stopped;
     private bool _disposed;
@@ -69,7 +71,10 @@ internal sealed class WindowedByteSource : IDisposable
         if (ownsStream && stream is MemoryStream memory && memory.TryGetBuffer(out ArraySegment<byte> buffer))
         {
             InMemory = buffer.Slice(0, (int)length);
+            return;
         }
+
+        _blocks = new StreamBlocks(ReadFromStream, length);
     }
 
     /// <summary>The length of the data in bytes.</summary>
@@ -91,11 +96,12 @@ internal sealed class WindowedByteSource : IDisposable
     /// <summary>The temporary file's path, when <see cref="IsFileBacked"/> (for tests).</summary>
     public string? TempFilePath => IsFileBacked ? ((FileStream)_stream!).Name : null;
 
-    /// <summary>The window used by the reads that name none.</summary>
+    /// <summary>A window for the thread that opened the source.</summary>
     public Window DefaultWindow { get; } = new();
 
     /// <summary>
     /// True while the calling thread is inside a call to the underlying stream, so only for code that stream runs itself.
+    /// (The lock is also held to look at the blocks, but nothing else is called then.)
     /// </summary>
     public bool IsReadingOnCurrentThread => _streamLock.IsHeldByCurrentThread;
 
@@ -324,13 +330,21 @@ internal sealed class WindowedByteSource : IDisposable
         }
     }
 
-    /// <summary>Reads exactly <paramref name="destination"/>.Length bytes at <paramref name="position"/> through <see cref="DefaultWindow"/>.</summary>
-    public void Read(long position, Span<byte> destination, object? disposedTarget = null) =>
-        Read(position, destination, DefaultWindow, disposedTarget);
+    /// <summary>
+    /// Reads exactly <paramref name="destination"/>.Length bytes at <paramref name="position"/>. The stream has to be readable
+    /// for a block from there on, or to its end.
+    /// </summary>
+    public void Read(long position, Span<byte> destination, object? disposedTarget = null)
+    {
+        if (TryReadDirect(position, destination, disposedTarget))
+        {
+            ReadBlocks(position, destination, LookAheadEnd(position, destination.Length), null, disposedTarget);
+        }
+    }
 
     /// <summary>
-    /// Reads exactly <paramref name="destination"/>.Length bytes at <paramref name="position"/> through
-    /// <paramref name="window"/>, which no other thread may be using.
+    /// Reads as <see cref="Read(long, Span{byte}, object?)"/> does, through <paramref name="window"/>, which no other thread may
+    /// be using.
     /// </summary>
     public void Read(long position, Span<byte> destination, Window window, object? disposedTarget = null)
     {
@@ -339,14 +353,13 @@ internal sealed class WindowedByteSource : IDisposable
             return;
         }
 
-        if (destination.Length >= WindowSize)
+        if (position >= window.Start && position + destination.Length <= window.Start + window.Length)
         {
-            ReadFromStream(position, destination, disposedTarget);
+            window.Bytes.AsSpan((int)(position - window.Start), destination.Length).CopyTo(destination);
             return;
         }
 
-        byte[] bytes = FillWindow(position, destination.Length, window, disposedTarget);
-        bytes.AsSpan((int)(position - window.Start), destination.Length).CopyTo(destination);
+        ReadBlocks(position, destination, LookAheadEnd(position, destination.Length), window, disposedTarget);
     }
 
     /// <summary>
@@ -356,41 +369,27 @@ internal sealed class WindowedByteSource : IDisposable
     public void Prefetch(long position, int length, object? disposedTarget = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, disposedTarget ?? this);
-        if (length > 0 && InMemory.Array is null)
+        if (length <= 0 || InMemory.Array is not null || position < 0 || position >= Length)
         {
-            FillWindow(position, length, DefaultWindow, disposedTarget);
-        }
-    }
-
-    /// <summary>Moves <paramref name="window"/> to <paramref name="position"/> unless it covers the range already.</summary>
-    /// <returns>The window's bytes.</returns>
-    private byte[] FillWindow(long position, int needed, Window window, object? disposedTarget)
-    {
-        byte[] bytes = window.Bytes ??= new byte[WindowSize];
-        if (position < window.Start || position + needed > window.Start + window.Length)
-        {
-            int length = (int)Math.Min(WindowSize, Length - position);
-
-            // Invalidate first: if the refill fails part-way, the window holds a mix of old and new bytes and must
-            // not be served again.
-            window.Length = 0;
-            ReadFromStream(position, bytes.AsSpan(0, length), disposedTarget);
-            window.Start = position;
-            window.Length = length;
+            return;
         }
 
-        return bytes;
+        if (position < DefaultWindow.Start || position + length > DefaultWindow.Start + DefaultWindow.Length)
+        {
+            Span<byte> single = stackalloc byte[1];
+            ReadBlocks(position, single, LookAheadEnd(position, (int)Math.Min(length, Length - position)), DefaultWindow, disposedTarget);
+        }
     }
 
     /// <summary>
-    /// Reads exactly <paramref name="destination"/>.Length bytes at <paramref name="position"/> without going through
-    /// (or disturbing) a window.
+    /// Reads exactly <paramref name="destination"/>.Length bytes at <paramref name="position"/> without disturbing a window,
+    /// also when nothing after them can be read: for tables that are read in batches.
     /// </summary>
-    public void ReadUncached(long position, Span<byte> destination, object? disposedTarget = null)
+    public void ReadExact(long position, Span<byte> destination, object? disposedTarget = null)
     {
         if (TryReadDirect(position, destination, disposedTarget))
         {
-            ReadFromStream(position, destination, disposedTarget);
+            ReadBlocks(position, destination, position + destination.Length, null, disposedTarget);
         }
     }
 
@@ -447,29 +446,54 @@ internal sealed class WindowedByteSource : IDisposable
         return true;
     }
 
-    private void ReadFromStream(long position, Span<byte> destination, object? disposedTarget)
+    /// <summary>The end of a request that looks ahead for the next ones.</summary>
+    private long LookAheadEnd(long position, int length) =>
+        position + Math.Max(length, Math.Min(StreamBlocks.BlockSize, Length - position));
+
+    /// <summary>
+    /// Reads through the shared blocks, given that the stream can be read up to <paramref name="end"/>, and copies the block
+    /// used last to <paramref name="window"/>.
+    /// </summary>
+    private void ReadBlocks(long position, Span<byte> destination, long end, Window? window, object? disposedTarget)
     {
-        long end = position + destination.Length;
         using Lock.Scope scope = _streamLock.EnterScope();
+
+        // Also when the bytes are held: that must not decide whether using a closed stream fails.
+        EnsureReadableCore(disposedTarget);
         try
         {
-            GetStream(disposedTarget).Position = _origin + position;
-            while (!destination.IsEmpty)
-            {
-                // Not ReadExactly: a stream that returns fewer bytes than asked for, and stopped the reads while it did
-                // so, must not be called for the rest.
-                int read = GetStream(disposedTarget).Read(destination);
-                if (read <= 0)
-                {
-                    throw new EndOfStreamException();
-                }
-
-                destination = destination[read..];
-            }
+            _blocks!.Read(position, destination, end, disposedTarget);
         }
         catch (EndOfStreamException ex)
         {
             throw _profile.CreateUnexpectedEndException(end, ex);
+        }
+
+        if (window is not null && destination.Length < StreamBlocks.BlockSize)
+        {
+            (long start, ReadOnlyMemory<byte> block) = _blocks.LastUsed;
+            window.Bytes ??= new byte[StreamBlocks.BlockSize];
+            block.Span.CopyTo(window.Bytes);
+            window.Start = start;
+            window.Length = block.Length;
+        }
+    }
+
+    /// <summary>Fills <paramref name="destination"/> from the stream; the caller holds <see cref="_streamLock"/>.</summary>
+    private void ReadFromStream(long position, Span<byte> destination, object? disposedTarget)
+    {
+        GetStream(disposedTarget).Position = _origin + position;
+        while (!destination.IsEmpty)
+        {
+            // Not ReadExactly: a stream that returns fewer bytes than asked for, and stopped the reads while it did
+            // so, must not be called for the rest.
+            int read = GetStream(disposedTarget).Read(destination);
+            if (read <= 0)
+            {
+                throw new EndOfStreamException();
+            }
+
+            destination = destination[read..];
         }
     }
 
@@ -497,6 +521,11 @@ internal sealed class WindowedByteSource : IDisposable
 
         _disposed = true;
         DefaultWindow.Clear();
+        using (_streamLock.EnterScope())
+        {
+            _blocks?.Dispose();
+        }
+
         InMemory = default; // drop the in-memory copy and the caller's stream so a disposed document retains neither
         Stream? stream = _stream;
         _stream = null;
@@ -506,14 +535,14 @@ internal sealed class WindowedByteSource : IDisposable
         }
     }
 
-    /// <summary>The bytes last read ahead by one reader, and where they start in the data.</summary>
+    /// <summary>One reader's copy of the block it used last, and where that starts in the data.</summary>
     internal sealed class Window
     {
         public byte[]? Bytes { get; set; }
 
         public long Start { get; set; }
 
-        /// <summary>The number of valid bytes: 0 before the first read and after one that failed.</summary>
+        /// <summary>The number of valid bytes: 0 before the first read.</summary>
         public int Length { get; set; }
 
         public void Clear()

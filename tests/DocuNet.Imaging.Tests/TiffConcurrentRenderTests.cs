@@ -90,12 +90,12 @@ public sealed class TiffConcurrentRenderTests
     [Fact]
     public async Task Dispose_Waits_For_Every_Running_Render_And_Later_Renders_Fail()
     {
-        byte[] tiff = Encode(TiffCompression.Lzw, pages: 3, width: 100, height: 100);
+        byte[] tiff = Encode(TiffCompression.Lzw, pages: 3, width: 1000, height: 500); // more than Open reads
         using var blocked = new ManualResetEventSlim();
         using var release = new ManualResetEventSlim();
         using var input = new HookStream(tiff);
         Document document = Open(input);
-        byte[][] expected = [.. document.Pages.Select(Render)];
+        byte[][] expected = RenderAll(tiff);
 
         input.OnRead = (_, _) =>
         {
@@ -292,10 +292,10 @@ public sealed class TiffConcurrentRenderTests
     public async Task A_Render_Started_By_The_Input_While_Another_Reads_It_Does_Not_Disturb_It()
     {
         // The reads of both renders happen on one thread, one inside the other: only separate buffers keep them apart.
-        byte[] tiff = Encode(TiffCompression.Lzw, pages: 2, width: 300, height: 300);
+        byte[] tiff = Encode(TiffCompression.Lzw, pages: 2, width: 1000, height: 500); // more than Open reads
         using var input = new HookStream(tiff);
         using Document document = Open(input);
-        byte[][] expected = [.. document.Pages.Select(Render)];
+        byte[][] expected = RenderAll(tiff);
 
         byte[]? inner = null;
         input.OnRead = (position, _) =>
@@ -311,7 +311,7 @@ public sealed class TiffConcurrentRenderTests
     [Fact]
     public void Small_Strips_Rendered_On_Several_Threads_Do_Not_Multiply_The_Bytes_Read()
     {
-        // 2 KiB strips are read 64 KiB at a time. With one window for all threads, each strip would evict the others' window.
+        // 2 KiB strips are read 64 KiB at a time. No thread may make the others read theirs again.
         const int width = 256, height = 2048, pages = 4;
         byte[] tiff = TiffTestWriter.Write(false, [.. Enumerable.Range(0, pages).Select(_ => StripedGrayPage(width, height, rowsPerStrip: 8))]);
         using var input = new HookStream(tiff);
@@ -352,6 +352,13 @@ public sealed class TiffConcurrentRenderTests
 
     /// <summary>Opens synchronously: DecodeAsync would copy a custom stream instead of reading it in place.</summary>
     private static Document Open(Stream input) => new TiffCodec().Decode(input);
+
+    /// <summary>The pages of <paramref name="tiff"/>, rendered from another stream: a document keeps what it has read.</summary>
+    private static byte[][] RenderAll(byte[] tiff)
+    {
+        using Document document = Open(new MemoryStream(tiff));
+        return [.. document.Pages.Select(Render)];
+    }
 
     private static byte[] Render(DocumentPage page) => page.RenderToRaster().ReadOnlyData.ToArray();
 

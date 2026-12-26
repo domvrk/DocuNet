@@ -370,7 +370,7 @@ internal struct PdfEndStreamSearch
 
 /// <summary>
 /// The bytes of a PDF read from a stream without loading it whole (delegating stream spilling, temporary-file
-/// lifecycle, and 64 KiB windowed reading to <see cref="WindowedByteSource"/>, with reads and disposal serialised by a
+/// lifecycle, and reading in blocks to <see cref="WindowedByteSource"/>, with reads and disposal serialised by a
 /// lock).
 /// </summary>
 internal sealed class PdfStreamBackend : IDisposable
@@ -391,7 +391,7 @@ internal sealed class PdfStreamBackend : IDisposable
         CreateOutOfRangeException = static (position, length) =>
             new PdfParseException($"PDF: read of {length} bytes at offset {position} lies outside the file"),
         CreateUnexpectedEndException = static (endOffset, inner) =>
-            new PdfParseException($"PDF: the input ended before offset {endOffset}", inner),
+            new PdfParseException($"PDF: the input ended before offset {endOffset}", inner) { IsInputFailure = true },
     };
 
     private readonly Lock _sync = new();

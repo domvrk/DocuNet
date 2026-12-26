@@ -94,7 +94,7 @@ internal sealed partial class ContentInterpreter
                 ProcessToken(token, lexer, parser);
             }
         }
-        catch (PdfParseException ex)
+        catch (PdfParseException ex) when (!ex.IsInputFailure)
         {
             // Malformed syntax ends the stream; everything painted before it stays.
             _context.Warnings.Add($"Malformed content ended a content stream early ({ex.Message})");

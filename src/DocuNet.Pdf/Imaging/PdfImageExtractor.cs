@@ -200,7 +200,7 @@ public static class PdfImageExtractor
             {
                 matte = matteHandledInParentSpace ? null : ReadMatte(mask, colorSpace, result, alpha);
             }
-            catch (PdfParseException ex) when (warnings.Lenient)
+            catch (PdfParseException ex) when (warnings.Lenient && !ex.IsInputFailure)
             {
                 warnings.Add($"Image /{image.Name}: the soft mask with a broken /Matte was ignored ({ex.Message})");
                 applyMask = false;
@@ -290,7 +290,7 @@ public static class PdfImageExtractor
     /// <summary>True for errors caused by corrupt or unsupported data, as opposed to a limit violation.</summary>
     private static bool IsCorruptData(Exception ex) => ex switch
     {
-        PdfParseException => true,
+        PdfParseException parse => !parse.IsInputFailure,
         PdfFilterException filter => !filter.IsLimitExceeded,
         ImageCodecException codec => !codec.IsLimitExceeded,
         _ => false,
@@ -595,7 +595,7 @@ public static class PdfImageExtractor
             {
                 cmykMatte = ReadRawMatte(mask, colorSpace, layout.Width, layout.Height, alpha);
             }
-            catch (PdfParseException) when (warnings.Lenient)
+            catch (PdfParseException ex) when (warnings.Lenient && !ex.IsInputFailure)
             {
                 cmykMatte = null; // reported (and the soft mask dropped) when the caller reads /Matte again
             }
@@ -1285,7 +1285,7 @@ public static class PdfImageExtractor
                     return resolved;
                 }
             }
-            catch (PdfParseException)
+            catch (PdfParseException ex) when (!ex.IsInputFailure)
             {
                 // An unsupported or malformed /Alternate: use the default device space instead.
             }
