@@ -375,6 +375,25 @@ internal sealed class Polyline
         return result;
     }
 
+    /// <summary>
+    /// True when the points are a rectangle with exactly horizontal and vertical sides, whose coverage is the same in every
+    /// row between the first and the last. Even a slight slant is refused.
+    /// </summary>
+    public bool TryGetRectangle(out double minX, out double minY, out double maxX, out double maxY)
+    {
+        minX = minY = maxX = maxY = 0;
+        if (Count is not (4 or 5) || (Count == 5 && !(X(4).Equals(X(0)) && Y(4).Equals(Y(0)))))
+        {
+            return false;
+        }
+
+        (minX, maxX) = (Math.Min(X(0), X(2)), Math.Max(X(0), X(2)));
+        (minY, maxY) = (Math.Min(Y(0), Y(2)), Math.Max(Y(0), Y(2)));
+        bool startsVertical = X(0).Equals(X(1)) && Y(1).Equals(Y(2)) && X(2).Equals(X(3)) && Y(3).Equals(Y(0));
+        bool startsHorizontal = Y(0).Equals(Y(1)) && X(1).Equals(X(2)) && Y(2).Equals(Y(3)) && X(3).Equals(X(0));
+        return startsVertical || startsHorizontal;
+    }
+
     /// <summary>The signed area (positive when counter-clockwise in a y-up system).</summary>
     public double SignedArea()
     {

@@ -1,3 +1,6 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using DocuNet.Core.Imaging;
 using DocuNet.Imaging;
 using DocuNet.Imaging.Color;
@@ -18,6 +21,9 @@ internal sealed class RasterDevice : IRenderDevice
 
     /// <summary>Strokes thinner than this (in device pixels, in every direction) are drawn this wide.</summary>
     private const double MinLineWidth = 1.0;
+
+    /// <summary>Shorter runs of pixels of the same coverage, or inside a clip mask, are painted one by one, which edges and a finely striped clip need.</summary>
+    private const int MinRun = 16;
 
     private readonly RasterImage _canvas;
     private readonly PdfMatrix _pageToDevice;
@@ -59,10 +65,19 @@ internal sealed class RasterDevice : IRenderDevice
         }
 
         PdfMatrix m = state.Ctm.Multiply(_pageToDevice);
-        if (m.IsFinite)
+        if (!m.IsFinite)
         {
-            Paint(path.Flatten(m, Tolerance, _budget), rule, state.FillColor, state.FillAlpha, state.Clip!);
+            return;
         }
+
+        List<Polyline> polygons = path.Flatten(m, Tolerance, _budget);
+        if (polygons is [Polyline outline] && outline.TryGetRectangle(out double minX, out double minY, out double maxX, out double maxY))
+        {
+            FillRectangle(minX, minY, maxX, maxY, state.FillColor, state.FillAlpha, state.Clip!);
+            return;
+        }
+
+        Paint(polygons, rule, state.FillColor, state.FillAlpha, state.Clip!);
     }
 
     /// <inheritdoc />
@@ -222,6 +237,41 @@ internal sealed class RasterDevice : IRenderDevice
 
     private static float ToOpacity(double alpha) => (float)Math.Clamp(alpha, 0, 1);
 
+    /// <summary>
+    /// Paints a rectangle (page backgrounds, table shading, bars) exactly like <see cref="Paint"/>, for the same work: its
+    /// rows take at most a few different coverages, each computed once, and are filled a run of pixels at a time.
+    /// </summary>
+    private void FillRectangle(double minX, double minY, double maxX, double maxY, RgbColor color, double alpha, ClipRegion clip)
+    {
+        PixelRect area = PixelRect.Enclosing(minX, minY, maxX, maxY).Intersect(clip.Bounds);
+        if (area.IsEmpty || !ScanlineRasterizer.IsEdge(minY, maxY))
+        {
+            return;
+        }
+
+        _budget.AddWork(ScanlineRasterizer.RectangleWork);
+        var sink = new PaintSink(_canvas, clip, color, ToOpacity(alpha));
+        ReadOnlySpan<float> coverage = default;
+        int start = 0;
+        int coverageSamples = 0; // the sub-scanlines that coverage is for
+        for (int y = area.Y0; y < area.Y1; y++)
+        {
+            int samples = ScanlineRasterizer.CountSamples(y, minY, maxY);
+            _budget.AddWork(area.Width + (samples * ScanlineRasterizer.RectangleSampleWork));
+            if (samples != coverageSamples)
+            {
+                coverage = _rasterizer.RectangleRow(minX - area.X0, maxX - area.X0, area.Width, samples, out start);
+                coverageSamples = samples;
+            }
+
+            if (!coverage.IsEmpty)
+            {
+                sink.AddRectangleRow(y, area.X0 + start, coverage);
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void Blend(Span<byte> row, int offset, RgbColor color, int alpha)
     {
         if (alpha <= 0)
@@ -398,24 +448,167 @@ internal sealed class RasterDevice : IRenderDevice
             return Quantize(mask.IsEmpty ? a : a * (mask[x - Clip.Bounds.X0] / 255f));
         }
 
+        /// <summary>Paints a row of any shape: the inside, where the coverage does not change, a run at a time.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)] // loops over pixels, slow until the JIT would replace them
         public void AddRow(int y, int x0, ReadOnlySpan<float> coverage)
         {
-            Span<byte> row = Canvas.GetRowSpan(y).Slice(x0 * 3, coverage.Length * 3);
-            ReadOnlySpan<byte> mask = Clip.MaskRow(y);
-            if (mask.IsEmpty)
+            Span<byte> row = PixelsAndMask(y, x0, coverage.Length, out ReadOnlySpan<byte> mask);
+            int i = 0;
+            while (i < coverage.Length)
             {
-                for (int i = 0; i < coverage.Length; i++)
+                int run = EqualRun(MemoryMarshal.Cast<float, int>(coverage[i..])); // a search for a float is not vectorized
+                if (run > 0)
                 {
-                    Blend(row, i * 3, Color, Quantize(coverage[i] * Opacity));
+                    PaintEqualCoverage(row, coverage, mask, Color, Opacity, i, i + run);
+                    i += run;
+                }
+                else
+                {
+                    Blend(row, i * 3, Color, PixelAlpha(coverage, Opacity, mask, i));
+                    i++;
+                }
+            }
+        }
+
+        /// <summary>Paints a row in which every pixel but the first and the last has the same coverage.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)] // loops over pixels, slow until the JIT would replace them
+        public void AddRectangleRow(int y, int x0, ReadOnlySpan<float> coverage)
+        {
+            Span<byte> row = PixelsAndMask(y, x0, coverage.Length, out ReadOnlySpan<byte> mask);
+            int last = coverage.Length - 1;
+            Blend(row, 0, Color, PixelAlpha(coverage, Opacity, mask, 0));
+            if (last > 0)
+            {
+                PaintEqualCoverage(row, coverage, mask, Color, Opacity, 1, last);
+                Blend(row, last * 3, Color, PixelAlpha(coverage, Opacity, mask, last));
+            }
+        }
+
+        /// <summary>The pixels of a row from <paramref name="x0"/> on, and the clip mask for them, which is empty when there is none.</summary>
+        private Span<byte> PixelsAndMask(int y, int x0, int count, out ReadOnlySpan<byte> mask)
+        {
+            mask = Clip.MaskRow(y);
+            if (!mask.IsEmpty)
+            {
+                mask = mask.Slice(x0 - Clip.Bounds.X0, count);
+            }
+
+            return Canvas.GetRowSpan(y).Slice(x0 * 3, count * 3);
+        }
+
+        /// <summary>Paints the pixels from <paramref name="start"/> up to <paramref name="end"/>, which all have the same coverage.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)] // loops over pixels, slow until the JIT would replace them
+        private static void PaintEqualCoverage(
+            Span<byte> row, ReadOnlySpan<float> coverage, ReadOnlySpan<byte> mask, RgbColor color, float opacity, int start, int end)
+        {
+            int i = start;
+            while (i < end)
+            {
+                int run = mask.IsEmpty ? end - i : EqualRun(mask[i..end]); // not clipped at all, or clipped away
+                if (run > 0)
+                {
+                    BlendRun(row.Slice(i * 3, run * 3), color, PixelAlpha(coverage, opacity, mask, i));
+                    i += run;
+                    continue;
                 }
 
+                float inside = coverage[i] * opacity;
+                int unclipped = ToAlpha(inside);
+                for (int next = Math.Min(i + MinRun, end); i < next; i++)
+                {
+                    byte visible = mask[i];
+                    if (visible != 0)
+                    {
+                        Blend(row, i * 3, color, visible == 255 ? unclipped : ToAlpha(inside * (visible / 255f)));
+                    }
+                }
+            }
+        }
+
+        /// <summary>How many values at the start of <paramref name="values"/> are the same, or 0 when they are too few to paint as a run.</summary>
+        private static int EqualRun<T>(ReadOnlySpan<T> values)
+            where T : unmanaged, IEquatable<T>
+        {
+            if (values.Length < MinRun || !values[MinRun - 1].Equals(values[0]))
+            {
+                return 0;
+            }
+
+            int different = values.IndexOfAnyExcept(values[0]);
+            int run = different < 0 ? values.Length : different;
+            return run < MinRun ? 0 : run;
+        }
+
+        private static int PixelAlpha(ReadOnlySpan<float> coverage, float opacity, ReadOnlySpan<byte> mask, int index)
+        {
+            float a = coverage[index] * opacity;
+            return ToAlpha(mask.IsEmpty ? a : a * (mask[index] / 255f));
+        }
+
+        private static int ToAlpha(float alpha) => (int)((alpha * 255) + 0.5f);
+
+        /// <summary>The same sums as <see cref="Blend"/>, 16 pixels at a time.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)] // loops over pixels, slow until the JIT would replace them
+        private static void BlendTranslucentRun(Span<byte> pixels, RgbColor color, int alpha)
+        {
+            const int Block = 48; // the colour repeats every 3 bytes, so three vectors hold 16 whole pixels
+            if (alpha <= 0)
+            {
                 return;
             }
 
-            mask = mask.Slice(x0 - Clip.Bounds.X0, coverage.Length);
-            for (int i = 0; i < coverage.Length; i++)
+            int offset = 0;
+            if (Vector128.IsHardwareAccelerated && pixels.Length >= Block)
             {
-                Blend(row, i * 3, Color, Quantize(coverage[i] * Opacity * (mask[i] / 255f)));
+                Span<ushort> added = stackalloc ushort[Block];
+                for (int i = 0; i < Block; i += 3)
+                {
+                    added[i] = (ushort)((color.R * alpha) + 127);
+                    added[i + 1] = (ushort)((color.G * alpha) + 127);
+                    added[i + 2] = (ushort)((color.B * alpha) + 127);
+                }
+
+                var inverse = Vector128.Create((ushort)(255 - alpha));
+                for (; offset <= pixels.Length - Block; offset += Block)
+                {
+                    for (int i = 0; i < Block; i += Vector128<byte>.Count)
+                    {
+                        Span<byte> target = pixels.Slice(offset + i, Vector128<byte>.Count);
+                        (Vector128<ushort> low, Vector128<ushort> high) = Vector128.Widen(Vector128.Create<byte>(target));
+                        low = DivideBy255((low * inverse) + Vector128.Create<ushort>(added[i..]));
+                        high = DivideBy255((high * inverse) + Vector128.Create<ushort>(added[(i + Vector128<ushort>.Count)..]));
+                        Vector128.Narrow(low, high).CopyTo(target);
+                    }
+                }
+            }
+
+            for (; offset < pixels.Length; offset += 3)
+            {
+                Blend(pixels, offset, color, alpha);
+            }
+        }
+
+        /// <summary>Exact for every value below 65,535; the largest sum here is 255 * 255 + 127.</summary>
+        private static Vector128<ushort> DivideBy255(Vector128<ushort> value) => (value + Vector128<ushort>.One + (value >>> 8)) >>> 8;
+
+        /// <summary><see cref="Blend"/> for every pixel of <paramref name="pixels"/>.</summary>
+        private static void BlendRun(Span<byte> pixels, RgbColor color, int alpha)
+        {
+            if (alpha < 255)
+            {
+                BlendTranslucentRun(pixels, color, alpha);
+                return;
+            }
+
+            if (pixels.IsEmpty)
+            {
+                return;
+            }
+
+            Blend(pixels, 0, color, alpha);
+            for (int filled = 3; filled < pixels.Length; filled *= 2)
+            {
+                pixels[..Math.Min(filled, pixels.Length - filled)].CopyTo(pixels[filled..]);
             }
         }
 
