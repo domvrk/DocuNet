@@ -37,7 +37,7 @@ internal static class GifDecoder
         ImageIO.ValidatePageRange(options);
 
         using var input = new MemoryStream(data, writable: false);
-        var reader = HeaderReader.ForSync(input, limits, GifFile.Fmt, cancellationToken);
+        using HeaderReader reader = HeaderReader.ForSync(input, limits, GifFile.Fmt, cancellationToken);
         GifFile file = HeaderReader.Run(GifFile.ReadAsync(reader, limits, keepFrames: true));
         (int start, int count) = ImageIO.ResolvePageRange(options, file.FrameCount);
         AnimationMetadata? animation = file.RepeatCount is { } repeatCount ? new AnimationMetadata { RepeatCount = repeatCount } : null;

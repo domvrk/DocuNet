@@ -578,8 +578,8 @@ public sealed class GifEncoderTests
         Assert.Equal((65_000, 30_000, 4), (info.Width, info.Height, info.PageCount));
 
         // Decoding would need the whole canvas; the block structure and the image data are checked on their own.
-        GifFile file = HeaderReader.Run(GifFile.ReadAsync(
-            HeaderReader.ForSync(new MemoryStream(gif), ImageDecodeLimits.Default, GifFile.Fmt), ImageDecodeLimits.Default, keepFrames: true));
+        using HeaderReader reader = HeaderReader.ForSync(new MemoryStream(gif), ImageDecodeLimits.Default, GifFile.Fmt);
+        GifFile file = HeaderReader.Run(GifFile.ReadAsync(reader, ImageDecodeLimits.Default, keepFrames: true));
         Assert.Equal(
             [
                 FrameDisposalMethod.RestoreToBackground, FrameDisposalMethod.Unspecified,

@@ -133,8 +133,11 @@ public sealed class GifCodec : IFormatCodec
     /// and no pixel buffer allocated. The dimension, page count and input size limits apply; the pixel buffer limits do not.
     /// </remarks>
     /// <exception cref="ImageCodecException">The data does not have the structure of a GIF, or exceeds the decode limits.</exception>
-    public DocumentInfo Identify(Stream input) =>
-        HeaderReader.Run(GifDecoder.IdentifyAsync(HeaderReader.ForSync(input, _limits, GifFile.Fmt), _limits));
+    public DocumentInfo Identify(Stream input)
+    {
+        using HeaderReader reader = HeaderReader.ForSync(input, _limits, GifFile.Fmt);
+        return HeaderReader.Run(GifDecoder.IdentifyAsync(reader, _limits));
+    }
 
     /// <inheritdoc />
     /// <remarks>Walks the file as <see cref="Identify"/> does, with asynchronous reads only.</remarks>
@@ -144,6 +147,7 @@ public sealed class GifCodec : IFormatCodec
     {
         ArgumentNullException.ThrowIfNull(input);
         cancellationToken.ThrowIfCancellationRequested();
-        return GifDecoder.IdentifyAsync(HeaderReader.ForAsync(input, _limits, GifFile.Fmt, cancellationToken), _limits);
+        HeaderReader reader = HeaderReader.ForAsync(input, _limits, GifFile.Fmt, cancellationToken);
+        return HeaderReader.RunAsync(reader, GifDecoder.IdentifyAsync(reader, _limits));
     }
 }
