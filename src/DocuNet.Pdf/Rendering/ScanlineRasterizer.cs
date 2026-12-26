@@ -198,7 +198,7 @@ internal sealed class ScanlineRasterizer
 
             touchedMax = FindGap(touchedMin, row);
 
-            EmitRow(y, area.X0, width, touchedMin, touchedMax, sink);
+            EmitRow(y, area.X0, touchedMin, touchedMax, sink);
         }
     }
 
@@ -461,10 +461,6 @@ internal sealed class ScanlineRasterizer
             }
 
             _active[write++] = index;
-            if (edge.Y0 > sampleY)
-            {
-                continue;
-            }
 
             if (count == _crossX.Length)
             {
@@ -644,10 +640,10 @@ internal sealed class ScanlineRasterizer
         touchedMax = Math.Max(touchedMax, Math.Min(ib, width - 1));
     }
 
-    private void EmitRow<TSink>(int y, int x0, int width, int touchedMin, int touchedMax, TSink sink)
+    private void EmitRow<TSink>(int y, int x0, int touchedMin, int touchedMax, TSink sink)
         where TSink : struct, ICoverageSink
     {
-        int count = Math.Min(touchedMax, width - 1) - touchedMin + 1;
+        int count = touchedMax - touchedMin + 1;
         IntegrateRow(touchedMin, count);
 
         sink.AddRow(y, x0 + touchedMin, _row.AsSpan(0, count));

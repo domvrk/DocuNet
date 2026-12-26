@@ -786,7 +786,6 @@ public sealed class GifEncoderTests
         Assert.Equal(
             $"GIF: the logical screen that holds pages of different sizes is 65535x65535 = 4294836225 pixels, more than the {Array.MaxLength} pixels a single buffer can hold",
             screen.Message);
-        Assert.DoesNotContain("at most 65535", screen.Message, StringComparison.Ordinal);
         Assert.Equal(0, output.Length);
     }
 

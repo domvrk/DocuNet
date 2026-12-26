@@ -123,7 +123,8 @@ public sealed class PixelFormatExtendedTests
 
         // Same integer weights as RgbaColor.ToGray8, so gray narrows consistently.
         var red = new RgbaColor(255, 0, 0);
-        Assert.Equal(red.ToGray8(), Rgba64Color.FromRgbaColor(red).ToRgbaColor().ToGray8());
+        ushort redGray16 = Rgba64Color.FromRgbaColor(red).ToGray16();
+        Assert.Equal(red.ToGray8(), new Rgba64Color(redGray16, redGray16, redGray16).ToRgbaColor().R);
         Assert.Equal(((77 * 40000) + (150 * 20000) + (29 * 1000) + 128) >> 8, new Rgba64Color(40000, 20000, 1000).ToGray16());
     }
 

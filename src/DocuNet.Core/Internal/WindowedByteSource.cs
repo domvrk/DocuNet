@@ -376,9 +376,9 @@ internal sealed class WindowedByteSource : IDisposable
     /// </summary>
     public ReadOnlyMemory<byte> GetBytes(long position, int length, ref byte[]? scratch, Window window, object? disposedTarget = null)
     {
+        ObjectDisposedException.ThrowIf(_disposed, disposedTarget ?? this);
         if (InMemory.Array is not null)
         {
-            ObjectDisposedException.ThrowIf(_disposed, disposedTarget ?? this);
             if (position < 0 || position > Length || length > Length - position)
             {
                 throw _profile.CreateOutOfRangeException(position, length);

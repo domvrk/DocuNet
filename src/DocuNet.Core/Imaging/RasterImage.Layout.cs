@@ -206,10 +206,6 @@ public sealed partial class RasterImage
     {
         int width = options.Width;
         int height = options.Height;
-        if (width > 0 && height > 0)
-        {
-            return (width, height);
-        }
 
         if (width == 0 && height == 0)
         {
@@ -244,10 +240,10 @@ public sealed partial class RasterImage
         if ((long)boxWidth * Height <= (long)boxHeight * Width)
         {
             // Width is the limiting side.
-            return (boxWidth, Math.Clamp(RoundScaled(Height, boxWidth, Width), 1, boxHeight));
+            return (boxWidth, RoundScaled(Height, boxWidth, Width));
         }
 
-        return (Math.Clamp(RoundScaled(Width, boxHeight, Height), 1, boxWidth), boxHeight);
+        return (RoundScaled(Width, boxHeight, Height), boxHeight);
     }
 
     /// <summary>The aspect-preserving size that covers the box (capped at the current size without upscaling).</summary>
@@ -266,12 +262,12 @@ public sealed partial class RasterImage
         {
             // Matching the width needs the larger scale.
             width = boxWidth;
-            height = Math.Max(boxHeight, RoundScaledChecked(Height, boxWidth, Width, nameof(boxWidth)));
+            height = RoundScaledChecked(Height, boxWidth, Width, nameof(boxWidth));
         }
         else
         {
             height = boxHeight;
-            width = Math.Max(boxWidth, RoundScaledChecked(Width, boxHeight, Height, nameof(boxHeight)));
+            width = RoundScaledChecked(Width, boxHeight, Height, nameof(boxHeight));
         }
 
         return (width, height);

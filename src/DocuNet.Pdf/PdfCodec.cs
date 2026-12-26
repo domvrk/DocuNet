@@ -175,7 +175,7 @@ public sealed class PdfCodec : IFormatCodec, ILeadingSignatureCodec
         }
 
         int count = Math.Min(requestedCount ?? int.MaxValue, pageTotal - start);
-        var pages = new List<DocumentPage>(Math.Max(count, 0));
+        var pages = new List<DocumentPage>(count);
         for (int i = start; i < start + count; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();

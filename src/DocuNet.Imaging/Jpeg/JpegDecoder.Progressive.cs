@@ -211,7 +211,6 @@ internal sealed partial class JpegDecoder
                 DecodeInterleavedDc();
             }
 
-            CheckEndOfBandRun();
             _reader.FinishScan();
             return _reader.Position;
         }
@@ -305,7 +304,6 @@ internal sealed partial class JpegDecoder
 
             if (_restartInterval > 0 && mcu > 0 && mcu % _restartInterval == 0)
             {
-                CheckEndOfBandRun();
                 _reader.Restart(((mcu / _restartInterval) - 1) % 8);
                 ResetPredictors();
             }
@@ -316,14 +314,6 @@ internal sealed partial class JpegDecoder
             foreach (Component c in _scan)
             {
                 c.DcPredictor = 0;
-            }
-        }
-
-        private readonly void CheckEndOfBandRun()
-        {
-            if (_endOfBandRun > 0)
-            {
-                throw new ImageCodecException("JPEG: an end-of-band run continues past the end of its restart interval or scan");
             }
         }
 

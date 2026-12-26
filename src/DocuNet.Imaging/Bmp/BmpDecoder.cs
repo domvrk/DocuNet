@@ -342,12 +342,12 @@ internal static class BmpDecoder
                 throw new ImageCodecException($"BMP: unsupported DIB header size {size}");
             }
 
-            if (FileHeaderSize + (long)size > data.Length || (size == CoreHeaderSize && data.Length < FileHeaderSize + CoreHeaderSize))
+            if (FileHeaderSize + (long)size > data.Length)
             {
                 throw new ImageCodecException("BMP: the DIB header is truncated");
             }
 
-            long width;
+            int width;
             long height;
             int bitsPerPixel;
             int planes;
@@ -415,7 +415,7 @@ internal static class BmpDecoder
             return new Header
             {
                 Size = size,
-                Width = (int)Math.Clamp(width, int.MinValue, int.MaxValue),
+                Width = width,
                 Height = (int)Math.Clamp(Math.Abs(height), 0, int.MaxValue),
                 TopDown = height < 0,
                 BitsPerPixel = bitsPerPixel,

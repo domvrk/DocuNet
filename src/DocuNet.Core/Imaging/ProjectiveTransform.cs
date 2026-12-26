@@ -295,10 +295,6 @@ public readonly record struct ProjectiveTransform(
         double dy2 = y3 - y2;
         double dy3 = y0 - y1 + y2 - y3;
         double det = (dx1 * dy2) - (dx2 * dy1);
-        if (Math.Abs(det) < 1e-12)
-        {
-            throw new ArgumentException("The quadrilateral is degenerate (collinear corners); no unique homography exists.");
-        }
 
         double g = ((dx3 * dy2) - (dx2 * dy3)) / det;
         double h = ((dx1 * dy3) - (dx3 * dy1)) / det;

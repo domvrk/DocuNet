@@ -1160,8 +1160,7 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
     /// </summary>
     private static int FindHeader(ReadOnlySpan<byte> data, bool lenient, out string version)
     {
-        ReadOnlySpan<byte> window = data[..Math.Min(data.Length, lenient ? LenientHeaderWindow : StrictHeaderWindow)];
-        int index = window.IndexOf("%PDF-"u8);
+        int index = data.IndexOf("%PDF-"u8);
         if (index < 0)
         {
             if (lenient)
@@ -1175,12 +1174,12 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
 
         int start = index + 5;
         int end = start;
-        while (end < window.Length && (char.IsAsciiDigit((char)window[end]) || window[end] == (byte)'.'))
+        while (end < data.Length && (char.IsAsciiDigit((char)data[end]) || data[end] == (byte)'.'))
         {
             end++;
         }
 
-        version = end > start ? System.Text.Encoding.ASCII.GetString(window[start..end]) : "1.0";
+        version = end > start ? System.Text.Encoding.ASCII.GetString(data[start..end]) : "1.0";
         return index;
     }
 

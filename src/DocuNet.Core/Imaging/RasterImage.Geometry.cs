@@ -508,10 +508,6 @@ public sealed partial class RasterImage
         // Energetic: squared magnitude >= threshold² · max (with a hair of slack for rounding), and nonzero.
         long minSquared = Math.Max(1, (long)Math.Ceiling((threshold * threshold * maxSquared) - 1e-6));
         ScanEdgeEnergy(minSquared, out (int Left, int Top, int Right, int Bottom) bounds);
-        if (bounds.Right < bounds.Left)
-        {
-            return CopyImageWithZeroPadding();
-        }
 
         return Crop(bounds.Left, bounds.Top, bounds.Right - bounds.Left + 1, bounds.Bottom - bounds.Top + 1);
     }

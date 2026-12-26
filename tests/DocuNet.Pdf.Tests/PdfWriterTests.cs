@@ -54,8 +54,9 @@ public sealed class PdfWriterTests
     [InlineData(1.0 / 3.0, "0.333333")]
     public void Reals_Use_Invariant_Culture_Without_Exponents(double value, string expected)
     {
-        Assert.Equal(expected, PdfWriter.FormatReal(value));
-        Assert.DoesNotContain("E", expected, StringComparison.OrdinalIgnoreCase);
+        string formatted = PdfWriter.FormatReal(value);
+        Assert.Equal(expected, formatted);
+        Assert.DoesNotContain("E", formatted, StringComparison.OrdinalIgnoreCase);
     }
 
     [Theory]

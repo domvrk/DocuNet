@@ -100,18 +100,9 @@ public sealed class ExtendedFormatRegressionTests
     }
 
     [Fact]
-    public void Gray16_Box_Resize_Rounds_An_Exact_Midpoint_Up()
-    {
-        var image = new RasterImage(2, 1, PixelFormat.Gray16);
-        image.SetPixel64(0, 0, new Rgba64Color(66, 66, 66, 65535));
-        image.SetPixel64(1, 0, new Rgba64Color(67, 67, 67, 65535));
-        Assert.Equal(67, image.Resize(1, 1, ResizeFilter.Box).GetPixel64(0, 0).R); // 66.5 → 67
-    }
-
-    [Fact]
     public void Gray16_Box_Resize_Rounds_Every_Adjacent_Midpoint_Up()
     {
-        for (int v = 0; v < 65535; v += 251)
+        foreach (int v in Enumerable.Range(0, (65535 / 251) + 1).Select(i => i * 251).Prepend(66))
         {
             var image = new RasterImage(2, 1, PixelFormat.Gray16);
             image.SetPixel64(0, 0, new Rgba64Color((ushort)v, (ushort)v, (ushort)v, 65535));

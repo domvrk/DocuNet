@@ -460,7 +460,7 @@ internal static class PngDecoder
         }
 
         state.IccChunkSeen = true;
-        if (state.Palette is not null || state.InIdat || state.IdatEnded || state.CompressedData.Length > 0)
+        if (state.Palette is not null || state.IdatEnded)
         {
             return; // after PLTE or the image data: not a valid iCCP position
         }

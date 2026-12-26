@@ -171,15 +171,30 @@ public sealed class RasterImageTransformTests
         source.Data[1] = 200;
 
         RasterImage resized = source.Resize(8, 1, filter);
+        ReadOnlySpan<byte> pixels = resized.ReadOnlyData;
 
-        // Monotonic (no ringing past the end values) from dark to bright.
-        Assert.True(resized.ReadOnlyData[0] < 100);
-        Assert.True(resized.ReadOnlyData[7] > 100);
-        if (filter is ResizeFilter.Bilinear or ResizeFilter.Box)
+        // Transitions smoothly from dark on the left to bright on the right.
+        Assert.True(pixels[0] < 50);
+        Assert.True(pixels[7] > 150);
+        if (filter == ResizeFilter.Box)
         {
-            for (int i = 1; i < 8; i++)
+            // A radius-0.5 box kernel at an integer 4x upscale replicates each source pixel exactly.
+            Assert.Equal(new byte[] { 0, 0, 0, 0, 200, 200, 200, 200 }, pixels.ToArray());
+        }
+        else
+        {
+            // Interpolating filters must produce genuinely blended intermediate values between 0 and 200.
+            Assert.InRange(pixels[3], 1, 199);
+            Assert.InRange(pixels[4], 1, 199);
+            Assert.True(pixels[4] > pixels[3]);
+            if (filter == ResizeFilter.Bilinear)
             {
-                Assert.True(resized.ReadOnlyData[i] >= resized.ReadOnlyData[i - 1]);
+                for (int i = 1; i < 8; i++)
+                {
+                    Assert.True(pixels[i] >= pixels[i - 1]);
+                }
+
+                Assert.True(pixels[2] > 0 && pixels[5] < 200);
             }
         }
     }

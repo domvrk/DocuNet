@@ -212,11 +212,6 @@ internal static class Stroker
             remainingPhase += period;
         }
 
-        if (!double.IsFinite(remainingPhase))
-        {
-            remainingPhase = 0;
-        }
-
         // The phase lies within one period, so at most two passes over the array reach it (the bound also guards
         // against rounding that keeps the remainder above an element forever).
         for (int step = 0; step < dash.Length * 2 && remainingPhase > dash[index]; step++)

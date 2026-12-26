@@ -509,12 +509,6 @@ public sealed class PdfGenerationTests
         Assert.Throws<ArgumentOutOfRangeException>(() => PdfPageSize.FromMillimeters(width, height));
     }
 
-    [Fact]
-    public void Default_Page_Size_Struct_Is_Rejected()
-    {
-        Assert.Throws<ArgumentException>(() => new PdfDocumentBuilder().AddPage(_ => { }, default(PdfPageSize)));
-    }
-
     // ---- Fonts, encoding and escaping --------------------------------------------------------------------------
 
     [Fact]

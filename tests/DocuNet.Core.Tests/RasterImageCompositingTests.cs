@@ -423,9 +423,12 @@ public sealed class RasterImageCompositingTests
     public void An_Image_Can_Be_Drawn_Onto_Itself()
     {
         RasterImage image = Gradient(5, 4, PixelFormat.Rgba32);
+        RasterImage separate = Gradient(5, 4, PixelFormat.Rgba32);
+        RasterImage expected = image.DrawImage(separate, 1, 0, blendMode: BlendMode.Difference);
         RasterImage result = image.DrawImage(image, 1, 0, blendMode: BlendMode.Difference);
-        Assert.Equal(image.Width, result.Width);
+        RasterImageRotationTests.AssertSameImage(expected, result);
         Assert.Equal(image.GetPixel(0, 0), result.GetPixel(0, 0));
+        Assert.NotEqual(image.GetPixel(1, 0), result.GetPixel(1, 0));
     }
 
     // ---------------------------------------------------------------- Validation

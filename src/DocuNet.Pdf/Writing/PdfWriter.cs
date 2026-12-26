@@ -565,19 +565,11 @@ public sealed class PdfWriter
 
         try
         {
-            // Bytes queued by an asynchronous call that was cancelled before writing them come first.
-            foreach (ReadOnlyMemory<byte> pending in _pending)
-            {
-                _output.Write(pending.Span);
-            }
-
-            _pending.Clear();
             _output.Write(bytes);
         }
         catch
         {
             _faulted = true;
-            _pending.Clear();
             throw;
         }
 
