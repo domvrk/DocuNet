@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using DocuNet.Core.Imaging;
 
 namespace DocuNet.Pdf.Rendering;
@@ -109,34 +111,86 @@ internal sealed class ImageSampler
         return new RasterImage(width, height, PixelFormat.Rgba32, output);
     }
 
+    /// <summary>
+    /// The columns of the image that a device pixel centred at <paramref name="u"/> in the unit square reads. Every pixel
+    /// of a device column (or row, for an image turned by a quarter) has the same ones when the image is parallel to the axes.
+    /// </summary>
+    public SampleRange Columns(double u) => Range(u * _width, _footprintX, _averageX, _width, _image.Width);
+
+    /// <summary>The rows of the image that a device pixel centred at <paramref name="v"/> in the unit square reads.</summary>
+    public SampleRange Rows(double v) => Range((1 - v) * _height, _footprintY, _averageY, _height, _image.Height); // image row 0 is the top (v = 1)
+
     /// <summary>The color and opacity (0–255) at unit square position <c>(u, v)</c>, a device pixel's centre.</summary>
     public (RgbColor Color, int Alpha) Sample(double u, double v)
     {
-        // Image row 0 is the top of the unit square (v = 1).
-        double x = u * _width;
-        double y = (1 - v) * _height;
         if (!_averageX && !_averageY)
         {
-            ReadOnlySpan<byte> nearest = _image.GetReadOnlyRowSpan(Clamp(y, _image.Height)).Slice(Clamp(x, _image.Width) * 4, 4);
+            int row = Clamp((1 - v) * _height, _image.Height);
+            ReadOnlySpan<byte> nearest = _image.GetReadOnlyRowSpan(row).Slice(Clamp(u * _width, _image.Width) * 4, 4);
             return (new RgbColor(nearest[0], nearest[1], nearest[2]), nearest[3]);
         }
 
-        (double left, double right) = Span(x, _footprintX, _averageX, _width, _image.Width);
-        (double top, double bottom) = Span(y, _footprintY, _averageY, _height, _image.Height);
-        int x0 = Clamp(left, _image.Width);
-        int x1 = Math.Clamp((int)Math.Ceiling(right), x0 + 1, _image.Width);
-        int y0 = Clamp(top, _image.Height);
-        int y1 = Math.Clamp((int)Math.Ceiling(bottom), y0 + 1, _image.Height);
+        Span<byte> pixel = stackalloc byte[4];
+        Average(Columns(u), Rows(v), pixel);
+        return (new RgbColor(pixel[0], pixel[1], pixel[2]), pixel[3]);
+    }
 
-        double weights = 0, alphas = 0, red = 0, green = 0, blue = 0;
-        for (int sy = y0; sy < y1; sy++)
+    /// <summary>
+    /// Writes one device row of an image parallel to the axes as RGBA. Pixel <c>i</c> covers the image columns
+    /// <paramref name="across"/><c>[i]</c> and the image rows <paramref name="line"/>, or the other way round when the image
+    /// is <paramref name="turned"/> by a quarter. A pixel whose range is empty becomes transparent.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)] // the first pages a process renders spend their time in this loop
+    public void SampleRow(ReadOnlySpan<SampleRange> across, in SampleRange line, bool turned, Span<byte> output)
+    {
+        if (!_averageX && !_averageY)
         {
-            double weightY = Math.Min(bottom, sy + 1) - Math.Max(top, sy);
-            ReadOnlySpan<byte> row = _image.GetReadOnlyRowSpan(sy);
-            for (int sx = x0; sx < x1; sx++)
+            ReadOnlySpan<uint> samples = MemoryMarshal.Cast<byte, uint>(_image.ReadOnlyData);
+            Span<uint> pixels = MemoryMarshal.Cast<byte, uint>(output)[..across.Length];
+            int first = turned ? line.Start : line.Start * _image.Width;
+            int step = turned ? _image.Width : 1;
+            for (int i = 0; i < across.Length; i++)
             {
-                double weight = (Math.Min(right, sx + 1) - Math.Max(left, sx)) * weightY;
-                int s = sx * 4;
+                pixels[i] = across[i].IsEmpty ? 0 : samples[first + (across[i].Start * step)];
+            }
+
+            return;
+        }
+
+        for (int i = 0; i < across.Length; i++)
+        {
+            Span<byte> pixel = output.Slice(i * 4, 4);
+            if (across[i].IsEmpty)
+            {
+                pixel.Clear();
+            }
+            else if (turned)
+            {
+                Average(line, across[i], pixel);
+            }
+            else
+            {
+                Average(across[i], line, pixel);
+            }
+        }
+    }
+
+    /// <summary>Writes the opacity-weighted average of the samples in <paramref name="columns"/> and <paramref name="rows"/> as RGBA.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)] // as for SampleRow
+    private void Average(in SampleRange columns, in SampleRange rows, Span<byte> pixel)
+    {
+        double weights = 0, alphas = 0, red = 0, green = 0, blue = 0;
+        int offset = columns.Start * 4;
+        int length = (columns.End - columns.Start) * 4;
+        int lastRow = rows.End - 1;
+        double weightY = rows.First;
+        for (int sy = rows.Start; sy <= lastRow; sy++, weightY = sy == lastRow ? rows.Last : 1)
+        {
+            ReadOnlySpan<byte> row = _image.ReadOnlyData.Slice((sy * _image.Stride) + offset, length);
+            double weightX = columns.First;
+            for (int s = 0; s + 3 < row.Length; s += 4, weightX = s + 4 == length ? columns.Last : 1)
+            {
+                double weight = weightX * weightY;
                 double alpha = row[s + 3] * weight;
                 weights += weight;
                 alphas += alpha;
@@ -146,25 +200,40 @@ internal sealed class ImageSampler
             }
         }
 
-        return alphas > 0 && weights > 0
-            ? (new RgbColor(ToByte(red / alphas), ToByte(green / alphas), ToByte(blue / alphas)), ToByte(alphas / weights))
-            : (RgbColor.Black, 0);
+        if (alphas > 0 && weights > 0)
+        {
+            pixel[0] = ToByte(red / alphas);
+            pixel[1] = ToByte(green / alphas);
+            pixel[2] = ToByte(blue / alphas);
+            pixel[3] = ToByte(alphas / weights);
+        }
+        else
+        {
+            pixel.Clear();
+        }
     }
 
-    /// <summary>The covered interval of one axis, clipped to the image; one whole sample when the axis is not averaged.</summary>
-    private static (double Start, double End) Span(double centre, double footprint, bool average, double size, int samples)
+    /// <summary>The samples of one axis covered by a footprint, clipped to the image; one whole sample when the axis is not averaged.</summary>
+    private static SampleRange Range(double centre, double footprint, bool average, double size, int samples)
     {
         if (!average)
         {
             int nearest = Clamp(centre, samples);
-            return (nearest, nearest + 1);
+            return new SampleRange(nearest, nearest + 1, 1, 1);
         }
 
-        return (Math.Max(0, centre - (footprint / 2)), Math.Min(size, centre + (footprint / 2)));
+        double left = Math.Max(0, centre - (footprint / 2));
+        double right = Math.Min(size, centre + (footprint / 2));
+        int start = Clamp(left, samples);
+        int end = Math.Clamp((int)Math.Ceiling(right), start + 1, samples);
+        return new SampleRange(start, end, Overlap(start), Overlap(end - 1));
+
+        double Overlap(int sample) => Math.Min(right, sample + 1) - Math.Max(left, sample);
     }
 
     private static int Clamp(double position, int size) => Math.Clamp((int)position, 0, size - 1);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static byte ToByte(double value) => (byte)Math.Clamp(value + 0.5, 0, 255);
 
     private static int CeilingDivide(int value, int divisor) => (int)(((long)value + divisor - 1) / divisor);
@@ -178,5 +247,15 @@ internal sealed class ImageSampler
         }
 
         return factor;
+    }
+
+    /// <summary>
+    /// The samples <c>Start</c> to <c>End</c> (exclusive) of one axis that a device pixel reads, with the parts of the first
+    /// and the last one that it covers; it covers those between completely. The default value reads nothing.
+    /// </summary>
+    public readonly record struct SampleRange(int Start, int End, double First, double Last)
+    {
+        /// <summary>True for a pixel outside the image.</summary>
+        public bool IsEmpty => End == 0;
     }
 }

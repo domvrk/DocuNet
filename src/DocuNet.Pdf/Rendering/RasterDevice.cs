@@ -34,6 +34,8 @@ internal sealed class RasterDevice : IRenderDevice
     private readonly Dictionary<PdfStream, RasterImage?> _images = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<(PdfStream Image, int FactorX, int FactorY), RasterImage> _reducedImages = []; // PdfStream compares by reference
     private readonly PdfIccProfileCache _iccProfiles;
+    private ImageSampler.SampleRange[] _imageColumns = []; // scratch of PaintAlignedImage, as is _imageRow
+    private byte[] _imageRow = [];
 
     /// <param name="canvas">The RGB24 canvas (already filled with the page background).</param>
     /// <param name="pageToDevice">Maps page space (points) to canvas pixels.</param>
@@ -191,6 +193,12 @@ internal sealed class RasterDevice : IRenderDevice
         _budget.AddWork(area.Area);
         var paint = new ImagePaint(
             CreateSampler(rgba, inverse, isInline ? null : image.Stream, area.Area), inverse, image.IsImageMask, state.FillColor, state.FillAlpha);
+        if (inverse is { B: 0, C: 0 } or { A: 0, D: 0 })
+        {
+            PaintAlignedImage(paint, clip, area);
+            return;
+        }
+
         for (int y = area.Y0; y < area.Y1; y++)
         {
             _budget.CancellationToken.ThrowIfCancellationRequested();
@@ -315,7 +323,7 @@ internal sealed class RasterDevice : IRenderDevice
     /// Paints one canvas row of an image: every pixel whose centre maps into the unit square takes the image color there
     /// (the fill color for stencil masks) with the image's opacity.
     /// </summary>
-    private void PaintImageRow(ImagePaint paint, ClipRegion clip, int y, int x0, int x1)
+    private void PaintImageRow(in ImagePaint paint, ClipRegion clip, int y, int x0, int x1)
     {
         Span<byte> row = _canvas.GetRowSpan(y);
         ReadOnlySpan<byte> mask = clip.MaskRow(y);
@@ -329,18 +337,99 @@ internal sealed class RasterDevice : IRenderDevice
             }
 
             (RgbColor color, int alpha) = paint.Sampler.Sample(u, v);
-            if (paint.Opacity < 1)
-            {
-                alpha = (int)((alpha * paint.Opacity) + 0.5);
-            }
-
-            if (!mask.IsEmpty)
-            {
-                alpha = ((alpha * mask[x - clip.Bounds.X0]) + 127) / 255;
-            }
-
-            Blend(row, x * 3, paint.IsStencil ? paint.Fill : color, alpha);
+            BlendImagePixel(row, x * 3, paint, color, alpha, mask.IsEmpty ? (byte)255 : mask[x - clip.Bounds.X0]);
         }
+    }
+
+    /// <summary>
+    /// Paints an image drawn parallel to the axes (scaled, mirrored or turned by quarter turns) with the same result as
+    /// <see cref="PaintImageRow"/>: there <c>u</c> depends on the canvas column alone and <c>v</c> on the row alone (or the
+    /// other way round, for an odd number of quarter turns), so the samples each column reads are found once for all rows.
+    /// </summary>
+    private void PaintAlignedImage(in ImagePaint paint, ClipRegion clip, PixelRect area)
+    {
+        ImageSampler sampler = paint.Sampler;
+        PdfMatrix inv = paint.Inverse;
+        bool turned = inv is { A: 0, D: 0 };
+        if (_imageColumns.Length < area.Width)
+        {
+            // At least doubled, as growing to each width in turn would allocate quadratically; the area never exceeds the canvas.
+            int capacity = Math.Min(Math.Max(area.Width, _imageColumns.Length * 2), _canvas.Width);
+            _imageColumns = new ImageSampler.SampleRange[capacity];
+            _imageRow = new byte[capacity * 4];
+        }
+
+        Span<byte> pixels = _imageRow.AsSpan(0, area.Width * 4);
+        Span<ImageSampler.SampleRange> columns = _imageColumns.AsSpan(0, area.Width);
+        (double u, double v) = inv.Apply(area.X0 + 0.5, area.Y0 + 0.5);
+        double position = turned ? v : u;
+        double step = turned ? inv.B : inv.A;
+        for (int i = 0; i < columns.Length; i++, position += step) // stepped, not multiplied, to round as PaintImageRow does
+        {
+            columns[i] = SamplesAt(position, turned);
+        }
+
+        for (int y = area.Y0; y < area.Y1; y++)
+        {
+            _budget.CancellationToken.ThrowIfCancellationRequested();
+            (u, v) = inv.Apply(area.X0 + 0.5, y + 0.5);
+            ImageSampler.SampleRange line = SamplesAt(turned ? u : v, !turned);
+            if (!line.IsEmpty)
+            {
+                sampler.SampleRow(columns, line, turned, pixels);
+                PaintSampledRow(paint, clip, y, area.X0, pixels);
+            }
+        }
+
+        // The rows or columns of the image read at a position in the unit square; none outside it (or for NaN).
+        ImageSampler.SampleRange SamplesAt(double at, bool rows)
+        {
+            if (!(at >= 0 && at < 1))
+            {
+                return default;
+            }
+
+            return rows ? sampler.Rows(at) : sampler.Columns(at);
+        }
+    }
+
+    /// <summary>
+    /// Blends RGBA <paramref name="pixels"/> sampled from an image onto canvas row <paramref name="y"/> from column
+    /// <paramref name="x0"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)] // the first pages a process renders spend their time in this loop
+    private void PaintSampledRow(in ImagePaint paint, ClipRegion clip, int y, int x0, ReadOnlySpan<byte> pixels)
+    {
+        int width = pixels.Length / 4;
+        Span<byte> row = _canvas.GetRowSpan(y).Slice(x0 * 3, width * 3);
+        ReadOnlySpan<byte> mask = clip.MaskRow(y);
+        if (!mask.IsEmpty)
+        {
+            mask = mask.Slice(x0 - clip.Bounds.X0, width);
+        }
+
+        for (int i = 0; i < width; i++)
+        {
+            ReadOnlySpan<byte> pixel = pixels.Slice(i * 4, 4);
+            BlendImagePixel(row, i * 3, paint, new RgbColor(pixel[0], pixel[1], pixel[2]), pixel[3], mask.IsEmpty ? (byte)255 : mask[i]);
+        }
+    }
+
+    /// <summary>Blends one image sample through the image's opacity and the clip's <paramref name="coverage"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void BlendImagePixel(Span<byte> row, int offset, in ImagePaint paint, RgbColor color, int alpha, byte coverage)
+    {
+        if (paint.Opacity < 1)
+        {
+            alpha = (int)((alpha * paint.Opacity) + 0.5);
+        }
+
+        if (coverage < 255)
+        {
+            alpha = ((alpha * coverage) + 127) / 255; // full coverage changes nothing
+        }
+
+        Blend(row, offset, paint.IsStencil ? paint.Fill : color, alpha);
     }
 
     /// <summary>
