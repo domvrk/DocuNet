@@ -116,6 +116,17 @@ internal sealed class PdfByteSource
         return one[0];
     }
 
+    /// <summary>
+    /// Has the stream's read window cover the part of a range that lies inside the view, so that the reads of that range
+    /// which follow take at most one read of the stream together. Does nothing for in-memory data.
+    /// </summary>
+    /// <exception cref="PdfParseException">The stream ended early.</exception>
+    public void Prefetch(long position, int length)
+    {
+        long start = Math.Clamp(position, 0, Length);
+        long end = Math.Clamp(position + length, start, Length);
+        _backend?.Prefetch(_start + start, (int)(end - start));
+    }
 
     /// <summary>
     /// Runs <paramref name="parse"/> on a lexer positioned at <paramref name="offset"/>, growing the window and
@@ -462,6 +473,21 @@ internal sealed class PdfStreamBackend : IDisposable
         {
             _source.EnsureReadable(this);
             _source.Read(position, destination, this);
+        }
+    }
+
+    /// <summary>
+    /// Has the window cover a range inside the file that is smaller than the window, for the <see cref="Read"/> calls
+    /// that follow. Does nothing when the whole file is in memory.
+    /// </summary>
+    /// <exception cref="PdfParseException">The stream ended early.</exception>
+    /// <exception cref="ObjectDisposedException">The backend or the caller's stream is closed.</exception>
+    public void Prefetch(long position, int length)
+    {
+        lock (_sync)
+        {
+            _source.EnsureReadable(this);
+            _source.Prefetch(position, length, this);
         }
     }
 
