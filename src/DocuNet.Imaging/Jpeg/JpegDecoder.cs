@@ -729,9 +729,19 @@ internal sealed partial class JpegDecoder
         }
 
         byte[] rgb = new byte[ImageIO.CheckPixelBuffer(width, height, PixelFormat.Rgb24, _limits, Fmt)];
-        bool isRgb = _adobeTransform >= 0 || _colorTransform is null
-            ? _adobeTransform == 0 || (comps[0].Id == 'R' && comps[1].Id == 'G' && comps[2].Id == 'B')
-            : _colorTransform == 0;
+        bool isRgb;
+        if (_adobeTransform >= 0)
+        {
+            isRgb = _adobeTransform == 0;
+        }
+        else if (_colorTransform is not null)
+        {
+            isRgb = _colorTransform == 0;
+        }
+        else
+        {
+            isRgb = comps[0].Id == 'R' && comps[1].Id == 'G' && comps[2].Id == 'B';
+        }
 
         int[][] columns = SampleColumns(frame);
 

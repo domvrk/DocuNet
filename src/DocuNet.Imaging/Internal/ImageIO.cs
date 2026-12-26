@@ -161,7 +161,13 @@ internal static class ImageIO
         long stride = pixelFormat == PixelFormat.Mono1
             ? (width + 7L) / 8
             : (long)width * (pixelFormat.GetBitsPerPixel() / 8);
-        return CheckBuffer(stride * height, limits, format, "pixel buffer");
+        Int128 bytes = (Int128)stride * height;
+        if (bytes < 0 || bytes > limits.MaxPixelBufferBytes || bytes > Array.MaxLength)
+        {
+            throw ImageCodecException.PixelLimitExceeded($"{format}: pixel buffer of {bytes} bytes exceeds the {limits.MaxPixelBufferBytes} byte limit");
+        }
+
+        return (int)bytes;
     }
 
     /// <summary>How many bytes are inflated between two checks of the cancellation token.</summary>

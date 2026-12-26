@@ -301,6 +301,56 @@ public sealed class JpegCodecTests
     }
 
     [Fact]
+    public void Adobe_App14_Transform_Takes_Precedence_Over_Rgb_Component_Ids()
+    {
+        // Three uniform planes storing (Y=80, Cb=200, Cr=50): in raw RGB that is (80, 200, 50),
+        // whereas YCbCr->RGB produces (~0, ~111, ~208).
+        RasterImage[] planes =
+        [
+            JpegTestWriter.Plane(8, 8, (_, _) => 80),
+            JpegTestWriter.Plane(8, 8, (_, _) => 200),
+            JpegTestWriter.Plane(8, 8, (_, _) => 50),
+        ];
+
+        byte[] withAdobeYcc = JpegTestWriter.Merge(planes, progressive: false, extraSegments: JpegTestWriter.Adobe(1));
+        PatchThreeComponentIdsToRgb(withAdobeYcc);
+
+        // Adobe APP14 transform = 1 must take precedence over 'R','G','B' component IDs and decode as YCbCr.
+        RasterImage decodedYcc = DecodeSingle(_codec, withAdobeYcc);
+        AssertColorNear(new RgbaColor(0, 111, 208), decodedYcc.GetPixel(4, 4), 2);
+
+        // Without Adobe APP14 (and without an external ColorTransform), 'R','G','B' component IDs decode as RGB.
+        byte[] withoutAdobe = JpegTestWriter.Merge(planes, progressive: false);
+        PatchThreeComponentIdsToRgb(withoutAdobe);
+        RasterImage decodedRgb = DecodeSingle(_codec, withoutAdobe);
+        AssertColorNear(new RgbaColor(80, 200, 50), decodedRgb.GetPixel(4, 4), 2);
+
+        // An external ColorTransform = 1 also overrides 'R','G','B' component IDs when no Adobe marker is present.
+        RasterImage decodedHintYcc = JpegDecoder.Decode(withoutAdobe, ImageDecodeLimits.Default, colorTransform: 1);
+        AssertColorNear(new RgbaColor(0, 111, 208), decodedHintYcc.GetPixel(4, 4), 2);
+    }
+
+    private static void PatchThreeComponentIdsToRgb(byte[] jpeg)
+    {
+        ReadOnlySpan<byte> rgbIds = "RGB"u8;
+        int scanIndex = 0;
+        foreach ((byte marker, int start, int _) in JpegTestWriter.Segments(jpeg))
+        {
+            if (marker == 0xC0)
+            {
+                for (int i = 0; i < 3; i++)
+                {
+                    jpeg[start + 10 + (i * 3)] = rgbIds[i];
+                }
+            }
+            else if (marker == 0xDA)
+            {
+                jpeg[start + 5] = rgbIds[scanIndex++];
+            }
+        }
+    }
+
+    [Fact]
     public void Encoder_Enforces_The_16_Bit_Frame_Dimensions()
     {
         RasterImage widest = new(65535, 1, PixelFormat.Gray8);

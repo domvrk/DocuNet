@@ -1,3 +1,4 @@
+using DocuNet.Core.Imaging;
 using DocuNet.Imaging.Internal;
 using DocuNet.Imaging.Tiff;
 using Xunit;
@@ -122,6 +123,23 @@ public sealed class InputLimitTests
         AssertLimitExceeded(Assert.Throws<ImageCodecException>(() => ImageIO.ReadAll(huge, unlimited, "TEST")));
         AssertLimitExceeded(await Assert.ThrowsAsync<ImageCodecException>(() => ImageIO.ReadAllAsync(huge, unlimited, "TEST", default).AsTask()));
         Assert.Equal(0, huge.Reads);
+    }
+
+    [Theory]
+    [InlineData(1_518_494_220, 1_518_506_280, PixelFormat.Rgba64)] // 8 bpp: unchecked stride * height wraps mod 2^64 to 61,184 bytes
+    [InlineData(1_753_466_347, 1_753_359_767, PixelFormat.Rgb48)]  // 6 bpp: unchecked stride * height wraps mod 2^64 to 15,278 bytes
+    public void CheckPixelBuffer_Rejects_Dimensions_Whose_Byte_Count_Overflows_Int64(int width, int height, PixelFormat format)
+    {
+        var limits = new ImageDecodeLimits
+        {
+            MaxWidth = int.MaxValue,
+            MaxHeight = int.MaxValue,
+            MaxPixelBufferBytes = ImageDecodeLimits.Default.MaxPixelBufferBytes,
+        };
+
+        ImageCodecException ex = Assert.Throws<ImageCodecException>(() => ImageIO.CheckPixelBuffer(width, height, format, limits, "TEST"));
+        Assert.True(ex.IsLimitExceeded, ex.Message);
+        Assert.True(ex.IsPixelLimitExceeded, ex.Message);
     }
 
     private static void AssertLimitExceeded(ImageCodecException exception) =>
