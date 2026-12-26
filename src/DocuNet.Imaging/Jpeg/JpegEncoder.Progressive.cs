@@ -50,16 +50,11 @@ internal sealed partial class JpegEncoder
     /// Huffman tables are built (so they cover exactly the symbols used, including the <c>EOBn</c> runs the Annex K tables
     /// lack), and once to write it.
     /// </summary>
-    private void WriteProgressiveScans(Plane[] planes, int mcusX, int mcusY, int h, int v, byte[] lumaQuant, byte[] chromaQuant, int restartInterval)
+    private void WriteProgressiveScans(McuGrid grid, int restartInterval)
     {
-        var components = new CoefficientPlane[planes.Length];
-        for (int i = 0; i < planes.Length; i++)
-        {
-            components[i] = CoefficientPlane.Transform(
-                planes[i], i == 0 ? h : 1, i == 0 ? v : 1, mcusX, mcusY, i == 0 ? lumaQuant : chromaQuant, _cancellationToken);
-        }
-
-        foreach (ProgressiveScan scan in planes.Length == 1 ? GrayScans : ColorScans)
+        CoefficientPlane[] components = CoefficientPlane.Transform(grid, _cancellationToken);
+        using var bits = new JpegBitBuffer();
+        foreach (ProgressiveScan scan in components.Length == 1 ? GrayScans : ColorScans)
         {
             CoefficientPlane[] selected = scan.Component is { } only ? [components[only]] : components;
             bool codesSymbols = scan.Start > 0 || scan.High == 0; // a DC refinement scan holds raw bits only
@@ -74,18 +69,18 @@ internal sealed partial class JpegEncoder
                     counts[t] = new long[256];
                 }
 
-                new ProgressiveScanWriter(this, scan, counts, tables: null).Write(selected, mcusX, mcusY, restartInterval);
+                new ProgressiveScanWriter(this, grid, bits, scan, counts, tables: null).Write(selected, restartInterval);
                 for (int t = 0; t < tables.Length; t++)
                 {
-                    (byte[] bits, byte[] values) = OptimalHuffmanTable(counts[t]);
-                    WriteHuffmanTable((byte)((scan.Start > 0 ? 0x10 : 0x00) | t), bits, values);
-                    tables[t] = HuffmanCode.Build(bits, values);
+                    (byte[] lengths, byte[] values) = OptimalHuffmanTable(counts[t]);
+                    WriteHuffmanTable((byte)((scan.Start > 0 ? 0x10 : 0x00) | t), lengths, values);
+                    tables[t] = HuffmanCode.Build(lengths, values);
                 }
             }
 
             WriteProgressiveScanHeader(scan, components.Length, codesSymbols);
-            new ProgressiveScanWriter(this, scan, counts: null, tables).Write(selected, mcusX, mcusY, restartInterval);
-            FlushBits();
+            new ProgressiveScanWriter(this, grid, bits, scan, counts: null, tables).Write(selected, restartInterval);
+            EndScan();
         }
     }
 
@@ -238,6 +233,9 @@ internal sealed partial class JpegEncoder
     private sealed class CoefficientPlane
     {
         private short[] _coefficients = [];
+
+        /// <summary>For every block, the positions of its nonzero coefficients as a bit mask.</summary>
+        private ulong[] _nonzero = [];
         private int _stride;
 
         /// <summary>Horizontal and vertical blocks per MCU.</summary>
@@ -250,83 +248,135 @@ internal sealed partial class JpegEncoder
 
         public ReadOnlySpan<short> Block(int x, int y) => _coefficients.AsSpan(((y * _stride) + x) * 64, 64);
 
+        public ulong Nonzero(int x, int y) => _nonzero[(y * _stride) + x];
+
+        /// <summary>Transforms all components of the image, on several threads when it is large.</summary>
         /// <exception cref="ImageCodecException">The coefficients do not fit into one array.</exception>
-        public static CoefficientPlane Transform(
-            Plane plane, int h, int v, int mcusX, int mcusY, byte[] quant, CancellationToken cancellationToken)
+        public static CoefficientPlane[] Transform(McuGrid grid, CancellationToken cancellationToken)
         {
-            int stride = mcusX * h;
-            int rows = mcusY * v;
-            long count = (long)stride * rows * 64;
+            var planes = new CoefficientPlane[grid.Components];
+            for (int c = 0; c < planes.Length; c++)
+            {
+                planes[c] = Create(grid, c);
+            }
+
+            if (grid.Workers > 1)
+            {
+                grid.ForEach(grid.McusY, (samples, row) => TransformRow(planes, samples, row, grid, cancellationToken));
+            }
+            else
+            {
+                using var samples = new McuRow(grid);
+                for (int row = 0; row < grid.McusY; row++)
+                {
+                    TransformRow(planes, samples, row, grid, cancellationToken);
+                }
+            }
+
+            return planes;
+        }
+
+        private static CoefficientPlane Create(McuGrid grid, int component)
+        {
+            int h = component == 0 ? grid.H : 1;
+            int v = component == 0 ? grid.V : 1;
+            int stride = grid.McusX * h;
+            long count = (long)stride * grid.McusY * v * 64;
             if (count > Array.MaxLength)
             {
                 throw new ImageCodecException($"JPEG: the image needs {count} coefficients per component, too many for progressive encoding");
             }
 
-            var result = new CoefficientPlane
+            // A chroma sample covers H x V pixels; an incomplete box at the edge still gives one.
+            int samplesPerBlockX = 8 * grid.H / h;
+            int samplesPerBlockY = 8 * grid.V / v;
+            return new CoefficientPlane
             {
                 H = h,
                 V = v,
-                BlocksX = (plane.Width + 7) / 8,
-                BlocksY = (plane.Height + 7) / 8,
+                BlocksX = (grid.Source.Width + samplesPerBlockX - 1) / samplesPerBlockX,
+                BlocksY = (grid.Source.Height + samplesPerBlockY - 1) / samplesPerBlockY,
                 _stride = stride,
                 _coefficients = new short[count],
+                _nonzero = new ulong[count / 64],
             };
+        }
 
-            Span<float> samples = stackalloc float[64];
-            Span<float> transformed = stackalloc float[64];
-            Span<int> quantized = stackalloc int[64];
-            int position = 0;
-            for (int y = 0; y < rows; y++)
+        private static void TransformRow(
+            CoefficientPlane[] planes, McuRow samples, int mcuY, McuGrid grid, CancellationToken cancellationToken)
+        {
+            samples.Load(mcuY, 0, grid.McusX, cancellationToken);
+            for (int c = 0; c < planes.Length; c++)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                for (int x = 0; x < stride; x++)
+                CoefficientPlane plane = planes[c];
+                int blocks = plane._stride * plane.V;
+                Span<short> row = plane._coefficients.AsSpan(mcuY * blocks * 64, blocks * 64);
+                Span<ulong> nonzero = plane._nonzero.AsSpan(mcuY * blocks, blocks);
+                for (int b = 0; b < blocks; b++)
                 {
-                    plane.LoadBlock(x * 8, y * 8, samples);
-                    JpegDct.Forward(samples, transformed);
-                    Quantize(transformed, quant, quantized);
-                    foreach (int value in quantized)
+                    if (b % McusPerCancellationCheck == 0)
                     {
-                        result._coefficients[position++] = (short)value;
+                        cancellationToken.ThrowIfCancellationRequested();
                     }
+
+                    nonzero[b] = samples.Transform(c, b % plane._stride, b / plane._stride, row.Slice(b * 64, 64));
                 }
             }
-
-            return result;
         }
     }
 
     /// <summary>Codes one progressive scan, either counting its Huffman symbols or writing them.</summary>
-    private sealed class ProgressiveScanWriter(JpegEncoder encoder, ProgressiveScan scan, long[][]? counts, HuffmanCode[]? tables)
+    private sealed class ProgressiveScanWriter(
+        JpegEncoder encoder, McuGrid grid, JpegBitBuffer bits, ProgressiveScan scan, long[][]? counts, HuffmanCode[]? tables)
     {
-        /// <summary>Correction bits of the blocks in the pending end-of-band run, written right after its symbol.</summary>
-        private readonly List<byte> _pendingCorrections = [];
+        /// <summary>
+        /// More than what is written between two calls of <see cref="JpegBitBuffer.Reserve"/> at most, which is a block with
+        /// 63 coefficients: a code of up to 16 bits for each and for the pending end-of-band run, up to 14 bits of extra data
+        /// with each, and 63 correction bits. Correction bits of earlier blocks are reserved apart.
+        /// </summary>
+        private const int MaxBlockBytes = 512;
 
-        /// <summary>Correction bits passed since the last symbol of the current block.</summary>
-        private readonly List<byte> _blockCorrections = [];
+        /// <summary>How many bytes are gathered before they are written to the file.</summary>
+        private const int WriteThreshold = 32 * 1024;
+
+        /// <summary>The coefficients of the scan's band as a bit mask.</summary>
+        private readonly ulong _band = (ulong.MaxValue << scan.Start) & (ulong.MaxValue >> (63 - scan.End));
+
+        /// <summary>Correction bits of the blocks in the pending end-of-band run, written right after its symbol.</summary>
+        private readonly List<(ulong Bits, int Count)> _pendingCorrections = [];
         private readonly int[] _predictors = new int[4];
         private int _endOfBandRun;
 
-        public void Write(CoefficientPlane[] components, int mcusX, int mcusY, int restartInterval)
+        public void Write(CoefficientPlane[] components, int restartInterval)
         {
             CoefficientPlane first = components[0];
             bool single = components.Length == 1;
-            int unitsX = single ? first.BlocksX : mcusX;
-            int total = unitsX * (single ? first.BlocksY : mcusY);
+            int unitsX = single ? first.BlocksX : grid.McusX;
+            int total = unitsX * (single ? first.BlocksY : grid.McusY);
             for (int n = 0; n < total; n++)
             {
                 if (n % McusPerCancellationCheck == 0)
                 {
                     encoder._cancellationToken.ThrowIfCancellationRequested();
+                    if (bits.Bytes.Length >= WriteThreshold)
+                    {
+                        WriteOut();
+                    }
                 }
 
                 if (restartInterval > 0 && n > 0 && n % restartInterval == 0)
                 {
-                    Restart(((n / restartInterval) - 1) % 8);
+                    Restart();
+                }
+
+                if (tables is not null)
+                {
+                    bits.Reserve(MaxBlockBytes);
                 }
 
                 if (scan.Start > 0)
                 {
-                    WriteAc(first.Block(n % unitsX, n / unitsX));
+                    WriteAc(first.Block(n % unitsX, n / unitsX), first.Nonzero(n % unitsX, n / unitsX) & _band);
                 }
                 else if (single)
                 {
@@ -339,6 +389,14 @@ internal sealed partial class JpegEncoder
             }
 
             WriteEndOfBandRun();
+            WriteOut();
+        }
+
+        private void WriteOut()
+        {
+            bits.EndInterval();
+            encoder.Append(bits);
+            bits.Clear();
         }
 
         private void WriteDcMcu(CoefficientPlane[] components, int mcuX, int mcuY)
@@ -353,14 +411,13 @@ internal sealed partial class JpegEncoder
             }
         }
 
-        private void Restart(int number)
+        private void Restart()
         {
             WriteEndOfBandRun();
             Array.Clear(_predictors);
             if (tables is not null)
             {
-                encoder.FlushBits();
-                encoder.Write([0xFF, (byte)(0xD0 + number)]);
+                bits.EndInterval();
             }
         }
 
@@ -369,106 +426,118 @@ internal sealed partial class JpegEncoder
             int shifted = value >> scan.Low; // arithmetic shift: the DC point transform (T.81 G.1.2.1)
             if (scan.High != 0)
             {
-                WriteBits(shifted & 1, 1);
+                WriteBits((uint)shifted & 1, 1);
                 return;
             }
 
             int diff = shifted - _predictors[component];
             _predictors[component] = shifted;
-            int size = BitSize(diff);
-            WriteSymbol(component == 0 ? 0 : 1, size);
-            WriteValue(diff, size);
+            int size = JpegSamples.BitSize(diff);
+            WriteSymbol(component == 0 ? 0 : 1, size, diff, size);
         }
 
-        private void WriteAc(ReadOnlySpan<short> block)
+        /// <param name="block">The coefficients of the block.</param>
+        /// <param name="nonzero">The positions of the nonzero ones in the band of the scan.</param>
+        private void WriteAc(ReadOnlySpan<short> block, ulong nonzero)
         {
-            if (scan.High == 0)
+            ulong coded = AtLeast(block, nonzero, 1 << scan.Low);
+            if (coded == 0)
             {
-                WriteAcFirst(block);
+                ExtendEndOfBandRun();
+            }
+            else if (scan.High == 0)
+            {
+                WriteAcFirst(block, coded);
             }
             else
             {
-                WriteAcRefinement(block);
+                WriteAcRefinement(block, coded);
             }
         }
 
-        private void WriteAcFirst(ReadOnlySpan<short> block)
+        /// <summary>The positions among <paramref name="nonzero"/> of the coefficients with a magnitude of <paramref name="minimum"/> or more.</summary>
+        private ulong AtLeast(ReadOnlySpan<short> block, ulong nonzero, int minimum)
         {
-            int run = 0;
-            for (int k = scan.Start; k <= scan.End; k++)
+            if (minimum == 1 || nonzero == 0)
             {
-                int value = block[k] / (1 << scan.Low); // rounds toward zero: the AC point transform
-                if (value == 0)
-                {
-                    run++;
-                    continue;
-                }
+                return nonzero;
+            }
 
-                WriteEndOfBandRun();
+            return grid.Vectors ? JpegVectorSamples.AtLeast(block, minimum) & nonzero : JpegSamples.AtLeast(block, nonzero, minimum);
+        }
+
+        private void WriteAcFirst(ReadOnlySpan<short> block, ulong nonzero)
+        {
+            WriteEndOfBandRun();
+            int previous = scan.Start - 1;
+            for (ulong left = nonzero; left != 0; left &= left - 1)
+            {
+                int k = BitOperations.TrailingZeroCount(left);
+                int run = k - previous - 1;
                 for (; run > 15; run -= 16)
                 {
                     WriteSymbol(0, 0xF0); // ZRL: sixteen zeros
                 }
 
-                int size = BitSize(value);
-                WriteSymbol(0, (run << 4) | size);
-                WriteValue(value, size);
-                run = 0;
+                int value = block[k] / (1 << scan.Low); // rounds toward zero: the AC point transform
+                int size = JpegSamples.BitSize(value);
+                WriteSymbol(0, (run << 4) | size, value, size);
+                previous = k;
             }
 
-            if (run > 0)
+            if (previous < scan.End)
             {
                 ExtendEndOfBandRun();
             }
         }
 
-        private void WriteAcRefinement(ReadOnlySpan<short> block)
+        private void WriteAcRefinement(ReadOnlySpan<short> block, ulong nonzero)
         {
-            // The last coefficient that becomes nonzero in this scan: zero runs after it belong to the end of the band.
-            int lastNew = -1;
-            for (int k = scan.Start; k <= scan.End; k++)
-            {
-                if (Math.Abs(block[k]) >> scan.Low == 1)
-                {
-                    lastNew = k;
-                }
-            }
+            // The coefficients that become nonzero in this scan: zero runs after the last one belong to the end of the band.
+            ulong becoming = nonzero & ~AtLeast(block, nonzero, 2 << scan.Low);
 
+            // Correction bits passed since the last symbol of this block.
+            ulong corrections = 0;
+            int correctionCount = 0;
             int run = 0;
-            for (int k = scan.Start; k <= scan.End; k++)
+            int previous = scan.Start - 1;
+            for (ulong left = nonzero; left != 0; left &= left - 1)
             {
-                int magnitude = Math.Abs(block[k]) >> scan.Low;
-                if (magnitude == 0)
-                {
-                    run++;
-                    continue;
-                }
-
-                while (run > 15 && k <= lastNew)
+                int k = BitOperations.TrailingZeroCount(left);
+                run += k - previous - 1;
+                previous = k;
+                while (run > 15 && (becoming & left) != 0)
                 {
                     WriteEndOfBandRun();
                     WriteSymbol(0, 0xF0);
                     run -= 16;
-                    WriteCorrections(_blockCorrections);
+                    WriteCorrections(corrections, correctionCount);
+                    corrections = 0;
+                    correctionCount = 0;
                 }
 
-                if (magnitude > 1)
+                if ((becoming & (1UL << k)) == 0)
                 {
-                    _blockCorrections.Add((byte)(magnitude & 1)); // already nonzero: one more bit of it
+                    corrections = (corrections << 1) | (uint)((Math.Abs((int)block[k]) >> scan.Low) & 1); // already nonzero: one more bit of it
+                    correctionCount++;
                     continue;
                 }
 
                 WriteEndOfBandRun();
-                WriteSymbol(0, (run << 4) | 1);
-                WriteBits(block[k] < 0 ? 0 : 1, 1);
-                WriteCorrections(_blockCorrections);
+                WriteSymbol(0, (run << 4) | 1, block[k] < 0 ? 0 : 1, 1);
+                WriteCorrections(corrections, correctionCount);
+                corrections = 0;
+                correctionCount = 0;
                 run = 0;
             }
 
-            if (run > 0 || _blockCorrections.Count > 0)
+            if (previous < scan.End || correctionCount > 0)
             {
-                _pendingCorrections.AddRange(_blockCorrections);
-                _blockCorrections.Clear();
+                if (tables is not null && correctionCount > 0)
+                {
+                    _pendingCorrections.Add((corrections, correctionCount));
+                }
+
                 ExtendEndOfBandRun();
             }
         }
@@ -491,23 +560,29 @@ internal sealed partial class JpegEncoder
             }
 
             int n = BitOperations.Log2((uint)_endOfBandRun);
-            WriteSymbol(0, n << 4);
-            WriteBits(_endOfBandRun & ((1 << n) - 1), n);
+            WriteSymbol(0, n << 4, _endOfBandRun, n);
             _endOfBandRun = 0;
-            WriteCorrections(_pendingCorrections);
-        }
-
-        private void WriteCorrections(List<byte> bits)
-        {
-            foreach (byte bit in bits)
+            if (_pendingCorrections.Count > 0)
             {
-                WriteBits(bit, 1);
-            }
+                bits.Reserve((_pendingCorrections.Count * sizeof(ulong)) + MaxBlockBytes);
+                foreach ((ulong corrections, int count) in _pendingCorrections)
+                {
+                    WriteCorrections(corrections, count);
+                }
 
-            bits.Clear();
+                _pendingCorrections.Clear();
+            }
         }
 
-        private void WriteSymbol(int table, int symbol)
+        /// <summary>Writes up to 63 correction bits.</summary>
+        private void WriteCorrections(ulong corrections, int count)
+        {
+            WriteBits((uint)(corrections >> 32), Math.Max(0, count - 32));
+            WriteBits((uint)corrections, Math.Min(32, count));
+        }
+
+        /// <summary>Counts or writes a symbol; the low <paramref name="size"/> bits of <paramref name="value"/> are only written.</summary>
+        private void WriteSymbol(int table, int symbol, int value = 0, int size = 0)
         {
             if (counts is not null)
             {
@@ -515,23 +590,15 @@ internal sealed partial class JpegEncoder
             }
             else
             {
-                tables![table].Write(encoder, symbol);
+                tables![table].Write(bits, symbol, value, size);
             }
         }
 
-        private void WriteValue(int value, int size)
+        private void WriteBits(uint value, int count)
         {
             if (tables is not null)
             {
-                encoder.WriteMagnitude(value, size);
-            }
-        }
-
-        private void WriteBits(int bits, int count)
-        {
-            if (tables is not null && count > 0)
-            {
-                encoder.WriteBits((uint)bits, count);
+                bits.Write(value, count);
             }
         }
     }
