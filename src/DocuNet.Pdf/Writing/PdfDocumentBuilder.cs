@@ -499,7 +499,7 @@ public sealed class PdfDocumentBuilder
             PixelFormat.GrayAlpha16 => EncodeGrayAlpha(image, options),
             PixelFormat.Rgb24 => EncodeColor(image, options),
             PixelFormat.Gray8 => EncodeColor(image, options),
-            PixelFormat.Mono1 => EncodeFlate(image, Pixels(image), "DeviceGray", bitsPerComponent: 1, colors: 1, options),
+            PixelFormat.Mono1 => EncodeFlate(image, image, "DeviceGray", bitsPerComponent: 1, colors: 1, options),
             PixelFormat.Rgba32 => EncodeRgba(image, options),
             _ => throw new ArgumentException($"Unsupported pixel format {image.Format}.", nameof(image)),
         };
@@ -814,7 +814,7 @@ public sealed class PdfDocumentBuilder
             return new ImageEntry(entries, jpeg.ToArray(), SoftMask: null);
         }
 
-        return EncodeFlate(colorImage, Pixels(colorImage), colorSpace, bitsPerComponent: 8, colors: gray ? 1 : 3, options);
+        return EncodeFlate(colorImage, colorImage, colorSpace, bitsPerComponent: 8, colors: gray ? 1 : 3, options);
     }
 
     private static ImageEntry EncodeRgba(RasterImage image, PdfImageEncodingOptions options)
@@ -837,7 +837,8 @@ public sealed class PdfDocumentBuilder
         ImageEntry color = EncodeColor(colorImage, options);
 
         // The alpha channel is always lossless: JPEG artefacts in a mask would show as halos.
-        ImageEntry softMask = EncodeFlate(image, alpha, "DeviceGray", bitsPerComponent: 8, colors: 1, options);
+        var alphaImage = new RasterImage(image.Width, image.Height, PixelFormat.Gray8, alpha, image.DpiX, image.DpiY);
+        ImageEntry softMask = EncodeFlate(image, alphaImage, "DeviceGray", bitsPerComponent: 8, colors: 1, options);
         return color with { SoftMask = softMask };
     }
 
@@ -857,13 +858,14 @@ public sealed class PdfDocumentBuilder
         ImageEntry color = EncodeColor(colorImage, options);
 
         // The alpha channel is always lossless: JPEG artefacts in a mask would show as halos.
-        ImageEntry softMask = EncodeFlate(image, alpha, "DeviceGray", bitsPerComponent: 8, colors: 1, options);
+        var alphaImage = new RasterImage(image.Width, image.Height, PixelFormat.Gray8, alpha, image.DpiX, image.DpiY);
+        ImageEntry softMask = EncodeFlate(image, alphaImage, "DeviceGray", bitsPerComponent: 8, colors: 1, options);
         return color with { SoftMask = softMask };
     }
 
     private static ImageEntry EncodeFlate(
         RasterImage image,
-        ReadOnlySpan<byte> samples,
+        RasterImage samples,
         string colorSpace,
         int bitsPerComponent,
         int colors,
@@ -872,20 +874,20 @@ public sealed class PdfDocumentBuilder
         var entries = ImageHeader(image.Width, image.Height, colorSpace, bitsPerComponent);
         entries.Add(new("Filter", new PdfName("FlateDecode")));
 
-        int rowBytes = (int)((((long)image.Width * colors * bitsPerComponent) + 7) / 8);
-        byte[] data;
+        if (!ParallelImageDeflate.TryCompress(samples, options.UsePngPredictor, options.FlateLevel, Environment.ProcessorCount, out byte[] data))
+        {
+            data = options.UsePngPredictor
+                ? ZlibCompressUpPredicted(Pixels(samples), samples.Stride, samples.Height, options.FlateLevel)
+                : ZlibCompress(Pixels(samples), options.FlateLevel);
+        }
+
         if (options.UsePngPredictor)
         {
-            data = ZlibCompressUpPredicted(samples, rowBytes, image.Height, options.FlateLevel);
             entries.Add(new("DecodeParms", Dict(
                 ("Predictor", new PdfInteger(12)),
                 ("Colors", new PdfInteger(colors)),
                 ("BitsPerComponent", new PdfInteger(bitsPerComponent)),
                 ("Columns", new PdfInteger(image.Width)))));
-        }
-        else
-        {
-            data = ZlibCompress(samples[..(rowBytes * image.Height)], options.FlateLevel);
         }
 
         return new ImageEntry(entries, data, SoftMask: null);
@@ -911,7 +913,7 @@ public sealed class PdfDocumentBuilder
             {
                 Span<byte> filtered = batch.AsSpan(used, filteredRowBytes);
                 filtered[0] = 2;
-                FilterUp(samples, rowBytes, y, filtered[1..]);
+                FilterUp(samples, rowBytes, y, 0, filtered[1..]);
                 used += filteredRowBytes;
                 if (used == batch.Length || y == height - 1)
                 {
@@ -924,27 +926,35 @@ public sealed class PdfDocumentBuilder
         return output.ToArray();
     }
 
-    /// <summary>Writes row <paramref name="y"/> as the bytewise difference to the row above (the first row as is).</summary>
-    private static void FilterUp(ReadOnlySpan<byte> samples, int rowBytes, int y, Span<byte> target)
+    /// <summary>
+    /// Fills <paramref name="target"/> with the bytes of row <paramref name="y"/> from byte <paramref name="start"/> on, as
+    /// the bytewise difference to the row above (the first row as is).
+    /// </summary>
+    /// <remarks>
+    /// Fully optimized from the first call: with tiered compilation, this loop could stay slow enough to add a third to the
+    /// time of a text page on one core.
+    /// </remarks>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+    internal static void FilterUp(ReadOnlySpan<byte> samples, int rowBytes, int y, int start, Span<byte> target)
     {
-        ReadOnlySpan<byte> row = samples.Slice(y * rowBytes, rowBytes);
+        ReadOnlySpan<byte> row = samples.Slice((y * rowBytes) + start, target.Length);
         if (y == 0)
         {
             row.CopyTo(target);
             return;
         }
 
-        ReadOnlySpan<byte> above = samples.Slice((y - 1) * rowBytes, rowBytes);
+        ReadOnlySpan<byte> above = samples.Slice(((y - 1) * rowBytes) + start, target.Length);
         int x = 0;
         if (Vector.IsHardwareAccelerated)
         {
-            for (; x <= rowBytes - Vector<byte>.Count; x += Vector<byte>.Count)
+            for (; x <= target.Length - Vector<byte>.Count; x += Vector<byte>.Count)
             {
                 (new Vector<byte>(row[x..]) - new Vector<byte>(above[x..])).CopyTo(target[x..]);
             }
         }
 
-        for (; x < rowBytes; x++)
+        for (; x < target.Length; x++)
         {
             target[x] = (byte)(row[x] - above[x]);
         }
