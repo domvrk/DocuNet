@@ -143,6 +143,68 @@ internal static class PdfImageTestHelpers
         registry.Convert(source, output, target, encodeOptions: options);
         return output.ToArray();
     }
+
+    /// <summary>A valid 0-page PDF.</summary>
+    public static byte[] EmptyPdf()
+    {
+        using var output = new MemoryStream();
+        var writer = new PdfWriter(output);
+        PdfIndirectReference pages = writer.WriteObject(D(("Type", N("Pages")), ("Kids", A()), ("Count", I(0))));
+        writer.Finish(writer.WriteObject(D(("Type", N("Catalog")), ("Pages", pages))));
+        return output.ToArray();
+    }
+
+    /// <summary>A 3-page mixed-format (Rgb24, Gray8, Mono1) fixture array.</summary>
+    public static RasterImage[] ThreePages() =>
+    [
+        Pattern(31, 17, PixelFormat.Rgb24, 300, 300),
+        Pattern(12, 40, PixelFormat.Gray8, 200, 100),
+        Pattern(45, 9, PixelFormat.Mono1, 72, 72),
+    ];
+
+    /// <summary>A deterministic random-noise Rgb24 image.</summary>
+    public static RasterImage Noise(int width, int height, int seed, double dpiX = 150, double dpiY = 150)
+    {
+        var image = new RasterImage(width, height, PixelFormat.Rgb24, dpiX, dpiY);
+        new Random(seed).NextBytes(image.Data);
+        return image;
+    }
+
+    /// <summary>
+    /// Builds <paramref name="pageCount"/> vector pages where each page checks, while it is being rendered, that the
+    /// previous page's raster has already become unreachable.
+    /// </summary>
+    public static (List<DocumentPage> Pages, List<int> StillAlive) CreateReachabilityTrackingPages(int pageCount = 3)
+    {
+        var previous = new WeakReference?[pageCount];
+        var stillAlive = new List<int>();
+        var pages = new List<DocumentPage>();
+        for (int i = 0; i < pageCount; i++)
+        {
+            int index = i;
+            pages.Add(DocumentPage.FromVector(72, 72, _ =>
+            {
+                if (index > 0)
+                {
+#pragma warning disable S1215 // the test is about reachability: it must force a collection
+                    GC.Collect();
+                    GC.WaitForPendingFinalizers();
+                    GC.Collect();
+#pragma warning restore S1215
+                    if (previous[index - 1]!.IsAlive)
+                    {
+                        stillAlive.Add(index - 1);
+                    }
+                }
+
+                RasterImage image = Pattern(64, 64, PixelFormat.Rgb24);
+                previous[index] = new WeakReference(image);
+                return image;
+            }));
+        }
+
+        return (pages, stillAlive);
+    }
 }
 
 /// <summary>A non-seekable, single-direction stream wrapper (read-only or write-only).</summary>

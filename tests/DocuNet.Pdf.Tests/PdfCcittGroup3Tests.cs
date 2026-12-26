@@ -3,6 +3,7 @@ using DocuNet.Imaging.Ccitt;
 using DocuNet.Pdf.Objects;
 using DocuNet.Pdf.Parsing;
 using Xunit;
+using static DocuNet.Pdf.Tests.PdfCcittFaxDecodeTests;
 using static DocuNet.Pdf.Tests.PdfImageTestHelpers;
 using static DocuNet.Pdf.Tests.RenderTestHelpers;
 
@@ -77,18 +78,8 @@ public sealed class PdfCcittGroup3Tests
             [("XObject", D(("Im0", writer.WriteObject(new PdfStream(D([.. entries]), data)))))]);
 
         RasterImage page = Render(pdf);
-        for (int y = 0; y < 100; y++)
-        {
-            for (int x = 0; x < 100; x++)
-            {
-                bool inside = x is >= 25 and < 75 && y is >= 25 and < 75;
-                RgbaColor expected = inside && Scan.GetPixel(x - 25, y - 25) == RgbaColor.Black ? RgbaColor.Black : RgbaColor.White;
-                if (page.GetPixel(x, y) != expected)
-                {
-                    Assert.Fail($"page pixel ({x},{y}): expected {expected}, got {page.GetPixel(x, y)}");
-                }
-            }
-        }
+        Assert.Equal((100, 100), (page.Width, page.Height));
+        AssertPlacedAt(page, Scan, RgbaColor.White, RgbaColor.Black);
 
         entries.RemoveAll(e => e.Key is "ColorSpace" or "BitsPerComponent");
         entries.Add(("ImageMask", PdfBoolean.True));
@@ -282,57 +273,6 @@ public sealed class PdfCcittGroup3Tests
 
         return image;
     }
-
-    private static void AssertRejected(List<(string Key, PdfObject Value)> entries, byte[] data, string messagePart)
-    {
-        var ex = Assert.Throws<PdfParseException>(() => Extract(entries, data));
-        Assert.Contains(messagePart, ex.Message, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static RasterImage BuildScan()
-    {
-        var image = new RasterImage(Size, Size, PixelFormat.Mono1);
-        for (int y = 0; y < Size; y++)
-        {
-            for (int x = 0; x < Size; x++)
-            {
-                bool glyph = y % 12 is >= 2 and <= 9 && x % 9 is >= 1 and <= 6
-                    && (x % 9 == 1 || x % 9 == 6 || y % 12 == 2 || (x + y) % 7 == 0);
-                bool ink = glyph || y == 47 || x == 2;
-                image.SetPixel(x, y, ink ? RgbaColor.Black : RgbaColor.White);
-            }
-        }
-
-        return image;
-    }
-
-    private static RasterImage Invert(RasterImage image)
-    {
-        var result = new RasterImage(image.Width, image.Height, PixelFormat.Mono1);
-        for (int y = 0; y < image.Height; y++)
-        {
-            for (int x = 0; x < image.Width; x++)
-            {
-                result.SetPixel(x, y, image.GetPixel(x, y) == RgbaColor.White ? RgbaColor.Black : RgbaColor.White);
-            }
-        }
-
-        return result;
-    }
-
-    private static void AssertTopRowsThenWhite(RasterImage source, int rows, RasterImage actual)
-    {
-        for (int y = 0; y < source.Height; y++)
-        {
-            for (int x = 0; x < source.Width; x++)
-            {
-                Assert.Equal(y < rows ? source.GetPixel(x, y) : RgbaColor.White, actual.GetPixel(x, y));
-            }
-        }
-    }
-
-    private static RasterImage Crop(RasterImage image, int rows) =>
-        new(image.Width, rows, PixelFormat.Mono1, image.ReadOnlyData[..(image.Stride * rows)].ToArray());
 
     private static byte[] Bits(string bits)
     {

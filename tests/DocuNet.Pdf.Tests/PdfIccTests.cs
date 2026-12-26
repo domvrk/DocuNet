@@ -514,19 +514,7 @@ public sealed class PdfIccTests
 
     // ---- Helpers ----------------------------------------------------------------------------------------------------
 
-    private static RasterImage Smooth(int width, int height)
-    {
-        var image = new RasterImage(width, height, PixelFormat.Rgb24);
-        for (int y = 0; y < height; y++)
-        {
-            for (int x = 0; x < width; x++)
-            {
-                image.SetPixel(x, y, new RgbaColor((byte)(x * 255 / (width - 1)), (byte)(y * 255 / (height - 1)), 128));
-            }
-        }
-
-        return image;
-    }
+    private static RasterImage Smooth(int width, int height) => PdfDocumentBuilderTests.Smooth(width, height);
 
     private static RgbaColor ConvertPixel(byte[] profile, RgbaColor color)
     {
@@ -645,14 +633,5 @@ public sealed class PdfIccTests
         return output.ToArray();
     }
 
-    private static byte[] Zlib(byte[] data)
-    {
-        using var output = new MemoryStream();
-        using (var zlib = new ZLibStream(output, CompressionLevel.Optimal, leaveOpen: true))
-        {
-            zlib.Write(data);
-        }
-
-        return output.ToArray();
-    }
+    private static byte[] Zlib(byte[] data) => TestHelpers.ZlibCompress(data);
 }

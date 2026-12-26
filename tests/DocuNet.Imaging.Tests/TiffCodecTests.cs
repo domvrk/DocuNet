@@ -496,70 +496,15 @@ public sealed class TiffCodecTests
         return image;
     }
 
-    private static uint ReadTag(byte[] tiff, uint ifd, ushort tag)
-    {
-        int count = BitConverter.ToUInt16(tiff, (int)ifd);
-        for (int i = 0; i < count; i++)
-        {
-            int entry = (int)ifd + 2 + (i * 12);
-            if (BitConverter.ToUInt16(tiff, entry) == tag)
-            {
-                ushort type = BitConverter.ToUInt16(tiff, entry + 2);
-                return type == Short ? BitConverter.ToUInt16(tiff, entry + 8) : BitConverter.ToUInt32(tiff, entry + 8);
-            }
-        }
+    private static uint ReadTag(byte[] tiff, uint ifd, ushort tag) => TiffTestWriter.ReadTag(tiff, ifd, tag);
 
-        throw new Xunit.Sdk.XunitException($"tag {tag} not found");
-    }
+    private void AssertRejected(TiffTestPage page, string messagePart) => TiffTestWriter.AssertRejected(_codec, page, messagePart);
 
-    /// <summary>Asserts that the file is rejected by <c>Decode</c> itself (header, IFD or page structure errors).</summary>
-    private void AssertRejected(TiffTestPage page, string messagePart)
-    {
-        var ex = Assert.Throws<ImageCodecException>(() => Decode(_codec, TiffTestWriter.Write(false, page)));
-        Assert.Contains(messagePart, ex.Message);
-    }
+    private void AssertRejectedOnRender(TiffTestPage page, string messagePart) => TiffTestWriter.AssertRejectedOnRender(_codec, page, messagePart);
 
-    /// <summary>
-    /// Asserts that the file's structure is accepted by <c>Decode</c> but its compressed strip data is rejected when the
-    /// page is rendered: TIFF pages are decoded lazily, so corrupt pixel data surfaces from <c>RenderToRaster</c>.
-    /// </summary>
-    private void AssertRejectedOnRender(TiffTestPage page, string messagePart)
-    {
-        using Document document = Decode(_codec, TiffTestWriter.Write(false, page));
-        DocumentPage single = Assert.Single(document.Pages);
-        var ex = Assert.Throws<ImageCodecException>(() => single.RenderToRaster());
-        Assert.Contains(messagePart, ex.Message);
-    }
+    private static TiffTestPage Replace(TiffTestPage page, ushort tag, ushort type, params uint[] values) => TiffTestWriter.Replace(page, tag, type, values);
 
-    private static TiffTestPage Replace(TiffTestPage page, ushort tag, ushort type, params uint[] values)
-    {
-        page.Fields.RemoveAll(f => f.Tag == tag);
-        return page.Field(tag, type, values);
-    }
+    private static TiffTestPage GrayPage(int width, int height, byte[] strip, ushort compression) => TiffTestWriter.GrayPage(width, height, strip, compression);
 
-    private static TiffTestPage GrayPage(int width, int height, byte[] strip, ushort compression) =>
-        new TiffTestPage { Strips = [strip] }
-            .Field(256, Long, (uint)width)
-            .Field(257, Long, (uint)height)
-            .Field(258, Short, 8)
-            .Field(259, Short, compression)
-            .Field(262, Short, 1);
-
-    /// <summary>PackBits using only literal runs, packing each row separately (a valid, if unambitious, encoding).</summary>
-    private static byte[] PackBitsLiteral(byte[] data, int rowBytes)
-    {
-        var output = new List<byte>();
-        for (int row = 0; row < data.Length; row += rowBytes)
-        {
-            for (int i = row; i < row + rowBytes; i += 128)
-            {
-                int n = Math.Min(128, row + rowBytes - i);
-                output.Add((byte)(n - 1));
-                output.AddRange(data.AsSpan(i, n).ToArray());
-            }
-        }
-
-        output.Add(0x80); // a no-op header, which decoders must skip
-        return [.. output];
-    }
+    private static byte[] PackBitsLiteral(byte[] data, int rowBytes) => TiffTestWriter.PackBitsLiteral(data, rowBytes, trailingNoOp: true);
 }

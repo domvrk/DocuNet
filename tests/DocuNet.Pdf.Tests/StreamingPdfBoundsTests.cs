@@ -318,23 +318,13 @@ public sealed class StreamingPdfBoundsTests
     [Fact]
     public void Long_Acyclic_Chain_Of_Indirect_Lengths_Is_Looked_Up_Once_Per_Parse_When_Streaming()
     {
-        const int chain = 3000;
-        var pdf = new PdfTestBuilder();
-        pdf.Object(1, "<< /Type /Catalog /Pages 2 0 R >>");
-        pdf.Object(2, "<< /Type /Pages /Kids [] /Count 0 >>");
-        for (int n = 3; n < 3 + chain; n++)
-        {
-            pdf.RawStream(n, $"<< /Length {n + 1} 0 R >>", Latin1("data"));
-        }
-
-        pdf.Object(3 + chain, "4");
-        pdf.XrefTable(4 + chain, "/Root 1 0 R");
+        byte[] pdf = BuildIndirectLengthChainPdf();
 
         // Tiny windows force many retries of every parse; each retry must reuse the /Length already resolved.
         PdfByteSource.TestInitialWindowOverride = 1;
         try
         {
-            using PdfDocument document = PdfDocument.OpenStreaming(new MemoryStream(pdf.ToArray(), writable: false));
+            using PdfDocument document = PdfDocument.OpenStreaming(new MemoryStream(pdf, writable: false));
             var first = Assert.IsType<PdfStream>(document.GetObject(3));
             Assert.Equal("data", Ascii(first.RawData.Span));
 

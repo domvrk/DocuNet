@@ -222,7 +222,7 @@ public sealed class DocumentRotationTests
         Assert.Throws<ObjectDisposedException>(() => rotated[1].RenderToRaster());
     }
 
-    private sealed class TrackingResource : IDisposable
+    internal sealed class TrackingResource : IDisposable
     {
         public int DisposeCount { get; private set; }
 

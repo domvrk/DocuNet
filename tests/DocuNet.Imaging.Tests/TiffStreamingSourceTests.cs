@@ -184,12 +184,7 @@ public sealed class TiffStreamingSourceTests
     }
 
     private static TiffTestPage GrayPage(int width, int height, byte[] strip, ushort compression) =>
-        new TiffTestPage { Strips = [strip] }
-            .Field(256, Long, (uint)width)
-            .Field(257, Long, (uint)height)
-            .Field(258, Short, 8)
-            .Field(259, Short, compression)
-            .Field(262, Short, 1);
+        TiffTestWriter.GrayPage(width, height, strip, compression);
 
     private static TiffTestPage StripedGrayPage(int width, int height, int rowsPerStrip, byte[] pixels)
     {
@@ -215,38 +210,8 @@ public sealed class TiffStreamingSourceTests
     /// </summary>
     private static long StripOffset(int index, int stripBytes) => 8L + ((long)stripBytes * index);
 
-    private static byte[] PackBitsLiteral(byte[] data, int rowBytes)
-    {
-        var output = new List<byte>();
-        for (int row = 0; row < data.Length; row += rowBytes)
-        {
-            for (int i = row; i < row + rowBytes; i += 128)
-            {
-                int n = Math.Min(128, row + rowBytes - i);
-                output.Add((byte)(n - 1));
-                output.AddRange(data.AsSpan(i, n).ToArray());
-            }
-        }
-
-        return [.. output];
-    }
-
-    /// <summary>A read-only, non-seekable view of a byte array.</summary>
-    private sealed class NonSeekableStream(byte[] data) : Stream
-    {
-        private readonly MemoryStream _inner = new(data, writable: false);
-
-        public override bool CanRead => true;
-        public override bool CanSeek => false;
-        public override bool CanWrite => false;
-        public override long Length => throw new NotSupportedException();
-        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
-        public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
-        public override void Flush() { }
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-        public override void SetLength(long value) => throw new NotSupportedException();
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-    }
+    private static byte[] PackBitsLiteral(byte[] data, int rowBytes) =>
+        TiffTestWriter.PackBitsLiteral(data, rowBytes);
 
     /// <summary>A seekable read-only stream over a byte array; subclasses observe or disturb reads.</summary>
     private class ArrayStream(byte[] data) : Stream

@@ -85,7 +85,7 @@ public sealed class CodecRegistryPagesAndRotationTests
         AssertPngPages(pages, outputs);
 
         var asyncOutputs = new List<MemoryStream>();
-        Assert.Equal(3, await _registry.ConvertPagesAsync(new NonSeekableReadStream(tiff), DocumentFormat.Png, i => Track(asyncOutputs, i)));
+        Assert.Equal(3, await _registry.ConvertPagesAsync(new NonSeekableStream(tiff, maxChunkSize: 1000), DocumentFormat.Png, i => Track(asyncOutputs, i)));
         AssertPngPages(pages, asyncOutputs);
     }
 
@@ -203,7 +203,7 @@ public sealed class CodecRegistryPagesAndRotationTests
 
         byte[] rotated = Rotate(tiff, angle);
         using var asyncOutput = new MemoryStream();
-        await _registry.RotateAsync(new NonSeekableReadStream(tiff), asyncOutput, angle);
+        await _registry.RotateAsync(new NonSeekableStream(tiff, maxChunkSize: 1000), asyncOutput, angle);
 
         foreach (byte[] output in new[] { rotated, asyncOutput.ToArray() })
         {
@@ -228,7 +228,7 @@ public sealed class CodecRegistryPagesAndRotationTests
         using var output = new MemoryStream();
         _registry.RotatePage(new MemoryStream(tiff, writable: false), output, 1, RotationAngle.Clockwise90);
         using var asyncOutput = new MemoryStream();
-        await _registry.RotatePageAsync(new NonSeekableReadStream(tiff), asyncOutput, 1, RotationAngle.Clockwise90);
+        await _registry.RotatePageAsync(new NonSeekableStream(tiff, maxChunkSize: 1000), asyncOutput, 1, RotationAngle.Clockwise90);
 
         foreach (byte[] data in new[] { output.ToArray(), asyncOutput.ToArray() })
         {
@@ -260,12 +260,12 @@ public sealed class CodecRegistryPagesAndRotationTests
         using var output = new MemoryStream();
         registry.Rotate(new MemoryStream(tiff, writable: false), output, RotationAngle.Clockwise270);
         using var asyncOutput = new MemoryStream();
-        await registry.RotateAsync(new NonSeekableReadStream(tiff), asyncOutput, RotationAngle.Clockwise270);
+        await registry.RotateAsync(new NonSeekableStream(tiff, maxChunkSize: 1000), asyncOutput, RotationAngle.Clockwise270);
 
         foreach (byte[] data in new[] { output.ToArray(), asyncOutput.ToArray() })
         {
             Assert.Equal(DocumentFormat.Tiff, registry.DetectFormat(data));
-            Assert.Equal((ushort)compression, BitConverter.ToUInt16(data, FindTag(data, 259) + 8));
+            Assert.Equal((ushort)compression, BitConverter.ToUInt16(data, TiffTestWriter.RequireFirstIfdEntry(data, 259) + 8));
             using Document decoded = Decode(new TiffCodec(), data);
             for (int i = 0; i < pages.Length; i++)
             {
@@ -324,54 +324,5 @@ public sealed class CodecRegistryPagesAndRotationTests
         using var output = new MemoryStream();
         _registry.Rotate(new MemoryStream(input, writable: false), output, angle);
         return output.ToArray();
-    }
-
-    /// <summary>The offset of tag <paramref name="tag"/> in the first IFD of a little-endian TIFF.</summary>
-    private static int FindTag(byte[] tiff, ushort tag)
-    {
-        int ifd = BitConverter.ToInt32(tiff, 4);
-        int count = BitConverter.ToUInt16(tiff, ifd);
-        for (int i = 0; i < count; i++)
-        {
-            int entry = ifd + 2 + (i * 12);
-            if (BitConverter.ToUInt16(tiff, entry) == tag)
-            {
-                return entry;
-            }
-        }
-
-        throw new Xunit.Sdk.XunitException($"tag {tag} not found");
-    }
-
-    /// <summary>A read-only, non-seekable stream (like a network stream): lazily decoded TIFFs are spilled to an owned copy.</summary>
-    private sealed class NonSeekableReadStream(byte[] data) : Stream
-    {
-        private readonly MemoryStream _inner = new(data, writable: false);
-
-        public override bool CanRead => true;
-
-        public override bool CanSeek => false;
-
-        public override bool CanWrite => false;
-
-        public override long Length => throw new NotSupportedException();
-
-        public override long Position
-        {
-            get => throw new NotSupportedException();
-            set => throw new NotSupportedException();
-        }
-
-        public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, Math.Min(count, 1000));
-
-        public override void Flush()
-        {
-        }
-
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-
-        public override void SetLength(long value) => throw new NotSupportedException();
-
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 }

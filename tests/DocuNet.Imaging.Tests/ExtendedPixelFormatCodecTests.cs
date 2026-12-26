@@ -566,7 +566,7 @@ public sealed class ExtendedPixelFormatCodecTests
         Assert.Equal(1u, tags[259].Value); // Compression: none
         Assert.Equal((uint)samplesPerPixel, tags[277].Value);
         Assert.Equal((uint)samplesPerPixel, tags[258].Count);
-        int bitsOffset = tags[258].Count <= 2 ? EntryValueOffset(tiff, 258) : (int)tags[258].Value; // inline when they fit
+        int bitsOffset = tags[258].Count <= 2 ? TiffTestWriter.RequireFirstIfdEntry(tiff, 258) + 8 : (int)tags[258].Value; // inline when they fit
         for (int i = 0; i < samplesPerPixel; i++)
         {
             Assert.Equal(bitsPerSample, BinaryPrimitives.ReadUInt16LittleEndian(tiff.AsSpan(bitsOffset + (i * 2))));
@@ -582,22 +582,6 @@ public sealed class ExtendedPixelFormatCodecTests
         Assert.Equal((uint)(6 * 4 * samplesPerPixel * bitsPerSample / 8), tags[279].Value);
         RasterImage decoded = DecodeSingle(new TiffCodec(), tiff);
         AssertSameIgnoringHiddenColor(image.ConvertTo(alpha ? PixelFormat.Rgba32 : PixelFormat.Rgb24), decoded.ConvertTo(alpha ? PixelFormat.Rgba32 : PixelFormat.Rgb24), 1);
-
-        static int EntryValueOffset(byte[] data, ushort tag)
-        {
-            int ifd = (int)BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(4));
-            int count = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(ifd));
-            for (int i = 0; i < count; i++)
-            {
-                int entry = ifd + 2 + (i * 12);
-                if (BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(entry)) == tag)
-                {
-                    return entry + 8;
-                }
-            }
-
-            throw new Xunit.Sdk.XunitException($"no tag {tag}");
-        }
     }
 
     public static TheoryData<TiffCompression, PixelFormat> CcittAndFormats

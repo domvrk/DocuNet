@@ -1,4 +1,7 @@
 using System.Buffers.Binary;
+using DocuNet.Core.Documents;
+using DocuNet.Imaging.Tiff;
+using Xunit;
 
 namespace DocuNet.Imaging.Tests;
 
@@ -89,6 +92,118 @@ internal static class TiffTestWriter
         }
 
         return w.ToArray();
+    }
+
+    /// <summary>The offset of the IFD entry with <paramref name="tag"/> in <paramref name="ifd"/> of a little-endian TIFF, or -1.</summary>
+    public static int FindIfdEntry(byte[] tiff, uint ifd, ushort tag)
+    {
+        int count = BinaryPrimitives.ReadUInt16LittleEndian(tiff.AsSpan((int)ifd));
+        for (int i = 0; i < count; i++)
+        {
+            int entry = (int)ifd + 2 + (i * 12);
+            if (BinaryPrimitives.ReadUInt16LittleEndian(tiff.AsSpan(entry)) == tag)
+            {
+                return entry;
+            }
+        }
+
+        return -1;
+    }
+
+    /// <summary>The offset of the first-IFD entry with <paramref name="tag"/> in a little-endian TIFF, or -1.</summary>
+    public static int FindFirstIfdEntry(byte[] tiff, ushort tag) =>
+        FindIfdEntry(tiff, BinaryPrimitives.ReadUInt32LittleEndian(tiff.AsSpan(4)), tag);
+
+    /// <summary>The offset of the first-IFD entry with <paramref name="tag"/> in a little-endian TIFF, throwing if absent.</summary>
+    public static int RequireFirstIfdEntry(byte[] tiff, ushort tag)
+    {
+        int entry = FindFirstIfdEntry(tiff, tag);
+        return entry >= 0 ? entry : throw new Xunit.Sdk.XunitException($"tag {tag} not found");
+    }
+
+    /// <summary>The value of a single-valued SHORT/LONG tag in <paramref name="ifd"/> of a little-endian TIFF.</summary>
+    public static uint ReadTag(byte[] tiff, uint ifd, ushort tag)
+    {
+        int entry = FindIfdEntry(tiff, ifd, tag);
+        if (entry < 0)
+        {
+            throw new Xunit.Sdk.XunitException($"tag {tag} not found");
+        }
+
+        ushort type = BinaryPrimitives.ReadUInt16LittleEndian(tiff.AsSpan(entry + 2));
+        return type == 3
+            ? BinaryPrimitives.ReadUInt16LittleEndian(tiff.AsSpan(entry + 8))
+            : BinaryPrimitives.ReadUInt32LittleEndian(tiff.AsSpan(entry + 8));
+    }
+
+    /// <summary>The value of a single-valued tag of the first IFD of a little-endian TIFF, or null when absent.</summary>
+    public static uint? ReadFirstIfdTag(byte[] tiff, ushort tag)
+    {
+        int entry = FindFirstIfdEntry(tiff, tag);
+        if (entry < 0)
+        {
+            return null;
+        }
+
+        ushort type = BinaryPrimitives.ReadUInt16LittleEndian(tiff.AsSpan(entry + 2));
+        return type == 3
+            ? BinaryPrimitives.ReadUInt16LittleEndian(tiff.AsSpan(entry + 8))
+            : BinaryPrimitives.ReadUInt32LittleEndian(tiff.AsSpan(entry + 8));
+    }
+
+    /// <summary>Asserts that the page is rejected by <see cref="TiffCodec.Decode"/> itself (header, IFD or page structure errors).</summary>
+    public static void AssertRejected(TiffCodec codec, TiffTestPage page, string messagePart)
+    {
+        var ex = Assert.Throws<ImageCodecException>(() => TestImages.Decode(codec, Write(false, page)));
+        Assert.Contains(messagePart, ex.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Asserts that the file's structure is accepted by <see cref="TiffCodec.Decode"/> but its compressed strip data is
+    /// rejected when the page is rendered.
+    /// </summary>
+    public static void AssertRejectedOnRender(TiffCodec codec, TiffTestPage page, string messagePart)
+    {
+        using Document document = TestImages.Decode(codec, Write(false, page));
+        DocumentPage single = Assert.Single(document.Pages);
+        var ex = Assert.Throws<ImageCodecException>(() => single.RenderToRaster());
+        Assert.Contains(messagePart, ex.Message, StringComparison.Ordinal);
+    }
+
+    public static TiffTestPage Replace(TiffTestPage page, ushort tag, ushort type, params uint[] values)
+    {
+        page.Fields.RemoveAll(f => f.Tag == tag);
+        return page.Field(tag, type, values);
+    }
+
+    public static TiffTestPage GrayPage(int width, int height, byte[] strip, ushort compression) =>
+        new TiffTestPage { Strips = [strip] }
+            .Field(256, 4, (uint)width)
+            .Field(257, 4, (uint)height)
+            .Field(258, 3, 8)
+            .Field(259, 3, compression)
+            .Field(262, 3, 1);
+
+    /// <summary>PackBits using only literal runs, packing each row separately.</summary>
+    public static byte[] PackBitsLiteral(byte[] data, int rowBytes, bool trailingNoOp = false)
+    {
+        var output = new List<byte>();
+        for (int row = 0; row < data.Length; row += rowBytes)
+        {
+            for (int i = row; i < row + rowBytes; i += 128)
+            {
+                int n = Math.Min(128, row + rowBytes - i);
+                output.Add((byte)(n - 1));
+                output.AddRange(data.AsSpan(i, n).ToArray());
+            }
+        }
+
+        if (trailingNoOp)
+        {
+            output.Add(0x80); // a no-op header, which decoders must skip
+        }
+
+        return [.. output];
     }
 
     private static int ByteLength((ushort Tag, ushort Type, uint[] Values) field) =>

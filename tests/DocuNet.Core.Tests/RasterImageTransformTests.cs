@@ -1,5 +1,6 @@
 using DocuNet.Core.Imaging;
 using Xunit;
+using static DocuNet.Core.Tests.RasterImageLayoutTests;
 
 namespace DocuNet.Core.Tests;
 
@@ -966,20 +967,6 @@ public sealed class RasterImageTransformTests
 
     // ---------------------------------------------------------------- Helpers
 
-    private static RasterImage Solid(int width, int height, PixelFormat format, RgbaColor color, double dpiX = 72, double dpiY = 72)
-    {
-        var image = new RasterImage(width, height, format, dpiX, dpiY);
-        for (int y = 0; y < height; y++)
-        {
-            for (int x = 0; x < width; x++)
-            {
-                image.SetPixel(x, y, color);
-            }
-        }
-
-        return image;
-    }
-
     private static int CountWhite(RasterImage mono)
     {
         int count = 0;
@@ -992,25 +979,5 @@ public sealed class RasterImageTransformTests
         }
 
         return count;
-    }
-
-    private static void AssertMono1PaddingIsZero(RasterImage image)
-    {
-        if (image.Format != PixelFormat.Mono1)
-        {
-            return;
-        }
-
-        int padBits = (image.Stride * 8) - image.Width;
-        if (padBits == 0)
-        {
-            return;
-        }
-
-        byte mask = (byte)((1 << padBits) - 1);
-        for (int y = 0; y < image.Height; y++)
-        {
-            Assert.Equal(0, image.GetReadOnlyRowSpan(y)[^1] & mask);
-        }
     }
 }

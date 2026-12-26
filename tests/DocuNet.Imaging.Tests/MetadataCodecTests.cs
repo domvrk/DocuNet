@@ -242,7 +242,7 @@ public sealed class MetadataCodecTests
     {
         byte[] baseline = TestImages.Encode(new PngCodec(), TestImages.Pattern(6, 5, PixelFormat.Rgb24));
         int iend = IndexOf(baseline, "IEND"u8.ToArray()) - 4;
-        byte[] chunk = PngChunk("eXIf", ExifMetadata.Create(ExifOrientation.RightTop));
+        byte[] chunk = PngTestWriter.BuildChunk("eXIf", ExifMetadata.Create(ExifOrientation.RightTop));
         byte[] png = [.. baseline[..iend], .. chunk, .. baseline[iend..]];
 
         Assert.Equal(ExifOrientation.RightTop, TestImages.DecodeSingle(new PngCodec(), png).Orientation);
@@ -521,36 +521,8 @@ public sealed class MetadataCodecTests
     }
 
     /// <summary>An EXIF profile whose IFD0 holds a Make tag (out of line) and an Orientation tag.</summary>
-    private static byte[] ExifWithMakeTag(ExifOrientation orientation, bool bigEndian)
-    {
-        byte[] exif = new byte[8 + 2 + 24 + 4 + 8];
-        exif[0] = exif[1] = bigEndian ? (byte)'M' : (byte)'I';
-        void U16(int at, int value)
-        {
-            if (bigEndian) { BinaryPrimitives.WriteUInt16BigEndian(exif.AsSpan(at), (ushort)value); }
-            else { BinaryPrimitives.WriteUInt16LittleEndian(exif.AsSpan(at), (ushort)value); }
-        }
-
-        void U32(int at, int value)
-        {
-            if (bigEndian) { BinaryPrimitives.WriteUInt32BigEndian(exif.AsSpan(at), (uint)value); }
-            else { BinaryPrimitives.WriteUInt32LittleEndian(exif.AsSpan(at), (uint)value); }
-        }
-
-        U16(2, 42);
-        U32(4, 8);
-        U16(8, 2);
-        U16(10, 0x010F); // Make, ASCII, 8 bytes, out of line
-        U16(12, 2);
-        U32(14, 8);
-        U32(18, 38);
-        U16(22, ExifMetadata.OrientationTag);
-        U16(24, 3);
-        U32(26, 1);
-        U16(30, (int)orientation);
-        "DocuNet\0"u8.CopyTo(exif.AsSpan(38));
-        return exif;
-    }
+    private static byte[] ExifWithMakeTag(ExifOrientation orientation, bool bigEndian) =>
+        DocuNet.Core.Tests.ExifTestProfiles.ExifWithMakeTag(orientation, bigEndian);
 
     private static DocumentInfo IdentifySync(IFormatCodec codec, byte[] data) => codec.Identify(new MemoryStream(data, writable: false));
 
@@ -624,84 +596,12 @@ public sealed class MetadataCodecTests
     }
 
     private static Stream Input(byte[] data, bool seekable) =>
-        seekable ? new MemoryStream(data, writable: false) : new NonSeekableStream(data);
+        seekable ? new MemoryStream(data, writable: false) : new NonSeekableStream(data, maxChunkSize: 7);
 
     /// <summary>Finds the IFD0 entry for <paramref name="tag"/> in a little-endian TIFF.</summary>
-    private static int FindTiffEntry(byte[] tiff, ushort tag)
-    {
-        int ifd = (int)BinaryPrimitives.ReadUInt32LittleEndian(tiff.AsSpan(4));
-        int count = BinaryPrimitives.ReadUInt16LittleEndian(tiff.AsSpan(ifd));
-        for (int i = 0; i < count; i++)
-        {
-            int entry = ifd + 2 + (i * 12);
-            if (BinaryPrimitives.ReadUInt16LittleEndian(tiff.AsSpan(entry)) == tag)
-            {
-                return entry;
-            }
-        }
-
-        throw new InvalidOperationException($"tag {tag} not found");
-    }
+    private static int FindTiffEntry(byte[] tiff, ushort tag) => TiffTestWriter.RequireFirstIfdEntry(tiff, tag);
 
     /// <summary>Inserts chunks right after IHDR.</summary>
-    private static byte[] InsertPngChunks(byte[] png, params (string Type, byte[] Data)[] chunks)
-    {
-        const int afterIhdr = 8 + 12 + 13;
-        using var output = new MemoryStream();
-        output.Write(png, 0, afterIhdr);
-        foreach ((string type, byte[] data) in chunks)
-        {
-            output.Write(PngChunk(type, data));
-        }
-
-        output.Write(png, afterIhdr, png.Length - afterIhdr);
-        return output.ToArray();
-    }
-
-    private static byte[] PngChunk(string type, byte[] data)
-    {
-        byte[] typeBytes = Encoding.ASCII.GetBytes(type);
-        byte[] chunk = new byte[12 + data.Length];
-        BinaryPrimitives.WriteInt32BigEndian(chunk, data.Length);
-        typeBytes.CopyTo(chunk, 4);
-        data.CopyTo(chunk, 8);
-        BinaryPrimitives.WriteUInt32BigEndian(chunk.AsSpan(8 + data.Length), TestImages.ReferenceCrc32([.. typeBytes, .. data]));
-        return chunk;
-    }
-
-    /// <summary>A non-seekable stream with synchronous and asynchronous reads, serving odd-sized chunks.</summary>
-    private sealed class NonSeekableStream(byte[] data) : Stream
-    {
-        private readonly MemoryStream _inner = new(data, writable: false);
-
-        public override bool CanRead => true;
-
-        public override bool CanSeek => false;
-
-        public override bool CanWrite => false;
-
-        public override long Length => throw new NotSupportedException();
-
-        public override long Position
-        {
-            get => throw new NotSupportedException();
-            set => throw new NotSupportedException();
-        }
-
-        public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, Math.Min(count, 7));
-
-        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
-            ValueTask.FromResult(_inner.Read(buffer.Span[..Math.Min(buffer.Length, 7)]));
-
-        public override void Flush()
-        {
-            // Read-only.
-        }
-
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-
-        public override void SetLength(long value) => throw new NotSupportedException();
-
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-    }
+    private static byte[] InsertPngChunks(byte[] png, params (string Type, byte[] Data)[] chunks) =>
+        PngTestWriter.InsertChunksAfterIhdr(png, chunks);
 }

@@ -54,7 +54,7 @@ public sealed class RasterImageRotationTests
             }
         }
 
-        AssertMono1PaddingIsZero(rotated);
+        RasterImageLayoutTests.AssertMono1PaddingIsZero(rotated);
     }
 
     [Theory]
@@ -81,7 +81,7 @@ public sealed class RasterImageRotationTests
             foreach (RotationAngle angle in Enum.GetValues<RotationAngle>())
             {
                 RasterImage rotated = source.Rotate(angle);
-                AssertMono1PaddingIsZero(rotated);
+                RasterImageLayoutTests.AssertMono1PaddingIsZero(rotated);
                 for (int y = 0; y < rotated.Height; y++)
                 {
                     for (int x = 0; x < rotated.Width; x++)
@@ -102,7 +102,7 @@ public sealed class RasterImageRotationTests
         foreach (RotationAngle angle in Enum.GetValues<RotationAngle>())
         {
             RasterImage rotated = source.Rotate(angle);
-            AssertMono1PaddingIsZero(rotated);
+            RasterImageLayoutTests.AssertMono1PaddingIsZero(rotated);
         }
 
         RasterImage half = source.Rotate(RotationAngle.Clockwise180);
@@ -267,7 +267,7 @@ public sealed class RasterImageRotationTests
 
         int expectedSize = format.CalculateBufferSize(rotated.Width, rotated.Height);
         Assert.Equal(expectedSize, rotated.ReadOnlyData.Length);
-        AssertMono1PaddingIsZero(rotated);
+        RasterImageLayoutTests.AssertMono1PaddingIsZero(rotated);
 
         for (int y = 0; y < height; y++)
         {
@@ -308,29 +308,14 @@ public sealed class RasterImageRotationTests
         Assert.Equal(expected.ReadOnlyData.ToArray(), actual.ReadOnlyData.ToArray());
     }
 
-    private static string RawPixel(RasterImage image, int x, int y)
+    internal static string RawPixel(RasterImage image, int x, int y)
     {
         ReadOnlySpan<byte> row = image.GetReadOnlyRowSpan(y);
         return image.Format switch
         {
-            PixelFormat.Mono1 => ((row[x >> 3] >> (7 - (x & 7))) & 1).ToString(),
+            PixelFormat.Mono1 => ((row[x >> 3] >> (7 - (x & 7))) & 1).ToString(System.Globalization.CultureInfo.InvariantCulture),
             _ => Convert.ToHexString(row.Slice(x * image.Format.GetBitsPerPixel() / 8, image.Format.GetBitsPerPixel() / 8)),
         };
-    }
-
-    private static void AssertMono1PaddingIsZero(RasterImage image)
-    {
-        if (image.Format != PixelFormat.Mono1)
-        {
-            return;
-        }
-
-        int padBits = (image.Stride * 8) - image.Width;
-        byte padMask = (byte)((1 << padBits) - 1);
-        for (int y = 0; y < image.Height; y++)
-        {
-            Assert.Equal(0, image.GetReadOnlyRowSpan(y)[^1] & padMask);
-        }
     }
 
     private static void AssertRedChannel(RasterImage image, byte[][] expectedRows)

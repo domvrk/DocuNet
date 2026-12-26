@@ -20,6 +20,8 @@
     <Compile Include="..\DocuNet.Imaging.Tests\IccTestProfiles.cs" Link="IccTestProfiles.cs" />
     <!-- JPEG files the encoder cannot write (CMYK, YCCK), shared with the imaging tests. -->
     <Compile Include="..\DocuNet.Imaging.Tests\JpegTestWriter.cs" Link="JpegTestWriter.cs" />
+    <!-- Independent LZW encoder shared with the imaging tests. -->
+    <Compile Include="..\DocuNet.Imaging.Tests\LzwTestEncoder.cs" Link="LzwTestEncoder.cs" />
   </ItemGroup>
 
 </Project>

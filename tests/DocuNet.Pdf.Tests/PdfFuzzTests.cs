@@ -241,46 +241,5 @@ public sealed class PdfFuzzTests
         }
     }
 
-    private static byte[] MutateBytes(byte[] source, Random rng)
-    {
-        int strategy = rng.Next(4);
-        switch (strategy)
-        {
-            case 0: // Truncate at random position
-            {
-                int newLen = rng.Next(0, source.Length);
-                return source[..newLen];
-            }
-            case 1: // Flip 1..8 random bytes
-            {
-                byte[] copy = [.. source];
-                int flips = rng.Next(1, 9);
-                for (int i = 0; i < flips; i++)
-                {
-                    copy[rng.Next(copy.Length)] = (byte)rng.Next(256);
-                }
-
-                return copy;
-            }
-            case 2: // Delete a random slice
-            {
-                int start = rng.Next(source.Length);
-                int removeLen = rng.Next(1, Math.Min(64, source.Length - start) + 1);
-                byte[] result = new byte[source.Length - removeLen];
-                source.AsSpan(0, start).CopyTo(result);
-                source.AsSpan(start + removeLen).CopyTo(result.AsSpan(start));
-                return result;
-            }
-            default: // Insert random bytes at random offset
-            {
-                int insertPos = rng.Next(source.Length + 1);
-                int insertLen = rng.Next(1, 32);
-                byte[] result = new byte[source.Length + insertLen];
-                source.AsSpan(0, insertPos).CopyTo(result);
-                rng.NextBytes(result.AsSpan(insertPos, insertLen));
-                source.AsSpan(insertPos).CopyTo(result.AsSpan(insertPos + insertLen));
-                return result;
-            }
-        }
-    }
+    private static byte[] MutateBytes(byte[] source, Random rng) => TestHelpers.MutateBytes(source, rng);
 }

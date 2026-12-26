@@ -498,19 +498,7 @@ public sealed class PdfDocumentHardeningTests
     [Fact]
     public void Long_Acyclic_Chain_Of_Indirect_Lengths_Does_Not_Overflow_The_Stack()
     {
-        const int chain = 3000;
-        var pdf = new PdfTestBuilder();
-        pdf.Object(1, "<< /Type /Catalog /Pages 2 0 R >>");
-        pdf.Object(2, "<< /Type /Pages /Kids [] /Count 0 >>");
-        for (int n = 3; n < 3 + chain; n++)
-        {
-            pdf.RawStream(n, $"<< /Length {n + 1} 0 R >>", Latin1("data"));
-        }
-
-        pdf.Object(3 + chain, "4");
-        pdf.XrefTable(4 + chain, "/Root 1 0 R");
-
-        PdfDocument document = PdfDocument.Open(pdf.ToArray());
+        PdfDocument document = PdfDocument.Open(BuildIndirectLengthChainPdf());
 
         var first = Assert.IsType<PdfStream>(document.GetObject(3));
         Assert.Equal("data", Ascii(first.RawData.Span)); // found via the endstream scan once the depth limit hits
