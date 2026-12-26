@@ -9,6 +9,16 @@ namespace DocuNet.Core.Imaging;
 /// </content>
 public sealed partial class RasterImage
 {
+    /// <summary>The pixels from which <see cref="Trim"/> skips blocks (256 × 256): for less, compiling that code takes longer than it saves.</summary>
+    private const int MinTrimSkipPixels = 1 << 16;
+
+    /// <summary>
+    /// The fewest and most pixels that <see cref="Trim"/> tests one by one before it tries to skip blocks again. The number
+    /// doubles each time none can be skipped, so a noisy border costs no more than testing every pixel.
+    /// </summary>
+    private const int MinTrimRun = 16;
+    private const int MaxTrimRun = 1024;
+
     /// <summary>
     /// Returns this image resampled to exactly <paramref name="width"/> x <paramref name="height"/> pixels (the aspect
     /// ratio is not preserved; see <see cref="ResizeToFit"/> for that).
@@ -226,9 +236,10 @@ public sealed partial class RasterImage
         }
 
         var matcher = new TrimMatcher(Format, backgroundColor is { } color ? Rgba64Color.FromRgbaColor(color) : GetPixel64(0, 0), fuzzPercent);
+        TrimBlockSkipper skipper = (long)Width * Height >= MinTrimSkipPixels ? matcher.CreateBlockSkipper() : default;
 
         int top = 0;
-        while (top < Height && RowMatches(matcher, top))
+        while (top < Height && RowMatches(matcher, skipper, top))
         {
             top++;
         }
@@ -239,66 +250,77 @@ public sealed partial class RasterImage
         }
 
         int bottom = Height - 1;
-        while (RowMatches(matcher, bottom))
+        while (RowMatches(matcher, skipper, bottom))
         {
             bottom--;
         }
 
-        (int left, int right) = FindContentColumns(matcher, top, bottom);
+        (int left, int right) = FindContentColumns(matcher, skipper, top, bottom);
         return Crop(left, top, right - left + 1, bottom - top + 1);
     }
 
-    private bool RowMatches(in TrimMatcher matcher, int y)
-    {
-        ReadOnlySpan<byte> row = GetReadOnlyRowSpan(y);
-        for (int x = 0; x < Width; x++)
-        {
-            if (!matcher.Matches(row, x))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
+    private bool RowMatches(in TrimMatcher matcher, in TrimBlockSkipper skipper, int y) =>
+        FirstMismatch(matcher, skipper, GetReadOnlyRowSpan(y), Width) == Width;
 
     /// <summary>The leftmost and rightmost columns holding a non-matching pixel within rows <paramref name="top"/>..<paramref name="bottom"/>.</summary>
-    private (int Left, int Right) FindContentColumns(in TrimMatcher matcher, int top, int bottom)
+    private (int Left, int Right) FindContentColumns(in TrimMatcher matcher, in TrimBlockSkipper skipper, int top, int bottom)
     {
         int left = Width;
         int right = -1;
         for (int y = top; y <= bottom; y++)
         {
             ReadOnlySpan<byte> row = GetReadOnlyRowSpan(y);
-            left = FirstMismatch(matcher, row, left);
-            right = LastMismatch(matcher, row, right);
+            left = FirstMismatch(matcher, skipper, row, left);
+            right = LastMismatch(matcher, skipper, row, right);
         }
 
         return (left, right);
     }
 
     /// <summary>The first non-matching column before <paramref name="limit"/>, or <paramref name="limit"/>.</summary>
-    private static int FirstMismatch(in TrimMatcher matcher, ReadOnlySpan<byte> row, int limit)
+    private static int FirstMismatch(in TrimMatcher matcher, in TrimBlockSkipper skipper, ReadOnlySpan<byte> row, int limit)
     {
-        for (int x = 0; x < limit; x++)
+        int x = 0;
+        int run = MinTrimRun;
+        while (x < limit)
         {
-            if (!matcher.Matches(row, x))
+            int next = skipper.SkipForward(row, x, limit);
+            run = next == x ? Math.Min(run * 2, MaxTrimRun) : MinTrimRun;
+            x = next;
+            for (int end = TrimRunEnd(x, run, limit); x < end; x++)
             {
-                return x;
+                if (!matcher.Matches(row, x))
+                {
+                    return x;
+                }
             }
         }
 
         return limit;
     }
 
+    /// <summary>
+    /// The column <paramref name="run"/> after <paramref name="x"/>, at most <paramref name="limit"/> (which is not before
+    /// <paramref name="x"/>). A 1-bit row can be <see cref="int.MaxValue"/> wide, where <c>x + run</c> would overflow.
+    /// </summary>
+    internal static int TrimRunEnd(int x, int run, int limit) => x + Math.Min(run, limit - x);
+
     /// <summary>The last non-matching column after <paramref name="limit"/>, or <paramref name="limit"/>.</summary>
-    private int LastMismatch(in TrimMatcher matcher, ReadOnlySpan<byte> row, int limit)
+    private int LastMismatch(in TrimMatcher matcher, in TrimBlockSkipper skipper, ReadOnlySpan<byte> row, int limit)
     {
-        for (int x = Width - 1; x > limit; x--)
+        int x = Width - 1;
+        int run = MinTrimRun;
+        while (x > limit)
         {
-            if (!matcher.Matches(row, x))
+            int next = skipper.SkipBackward(row, x, limit);
+            run = next == x ? Math.Min(run * 2, MaxTrimRun) : MinTrimRun;
+            x = next;
+            for (int end = Math.Max(x - run, limit); x > end; x--)
             {
-                return x;
+                if (!matcher.Matches(row, x))
+                {
+                    return x;
+                }
             }
         }
 
@@ -532,7 +554,7 @@ public sealed partial class RasterImage
             _a = wide ? background.A : narrow.A;
             if (format.IsGrayFamily())
             {
-                _g = format switch
+                _r = _b = _g = format switch
                 {
                     PixelFormat.Mono1 => narrow.ToGray8() >= 128 ? 255 : 0,
                     PixelFormat.Gray16 => background.ToGray16(),
@@ -545,6 +567,23 @@ public sealed partial class RasterImage
             double max = wide ? 65535.0 : 255.0;
             double fraction = fuzzPercent / 100.0;
             _limit = fraction * fraction * format.GetChannelCount() * max * max * (1 + 1e-12);
+        }
+
+        /// <summary>Creates the quick test for blocks whose every pixel <see cref="Matches"/> accepts.</summary>
+        public TrimBlockSkipper CreateBlockSkipper()
+        {
+            // The largest difference that still matches when every channel has it.
+            int channels = _format.GetChannelCount();
+            int max = _format.Is16Bit() ? 65535 : 255;
+            int tolerance = (int)Math.Min(Math.Sqrt(_limit / channels) + 1, max);
+            while ((double)channels * tolerance * tolerance > _limit)
+            {
+                tolerance--;
+            }
+
+            int scale = 65535 / max;
+            var background = new Rgba64Color((ushort)(_r * scale), (ushort)(_g * scale), (ushort)(_b * scale), (ushort)(_a * scale));
+            return new TrimBlockSkipper(_format, background, (ushort)(tolerance * scale));
         }
 
         public bool Matches(ReadOnlySpan<byte> row, int x)
