@@ -27,9 +27,9 @@ internal sealed class BlockBox(ComputedStyle style, HtmlElement? element) : Layo
 }
 
 /// <summary>A replaced element: an image with its intrinsic size in points (CSS pixels × 0.75).</summary>
-internal sealed class ImageBox(ComputedStyle style, HtmlElement? element, RasterImage image) : LayoutBox(style, element)
+internal sealed class ImageBox(ComputedStyle style, HtmlElement? element, HtmlImage image) : LayoutBox(style, element)
 {
-    public RasterImage Image { get; } = image;
+    public HtmlImage Image { get; } = image;
 
     public double IntrinsicWidth => Image.Width * CssValues.PointsPerPixel;
 

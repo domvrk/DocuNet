@@ -141,6 +141,39 @@ internal sealed partial class JpegDecoder
     /// <summary>Decodes the file; null only when CMYK samples were asked for and kept (<see cref="_cmykSamples"/>).</summary>
     private RasterImage? DecodeFile()
     {
+        ReadSegments();
+        Frame frame = _frame!;
+        if (!_hasDensity && _exif is not null)
+        {
+            ReadExifResolution(_exif, ref _dpiX, ref _dpiY);
+        }
+
+        if (frame.Progressive)
+        {
+            ReconstructPlanes(frame, _cancellationToken);
+        }
+
+        if (frame.Components.Length == 4)
+        {
+            if (_keepCmyk)
+            {
+                _cmykSamples = BuildCmykSamples(frame);
+                return null;
+            }
+
+            // An embedded profile describes the CMYK samples, so it is never attached to the converted RGB pixels.
+            return AttachMetadata(IccColorConverter.AttachSourceProfile(BuildRgbFromCmyk(frame), _icc.Assemble(), IccColorSpace.Cmyk));
+        }
+
+        return AttachMetadata(ImageIO.AttachIccProfile(BuildImage(frame), _icc.Assemble()));
+    }
+
+    /// <summary>
+    /// Reads every marker segment and decodes the scans. Returns false, without reading on, only when checking a file for
+    /// embedding (<see cref="TryGetEmbeddable"/>) that turns out not to qualify.
+    /// </summary>
+    private bool ReadSegments()
+    {
         if (_data.Length < 4 || _data[0] != 0xFF || _data[1] != 0xD8)
         {
             throw new ImageCodecException("JPEG: missing SOI marker");
@@ -172,9 +205,19 @@ internal sealed partial class JpegDecoder
                 break; // lenient: cut off between two scans; those read so far stand
             }
 
+            int start = pos - 2; // at the marker
             ReadOnlySpan<byte> segment = _data.AsSpan(pos + 2, length - 2);
             pos += length;
+            if (ValidateOnly && !AllowsEmbedding(marker, segment))
+            {
+                return false;
+            }
+
             pos = HandleSegment(marker, segment, pos);
+            if (ValidateOnly)
+            {
+                KeepForEmbedding(marker, start..pos);
+            }
         }
 
         if (_frame is null || !_decodedScan)
@@ -195,29 +238,7 @@ internal sealed partial class JpegDecoder
             }
         }
 
-        if (!_hasDensity && _exif is not null)
-        {
-            ReadExifResolution(_exif, ref _dpiX, ref _dpiY);
-        }
-
-        if (_frame.Progressive)
-        {
-            ReconstructPlanes(_frame, _cancellationToken);
-        }
-
-        if (_frame.Components.Length == 4)
-        {
-            if (_keepCmyk)
-            {
-                _cmykSamples = BuildCmykSamples(_frame);
-                return null;
-            }
-
-            // An embedded profile describes the CMYK samples, so it is never attached to the converted RGB pixels.
-            return AttachMetadata(IccColorConverter.AttachSourceProfile(BuildRgbFromCmyk(_frame), _icc.Assemble(), IccColorSpace.Cmyk));
-        }
-
-        return AttachMetadata(ImageIO.AttachIccProfile(BuildImage(_frame), _icc.Assemble()));
+        return true;
     }
 
     /// <summary>
@@ -554,7 +575,7 @@ internal sealed partial class JpegDecoder
             return;
         }
 
-        _frame = new Frame(width, height, components, baseline: marker == 0xC0, progressiveOutputSamples: null, _limits, neutralFill: _lenient);
+        _frame = new Frame(width, height, components, baseline: marker == 0xC0, progressiveOutputSamples: null, _limits, neutralFill: _lenient, allocatePlanes: !ValidateOnly);
     }
 
     /// <summary>Parses and validates a SOF0, SOF1 or SOF2 segment; allocates nothing that depends on the image size.</summary>
@@ -663,9 +684,9 @@ internal sealed partial class JpegDecoder
             throw new ImageCodecException("JPEG: an MCU may hold at most 10 blocks");
         }
 
-        return DecodeEntropyData(frame, () => ParallelRows.ShouldParallelize(frame.Width, frame.Height)
+        return DecodeEntropyData(frame, () => !ValidateOnly && ParallelRows.ShouldParallelize(frame.Width, frame.Height)
             ? new ParallelScanDecoder(frame, scan, _restartInterval, _data, pos, _lenient, _cancellationToken).Run()
-            : new ScanDecoder(frame, scan, _restartInterval, _data, pos, _cancellationToken).Run());
+            : new ScanDecoder(frame, scan, _restartInterval, _data, pos, ValidateOnly, _cancellationToken).Run());
     }
 
     /// <summary>Resolves the scan's components from the SOS segment, configures each via <paramref name="configure"/>, and optionally checks the MCU block limit.</summary>
@@ -912,7 +933,10 @@ internal sealed partial class JpegDecoder
         /// <param name="progressiveOutputSamples">For SOF2, the bytes per pixel of the final output buffer; null otherwise.</param>
         /// <param name="limits">Decode budgets, checked before anything is allocated.</param>
         /// <param name="neutralFill">Fills the sample planes with mid-gray.</param>
-        public Frame(int width, int height, Component[] components, bool baseline, int? progressiveOutputSamples, ImageDecodeLimits limits, bool neutralFill)
+        /// <param name="allocatePlanes">False to check the size of the sample planes of a sequential frame but not allocate them.</param>
+        public Frame(
+            int width, int height, Component[] components, bool baseline, int? progressiveOutputSamples, ImageDecodeLimits limits,
+            bool neutralFill, bool allocatePlanes = true)
         {
             Baseline = baseline;
             Progressive = progressiveOutputSamples is not null;
@@ -942,6 +966,11 @@ internal sealed partial class JpegDecoder
             {
                 // The sample planes follow once every scan has been read (see ReconstructPlanes).
                 AllocateCoefficients(components, (long)width * height * outputSamples, limits);
+                return;
+            }
+
+            if (!allocatePlanes)
+            {
                 return;
             }
 
@@ -1020,6 +1049,9 @@ internal sealed partial class JpegDecoder
 
         /// <summary>MCUs (or, in a non-interleaved scan, blocks) fully decoded and committed, over all scans.</summary>
         public long CompletedMcus { get; set; }
+
+        /// <summary>Set when a sequential scan that is only validated holds a coefficient beyond <see cref="MaxEmbeddedCoefficient"/>.</summary>
+        public bool HasOversizedCoefficients { get; set; }
         public int Width { get; }
         public int Height { get; }
 
@@ -1094,11 +1126,20 @@ internal sealed partial class JpegDecoder
         private readonly int _restartInterval;
         private readonly ReadOnlySpan<byte> _data;
         private readonly int _start;
+        private readonly bool _validateOnly;
         private readonly CancellationToken _cancellationToken;
 
+        /// <param name="frame">The frame header.</param>
+        /// <param name="scan">The components the scan codes.</param>
+        /// <param name="restartInterval">MCUs between restart markers, or 0.</param>
+        /// <param name="data">The complete file.</param>
+        /// <param name="start">Where the entropy-coded data starts.</param>
+        /// <param name="validateOnly">True to decode the coefficients and look at their range, but compute no samples.</param>
+        /// <param name="cancellationToken">Checked every few MCUs.</param>
         public ScanDecoder(
-            Frame frame, Component[] scan, int restartInterval, ReadOnlySpan<byte> data, int start, CancellationToken cancellationToken)
+            Frame frame, Component[] scan, int restartInterval, ReadOnlySpan<byte> data, int start, bool validateOnly, CancellationToken cancellationToken)
         {
+            _validateOnly = validateOnly;
             _cancellationToken = cancellationToken;
             _frame = frame;
             _scan = scan;
@@ -1126,7 +1167,7 @@ internal sealed partial class JpegDecoder
                 for (int n = 0; n < total; n++)
                 {
                     HandleRestart(ref reader, n);
-                    DecodeBlock(ref reader, c, block, c.Plane.AsSpan(BlockOffset(c, n % blocksX, n / blocksX)), c.PlaneWidth);
+                    DecodeBlock(ref reader, c, block, _validateOnly ? default : c.Plane.AsSpan(BlockOffset(c, n % blocksX, n / blocksX)), c.PlaneWidth);
                     _frame.CompletedMcus++;
                 }
             }
@@ -1149,7 +1190,11 @@ internal sealed partial class JpegDecoder
                         }
                     }
 
-                    CommitMcu(mcu, n % _frame.McusX, n / _frame.McusX);
+                    if (!_validateOnly)
+                    {
+                        CommitMcu(mcu, n % _frame.McusX, n / _frame.McusX);
+                    }
+
                     _frame.CompletedMcus++;
                 }
             }
@@ -1186,9 +1231,15 @@ internal sealed partial class JpegDecoder
         private void HandleRestart(ref JpegBitReader reader, int mcu) =>
             HandleScanRestart(ref reader, _scan, _restartInterval, mcu, _cancellationToken);
 
-        private static void DecodeBlock(ref JpegBitReader reader, Component c, Span<int> block, Span<byte> output, int stride)
+        private void DecodeBlock(ref JpegBitReader reader, Component c, Span<int> block, Span<byte> output, int stride)
         {
             ReadBlock(ref reader, c, block);
+            if (_validateOnly)
+            {
+                _frame.HasOversizedCoefficients |= block.ContainsAnyExceptInRange(-MaxEmbeddedCoefficient, MaxEmbeddedCoefficient);
+                return;
+            }
+
             JpegDct.Inverse(block, output, stride);
         }
 

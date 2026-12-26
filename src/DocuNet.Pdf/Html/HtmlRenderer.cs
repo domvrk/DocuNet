@@ -325,18 +325,24 @@ internal static class HtmlRenderer
                     builder.DrawRectangle(X(rect.X), Y(rect.Y + rect.Height), rect.Width, rect.Height, fillColor: rect.Color);
                     break;
                 case ImageDisplay image:
-                    if (!images.TryGetValue(image.Image, out PdfDocumentBuilder.ImageEntry? entry))
-                    {
-                        entry = PdfDocumentBuilder.EncodeImage(image.Image, encoding);
-                        images[image.Image] = entry;
-                    }
-
-                    builder.DrawImageEntry(entry, X(image.X), Y(image.Y + image.Height), image.Width, image.Height);
+                    builder.DrawImageEntry(image.Image.Jpeg ?? Encode(image.Image.Raster!), X(image.X), Y(image.Y + image.Height), image.Width, image.Height);
                     break;
                 case EllipseDisplay ellipse when ellipse.Radius >= PdfPageSize.MinimumDimension:
                     builder.DrawEllipse(X(ellipse.CenterX), Y(ellipse.CenterY), ellipse.Radius, ellipse.Color, ellipse.Filled);
                     break;
             }
+        }
+
+        /// <summary>The encoded form of <paramref name="raster"/>, made once per conversion.</summary>
+        private PdfDocumentBuilder.ImageEntry Encode(RasterImage raster)
+        {
+            if (!images.TryGetValue(raster, out PdfDocumentBuilder.ImageEntry? entry))
+            {
+                entry = PdfDocumentBuilder.EncodeImage(raster, encoding);
+                images[raster] = entry;
+            }
+
+            return entry;
         }
 
         /// <summary>Rejects items whose layout produced non-finite or absurdly large coordinates or sizes.</summary>

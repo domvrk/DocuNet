@@ -68,7 +68,7 @@ internal sealed class RectDisplay(double x, double y, double width, double heigh
     }
 }
 
-internal sealed class ImageDisplay(double x, double y, double width, double height, RasterImage image) : IDisplayItem
+internal sealed class ImageDisplay(double x, double y, double width, double height, HtmlImage image) : IDisplayItem
 {
     public double X { get; private set; } = x;
 
@@ -78,7 +78,7 @@ internal sealed class ImageDisplay(double x, double y, double width, double heig
 
     public double Height { get; } = height;
 
-    public RasterImage Image { get; } = image;
+    public HtmlImage Image { get; } = image;
 
     public double Top => Y;
 

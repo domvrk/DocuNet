@@ -712,7 +712,7 @@ RasterImage srgb = IccColorConverter.ConvertToSrgb(photo);
 - **HTML to PDF** implements a practical subset of HTML and CSS 2.1 for document layout, not a browser:
   - No JavaScript, forms, `float`, `position`, flexbox, grid, transforms, `::before`/`::after`, or interactive pseudo-classes (rules with unsupported selectors are skipped).
   - Only the PDF Standard 14 fonts (`font-family` maps to Helvetica, Times, or Courier); `@font-face` and web fonts are ignored, and characters outside Windows-1252 print as `?`.
-  - External resources are never fetched: `<link rel="stylesheet">` and `@import` are ignored, and images other than `data:` URIs need an `ImageResolver`. Images may be PNG, JPEG, BMP, TIFF (first page), GIF or WebP (first frame).
+  - External resources are never fetched: `<link rel="stylesheet">` and `@import` are ignored, and images other than `data:` URIs need an `ImageResolver`. Images may be PNG, JPEG, BMP, TIFF (first page), GIF or WebP (first frame). Unless `ImageEncodingOptions` is set, an intact, upright gray or YCbCr JPEG of at most 65500 pixels a side is embedded as it is, without its metadata, instead of being decoded and compressed again.
   - Borders are drawn solid regardless of `border-style` (`none`/`hidden` excepted); no rounded corners, shadows, gradients, or background images.
   - Pagination breaks between lines, images, and table rows (rows taller than a page are split by line); `widows`/`orphans` are not supported.
   - `<body>` has no default margin (page margins come from `HtmlToPdfOptions` or `@page`), and `<pre>` wraps long lines (`white-space: pre-wrap`).
