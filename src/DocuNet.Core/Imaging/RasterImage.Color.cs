@@ -536,44 +536,7 @@ public sealed partial class RasterImage
     }
 
     /// <summary>Writes the BT.601 gray level (alpha ignored, as in <see cref="ConvertTo(PixelFormat, byte)"/>) of <c>dst.Length</c> pixels from column <paramref name="start"/>.</summary>
-    private void GrayChunk(ReadOnlySpan<byte> row, int start, Span<byte> dst)
-    {
-        switch (Format)
-        {
-            case PixelFormat.Rgba32:
-                for (int x = 0, i = start * 4; x < dst.Length; x++, i += 4)
-                {
-                    dst[x] = (byte)(((77 * row[i]) + (150 * row[i + 1]) + (29 * row[i + 2]) + 128) >> 8);
-                }
-
-                break;
-            case PixelFormat.Rgb24:
-                for (int x = 0, i = start * 3; x < dst.Length; x++, i += 3)
-                {
-                    dst[x] = (byte)(((77 * row[i]) + (150 * row[i + 1]) + (29 * row[i + 2]) + 128) >> 8);
-                }
-
-                break;
-            case PixelFormat.Gray8:
-                row.Slice(start, dst.Length).CopyTo(dst);
-                break;
-            case PixelFormat.Mono1:
-                for (int x = 0; x < dst.Length; x++)
-                {
-                    int sx = start + x;
-                    dst[x] = ((row[sx >> 3] >> (7 - (sx & 7))) & 1) != 0 ? (byte)255 : (byte)0;
-                }
-
-                break;
-            default:
-                for (int x = 0; x < dst.Length; x++)
-                {
-                    dst[x] = PixelAccess.Gray8(row, Format, start + x);
-                }
-
-                break;
-        }
-    }
+    private void GrayChunk(ReadOnlySpan<byte> row, int start, Span<byte> dst) => RasterGray.Read(row, Format, start, dst);
 
     /// <summary>A new image with this image's size, format, resolution and profiles, and a zeroed pixel buffer.</summary>
     private RasterImage CreateSameShape() =>

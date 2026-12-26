@@ -26,18 +26,36 @@ public sealed partial class RasterImage
     /// <returns>The threshold, from 1 to 255.</returns>
     public byte ComputeOtsuThreshold()
     {
-        long[] histogram = new long[256];
-        byte[] gray = new byte[Width];
-        for (int y = 0; y < Height; y++)
-        {
-            GrayChunk(GetReadOnlyRowSpan(y), 0, gray);
-            foreach (byte value in gray)
-            {
-                histogram[value]++;
-            }
-        }
+        return OtsuThreshold(CountGrayLevels());
+    }
 
-        return OtsuThreshold(histogram);
+    /// <summary>
+    /// Counts the pixels of each of the 256 gray levels. The working memory of a band is on its stack and does not depend on
+    /// the image's width, so the number of bands needs no limit.
+    /// </summary>
+    internal long[] CountGrayLevels()
+    {
+        long[] histogram = new long[256];
+        ParallelRows.ForRange(Width, Height, (startY, endY) =>
+        {
+            Span<long> counts = stackalloc long[RasterGray.HistogramLength];
+            counts.Clear();
+            Span<byte> buffer = stackalloc byte[RasterGray.ChunkPixels];
+            for (int y = startY; y < endY; y++)
+            {
+                RasterGray.CountLevels(GetReadOnlyRowSpan(y), Format, Width, buffer, counts);
+            }
+
+            lock (histogram)
+            {
+                for (int i = 0; i < counts.Length; i++)
+                {
+                    histogram[i & 0xFF] += counts[i];
+                }
+            }
+        });
+
+        return histogram;
     }
 
     /// <summary>
@@ -146,103 +164,8 @@ public sealed partial class RasterImage
             XmpProfileData = XmpProfileData,
         };
 
-        BinarizeAdaptive(result, windowSize / 2, mode == ThresholdMode.Sauvola, sensitivity);
+        RasterAdaptiveThreshold.Run(this, result, windowSize / 2, mode == ThresholdMode.Sauvola, sensitivity);
         return result;
-    }
-
-    /// <summary>
-    /// Thresholds every pixel against the statistics of the window of <paramref name="radius"/> around it (clipped to the
-    /// image), with sliding column sums: <c>columnSums[x]</c> holds the sum (and sum of squares) of column x over the
-    /// window's rows, updated by one entering and one leaving row per output row, and a prefix sum along the row gives
-    /// each window sum in O(1).
-    /// </summary>
-    private void BinarizeAdaptive(RasterImage result, int radius, bool sauvola, double k)
-    {
-        int width = Width;
-        long[] columnSums = new long[width];
-        long[] columnSquares = sauvola ? new long[width] : [];
-        long[] prefix = new long[checked(width + 1)];
-        long[] prefixSquares = sauvola ? new long[checked(width + 1)] : [];
-        byte[] gray = new byte[width];
-        byte[] current = new byte[width];
-
-        // The window's rows for output row y are [y - radius, y + radius] clipped; start with those of row 0.
-        int last = (int)Math.Min((long)radius, Height - 1L);
-        for (int y = 0; y <= last; y++)
-        {
-            AddGrayRow(y, gray, columnSums, columnSquares, 1);
-        }
-
-        for (int y = 0; y < Height; y++)
-        {
-            if (y > 0)
-            {
-                long entering = (long)y + radius;
-                if (entering < Height)
-                {
-                    AddGrayRow((int)entering, gray, columnSums, columnSquares, 1);
-                }
-
-                long leaving = (long)y - radius - 1;
-                if (leaving >= 0)
-                {
-                    AddGrayRow((int)leaving, gray, columnSums, columnSquares, -1);
-                }
-            }
-
-            for (int x = 0; x < width; x++)
-            {
-                prefix[x + 1] = prefix[x] + columnSums[x];
-                if (sauvola)
-                {
-                    prefixSquares[x + 1] = prefixSquares[x] + columnSquares[x];
-                }
-            }
-
-            long rows = Math.Min(Height - 1L, (long)y + radius) - Math.Max(0L, (long)y - radius) + 1;
-            GrayChunk(GetReadOnlyRowSpan(y), 0, current);
-            Span<byte> dst = result.GetRowSpan(y);
-            for (int x = 0; x < width; x++)
-            {
-                int lo = (int)Math.Max(0L, (long)x - radius);
-                int hi = (int)Math.Min(width - 1L, (long)x + radius);
-                long count = (hi - lo + 1) * rows;
-                long sum = prefix[hi + 1] - prefix[lo];
-                int value = current[x];
-                double threshold;
-                if (sauvola)
-                {
-                    double mean = (double)sum / count;
-                    double variance = Math.Max(0.0, ((double)(prefixSquares[hi + 1] - prefixSquares[lo]) / count) - (mean * mean));
-                    threshold = mean * (1 + (k * ((Math.Sqrt(variance) / 128.0) - 1)));
-                }
-                else
-                {
-                    threshold = (double)sum / count * (1 - k);
-                }
-
-                if (value > threshold || (value >= threshold && value >= 128))
-                {
-                    dst[x >> 3] |= (byte)(0x80 >> (x & 7));
-                }
-            }
-        }
-    }
-
-    /// <summary>Adds (<paramref name="sign"/> 1) or removes (−1) the gray levels of row <paramref name="y"/> to or from the column sums.</summary>
-    private void AddGrayRow(int y, byte[] gray, long[] columnSums, long[] columnSquares, int sign)
-    {
-        GrayChunk(GetReadOnlyRowSpan(y), 0, gray);
-        bool squares = columnSquares.Length != 0;
-        for (int x = 0; x < gray.Length; x++)
-        {
-            int value = gray[x];
-            columnSums[x] += sign * value;
-            if (squares)
-            {
-                columnSquares[x] += sign * value * value;
-            }
-        }
     }
 
     /// <summary>The relative tolerance within which two between-class variances of Otsu's method tie.</summary>
