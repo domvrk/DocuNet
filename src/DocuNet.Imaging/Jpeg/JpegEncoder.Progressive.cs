@@ -360,7 +360,7 @@ internal sealed partial class JpegEncoder
             if (tables is not null)
             {
                 encoder.FlushBits();
-                encoder._output.Write([0xFF, (byte)(0xD0 + number)]);
+                encoder.Write([0xFF, (byte)(0xD0 + number)]);
             }
         }
 
