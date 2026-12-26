@@ -1019,8 +1019,8 @@ internal sealed class TiffDecoder : ICoordinatedDisposable
 
     /// <summary>
     /// Sequential access to a strip table (<c>StripOffsets</c> or <c>StripByteCounts</c>): values are read in batches
-    /// of up to <see cref="BatchValues"/> with <see cref="TiffByteSource.ReadUncached"/>, so walking the table costs one
-    /// read per batch and never evicts a window (which the strip data or the other table is using).
+    /// of up to <see cref="BatchValues"/> with <see cref="TiffByteSource.ReadTable"/>, so walking the table costs at
+    /// most one stream read per batch and never evicts a window (which the strip data or the other table is using).
     /// </summary>
     private sealed class StripTable(TiffDecoder decoder, Entry entry)
     {
@@ -1058,7 +1058,7 @@ internal sealed class TiffDecoder : ICoordinatedDisposable
             _bytes ??= new byte[BatchValues * 4];
             int count = (int)Math.Min(BatchValues, entry.Count - index);
             _count = 0; // invalid until the read succeeds
-            decoder._source.ReadUncached(entry.Offset + (index * _valueSize), _bytes.AsSpan(0, count * _valueSize));
+            decoder._source.ReadTable(entry.Offset + (index * _valueSize), _bytes.AsSpan(0, count * _valueSize));
             _start = index;
             _count = count;
         }

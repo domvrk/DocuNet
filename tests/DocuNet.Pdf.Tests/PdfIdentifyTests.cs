@@ -125,9 +125,9 @@ public sealed class PdfIdentifyTests
         using var input = new CancellingStream(pdf, cancellation);
         using PdfDocument document = PdfDocument.OpenStreaming(input, new PdfOpenOptions { Lenient = orphanPages }, long.MaxValue);
 
-        input.ReadsUntilCancel = 3;
+        input.ReadsUntilCancel = 4; // not in the middle of an object, which is read to its end
         Assert.ThrowsAny<OperationCanceledException>(() => document.TryGetPages(int.MaxValue, out _, cancellation.Token));
-        Assert.Equal(0, input.ReadsUntilCancel); // cancelled by the third read, and not read from again
+        Assert.Equal(0, input.ReadsUntilCancel); // cancelled by the fourth read, and not read from again
 
         // The interrupted walk left no partial page list behind.
         Assert.True(document.TryGetPages(int.MaxValue, out IReadOnlyList<PdfPage> pages));

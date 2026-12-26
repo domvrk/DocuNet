@@ -32,11 +32,11 @@ public sealed class TiffStreamingSourceTests
     }
 
     [Fact]
-    public void A_Window_Refill_That_Fails_Part_Way_Is_Not_Served_Afterwards()
+    public void A_Block_Whose_Read_Fails_Part_Way_Is_Not_Served_Afterwards()
     {
-        // 256-byte rows, 160 rows (40 KiB) per strip: strip 0 is read through a fresh 64 KiB window, strip 1 runs past
-        // its end and forces a refill, which fails after overwriting half of the window.
-        const int width = 256, height = 512, rowsPerStrip = 160;
+        // 256-byte rows, 160 rows (40 KiB) per strip: strip 0 lies in the first 64 KiB block, strip 1 runs past its end
+        // and needs another one, whose read fails after overwriting half of the buffer.
+        const int width = 256, height = 1024, rowsPerStrip = 160;
         byte[] pixels = new byte[width * height];
         new Random(7).NextBytes(pixels);
         TiffTestPage page = StripedGrayPage(width, height, rowsPerStrip, pixels);
@@ -47,11 +47,11 @@ public sealed class TiffStreamingSourceTests
         using Document document = new TiffCodec().Decode(input);
         DocumentPage single = Assert.Single(document.Pages);
 
-        input.FailAt = strip1;
+        input.FailAt = strip1 + (30 * 1024);
         Assert.Throws<IOException>(() => single.RenderToRaster());
         Assert.True(input.Failed);
 
-        // The retry must not reuse the half-overwritten window for strip 0.
+        // The retry must not be given the half-overwritten bytes.
         input.FailAt = -1;
         Assert.Equal(pixels, single.RenderToRaster().ReadOnlyData.ToArray());
     }
@@ -81,6 +81,77 @@ public sealed class TiffStreamingSourceTests
         Assert.True(
             input.BytesRead <= (2L * tiff.Length) + (4 * WindowSize),
             $"{input.BytesRead} bytes read for a {tiff.Length} byte file");
+    }
+
+    [Fact]
+    public void Decoding_And_Rendering_Many_Small_Pages_Reads_The_File_Once()
+    {
+        // 200 pages of 40 strips: the tables of each page, its directory and its strips are each asked for in turn.
+        const int width = 50, height = 40;
+        byte[] pixels = new byte[width * height];
+        new Random(13).NextBytes(pixels);
+        byte[] tiff = TiffTestWriter.Write(false, [.. Enumerable.Range(0, 200).Select(_ => StripedGrayPage(width, height, 1, pixels))]);
+
+        using var input = new CountingStream(tiff);
+        using Document document = new TiffCodec().Decode(input);
+        Assert.Equal(200, document.Pages.Count);
+        Assert.All(document.Pages, page => Assert.Equal(pixels, page.RenderToRaster().ReadOnlyData.ToArray()));
+
+        Assert.True(input.Reads <= 2 * ((tiff.Length / WindowSize) + 1), $"{input.Reads} reads for {tiff.Length} bytes");
+        Assert.True(input.BytesRead <= tiff.Length, $"{input.BytesRead} bytes read of {tiff.Length}");
+    }
+
+    [Fact]
+    public void Threads_That_Share_A_Document_Get_The_Same_Pixels()
+    {
+        const int width = 300, height = 200;
+        byte[] pixels = new byte[width * height];
+        new Random(17).NextBytes(pixels);
+        byte[] tiff = TiffTestWriter.Write(false, [.. Enumerable.Range(0, 100).Select(_ => StripedGrayPage(width, height, 7, pixels))]);
+
+        using var input = new MemoryStream(tiff, writable: false);
+        using Document document = new TiffCodec().Decode(input);
+        Parallel.For(0, 400, new ParallelOptions { MaxDegreeOfParallelism = 8 }, i =>
+            Assert.Equal(pixels, document.Pages[i % 100].RenderToRaster().ReadOnlyData.ToArray()));
+    }
+
+    [Fact]
+    public void A_Stream_That_Ends_Early_Is_Reported_With_The_Position_Up_To_Which_It_Was_Needed()
+    {
+        const int width = 1000, height = 600;
+        byte[] pixels = new byte[width * height];
+        new Random(19).NextBytes(pixels);
+        byte[] tiff = TiffTestWriter.Write(false, StripedGrayPage(width, height, 10, pixels));
+
+        using var input = new ShrinkingStream(tiff);
+        using Document document = new TiffCodec().Decode(input);
+        DocumentPage page = Assert.Single(document.Pages);
+        input.EndsAt = 130_000;
+
+        // Strip 6 looked ahead to 125,544, which is enough for the strips up to 11. Strip 12 looks ahead from its start.
+        var error = Assert.Throws<ImageCodecException>(() => page.RenderToRaster());
+        Assert.Equal($"TIFF: the input ended before offset {StripOffset(12, 10 * width) + WindowSize}", error.Message);
+        Assert.IsType<EndOfStreamException>(error.InnerException);
+
+        input.EndsAt = tiff.Length;
+        Assert.Equal(pixels, page.RenderToRaster().ReadOnlyData.ToArray());
+    }
+
+    [Fact]
+    public void A_Strip_Table_Up_To_Which_The_Stream_Can_Be_Read_Is_Enough()
+    {
+        // One strip per row: the offsets of the 2,000 strips come first, then their byte counts, then the directory.
+        const int width = 100, height = 2000;
+        byte[] pixels = new byte[width * height];
+        new Random(23).NextBytes(pixels);
+        byte[] tiff = TiffTestWriter.Write(false, StripedGrayPage(width, height, 1, pixels));
+        long tables = 8 + pixels.Length;
+
+        using var source = TiffByteSource.Open(new ShrinkingStream(tiff) { EndsAt = tables + 4096 }, ImageDecodeLimits.Default);
+        byte[] table = new byte[4096];
+        source.ReadTable(tables, table);
+        Assert.Equal(tiff.AsSpan((int)tables, 4096).ToArray(), table);
+        Assert.Contains($"before offset {tables + 8192}", Assert.Throws<ImageCodecException>(() => source.ReadTable(tables + 4096, table)).Message);
     }
 
     [Fact]
@@ -280,7 +351,15 @@ public sealed class TiffStreamingSourceTests
         }
     }
 
-    /// <summary>When armed, a read starting at <see cref="FailAt"/> scribbles over half its buffer and throws.</summary>
+    /// <summary>Ends at <see cref="EndsAt"/>, which can be before its length.</summary>
+    private sealed class ShrinkingStream(byte[] data) : ArrayStream(data)
+    {
+        public long EndsAt { get; set; } = data.Length;
+
+        public override int Read(Span<byte> buffer) => base.Read(buffer[..(int)Math.Clamp(EndsAt - Position, 0, buffer.Length)]);
+    }
+
+    /// <summary>When armed, a read that takes in <see cref="FailAt"/> scribbles over half its buffer and throws.</summary>
     private sealed class FaultyStream(byte[] data) : ArrayStream(data)
     {
         public long FailAt { get; set; } = -1;
@@ -288,7 +367,7 @@ public sealed class TiffStreamingSourceTests
 
         public override int Read(Span<byte> buffer)
         {
-            if (FailAt >= 0 && Position == FailAt)
+            if (FailAt >= Position && FailAt < Position + buffer.Length)
             {
                 Failed = true;
                 buffer[..(buffer.Length / 2)].Fill(0xEE);

@@ -7,7 +7,7 @@ namespace DocuNet.Imaging.Tiff;
 /// starts in the underlying stream.
 /// </summary>
 /// <remarks>
-/// Delegates stream spilling, temporary-file lifecycle, and 64 KiB windowed reading to <see cref="WindowedByteSource"/>.
+/// Delegates stream spilling, temporary-file lifecycle, and reading in shared blocks to <see cref="WindowedByteSource"/>.
 /// Several threads may read at the same time, each through its own <see cref="WindowedByteSource.Window"/>.
 /// <see cref="Dispose"/> must not overlap a read; <see cref="TiffDecoder"/> makes it wait for the running renders.
 /// </remarks>
@@ -84,7 +84,7 @@ internal sealed class TiffByteSource : IDisposable
 
     /// <summary>
     /// Fails when the caller's (not owned) input stream has been closed, so that rendering after closing it fails
-    /// consistently rather than only once a read misses the cached window.
+    /// consistently rather than only once a read needs bytes that are not held.
     /// </summary>
     /// <exception cref="ObjectDisposedException">The source or the caller's stream is closed.</exception>
     public void EnsureReadable() => _source.EnsureReadable(this, serializeStreamAccess: true);
@@ -102,12 +102,12 @@ internal sealed class TiffByteSource : IDisposable
         _source.Read(position, destination, window, this);
 
     /// <summary>
-    /// Reads exactly <paramref name="destination"/>.Length bytes at <paramref name="position"/> without going through
-    /// (or disturbing) a window: for batched reads of tables that are consumed alongside other data, such as
-    /// a strip table read while the strips themselves stream through the window.
+    /// Reads exactly <paramref name="destination"/>.Length bytes at <paramref name="position"/>, also when the stream ends
+    /// right after them, without disturbing a window: for batched reads of tables that are consumed alongside other data,
+    /// such as a strip table read while the strips themselves stream through the window.
     /// </summary>
     /// <exception cref="ImageCodecException">The range lies outside the file, or the stream ended early.</exception>
-    public void ReadUncached(long position, Span<byte> destination) => _source.ReadUncached(position, destination, this);
+    public void ReadTable(long position, Span<byte> destination) => _source.ReadExact(position, destination, this);
 
     /// <summary>
     /// Returns <paramref name="length"/> bytes at <paramref name="position"/>: a slice of the in-memory file when

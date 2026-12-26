@@ -66,7 +66,7 @@ internal static class PdfXrefReader
                 return table;
             }
         }
-        catch (Exception ex) when ((ex is PdfParseException or PdfFilterException or OverflowException) && !PdfFilterException.IsLimit(ex))
+        catch (Exception ex) when ((ex is PdfParseException or PdfFilterException or OverflowException) && !PdfFilterException.IsLimit(ex) && !PdfParseException.IsInput(ex))
         {
             // Fall through to reconstruction below, preserving any newer revision entries already read.
         }
@@ -107,7 +107,7 @@ internal static class PdfXrefReader
                 return true;
             }
         }
-        catch (Exception ex) when ((ex is PdfParseException or PdfFilterException or OverflowException) && !PdfFilterException.IsLimit(ex))
+        catch (Exception ex) when ((ex is PdfParseException or PdfFilterException or OverflowException) && !PdfFilterException.IsLimit(ex) && !PdfParseException.IsInput(ex))
         {
             // Not a clean chain on this basis.
         }
@@ -603,7 +603,7 @@ internal static class PdfXrefReader
                 objectRanges.Add((headerStart, bodyEnd));
                 pos = bodyEnd; // skip the object's body, including stream data
             }
-            catch (PdfParseException) when (!budget.IsExhausted)
+            catch (PdfParseException ex) when (!budget.IsExhausted && !ex.IsInputFailure)
             {
                 // Not a real object header (or a damaged object): keep scanning right after this 'obj'.
             }
@@ -632,7 +632,7 @@ internal static class PdfXrefReader
                     MergeTrailer(trailer, dict);
                 }
             }
-            catch (PdfParseException) when (!budget.IsExhausted)
+            catch (PdfParseException ex) when (!budget.IsExhausted && !ex.IsInputFailure)
             {
                 // Ignore unreadable trailers.
             }
@@ -679,7 +679,7 @@ internal static class PdfXrefReader
                         }
                     }
                 }
-                catch (Exception ex) when ((ex is PdfParseException or PdfFilterException) && !PdfFilterException.IsLimit(ex))
+                catch (Exception ex) when ((ex is PdfParseException or PdfFilterException) && !PdfFilterException.IsLimit(ex) && !PdfParseException.IsInput(ex))
                 {
                     // Skip unreadable object streams (or the unreadable rest of one).
                 }

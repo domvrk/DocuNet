@@ -280,7 +280,7 @@ public sealed class PdfSampleConversionTests
     public void Cancellation_After_The_Samples_Are_Decoded_Stops_The_Conversion(string colorSpace, int components, int bpc)
     {
         // /Decode is an indirect object, first read from the file when the conversion starts: cancelling on that read
-        // lands between the decoding of the samples and the first row.
+        // lands between the decoding of the samples and the first row. It lies far from everything that is read before.
         const int Size = 16;
         PdfObject space = colorSpace == "Indexed"
             ? A(N("Indexed"), N("DeviceRGB"), I(0), new PdfString([1, 2, 3], isHex: true))
@@ -288,18 +288,19 @@ public sealed class PdfSampleConversionTests
         double top = colorSpace == "Indexed" ? 255 : 1;
         byte[] pdf = ImagePdfBytes(writer =>
         {
+            writer.WriteObject(new PdfStream(PdfDictionary.Empty, new byte[1 << 20]));
             var decode = writer.WriteObject(A([.. Enumerable.Range(0, components * 2).Select(i => new PdfReal(i % 2 * top))]));
-            writer.WriteObject(new PdfStream(PdfDictionary.Empty, new byte[1 << 20])); // keeps /Decode out of the reads of its neighbours
+            writer.WriteObject(new PdfStream(PdfDictionary.Empty, new byte[1 << 20]));
             return writer.WriteObject(new PdfStream(
                 D([.. ImageHeader(Size, Size, space, bpc), ("Decode", decode)]), new byte[RowBytes(Size, components, bpc) * Size]));
         });
 
         using var cancellation = new CancellationTokenSource();
-        using var input = new HeadWatchingStream(pdf);
+        using var input = new RangeWatchingStream(pdf);
         using PdfDocument document = PdfDocument.OpenStreaming(input);
         PdfImageXObject image = SingleImage(document);
         var warnings = new PdfWarnings(lenient: false, maxWarnings: 0) { CancellationToken = cancellation.Token };
-        input.OnHeadRead = cancellation.Cancel;
+        input.OnRangeRead = cancellation.Cancel;
 
         Assert.ThrowsAny<OperationCanceledException>(() => PdfImageExtractor.DecodeImage(image, ImageDecodeLimits.Default, warnings));
         Assert.True(cancellation.IsCancellationRequested);
@@ -360,17 +361,17 @@ public sealed class PdfSampleConversionTests
         public byte[] Decode(ReadOnlyMemory<byte> input, PdfDictionary? decodeParms, PdfFilterContext context) => Output = input.ToArray();
     }
 
-    /// <summary>Reports reads of the first kilobyte.</summary>
-    private sealed class HeadWatchingStream(byte[] data) : MemoryStream(data, writable: false)
+    /// <summary>Reports reads that start between 0.5 and 1.5 MiB.</summary>
+    private sealed class RangeWatchingStream(byte[] data) : MemoryStream(data, writable: false)
     {
-        public Action? OnHeadRead { get; set; }
+        public Action? OnRangeRead { get; set; }
 
         // The span overload of a derived MemoryStream calls this one.
         public override int Read(byte[] buffer, int offset, int count)
         {
-            if (Position < 1024)
+            if (Position is >= 1 << 19 and < 3 << 19)
             {
-                OnHeadRead?.Invoke();
+                OnRangeRead?.Invoke();
             }
 
             return base.Read(buffer, offset, count);
