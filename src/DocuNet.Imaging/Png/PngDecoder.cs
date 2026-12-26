@@ -52,6 +52,12 @@ internal static class PngDecoder
     /// </summary>
     private const int MaxHeaderChunkLength = 4096;
 
+    /// <summary>
+    /// How many bytes of scanlines are inflated at a time (at least one whole scanline): few enough to be still in the
+    /// processor's cache when they are reconstructed and converted.
+    /// </summary>
+    private const int InflateBlock = 64 * 1024;
+
     /// <summary>The 8-byte PNG file signature.</summary>
     public static ReadOnlySpan<byte> Signature => [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 
@@ -285,7 +291,7 @@ internal static class PngDecoder
                     ReadXmp(data.AsMemory(pos - 4 - (int)length, (int)length), state, limits);
                     break;
                 case ChunkIdat:
-                    state.CompressedData.Write(body);
+                    state.CompressedData.Add(data, pos - 4 - (int)length, (int)length);
                     break;
                 case ChunkIend:
                     if (length != 0)
@@ -588,18 +594,22 @@ internal static class PngDecoder
             }
         }
 
-        byte[] raw = new byte[ImageIO.CheckBuffer(rawSize, limits, Fmt, "decompressed scanline data")];
+        int expected = ImageIO.CheckBuffer(rawSize, limits, Fmt, "decompressed scanline data");
         PixelFormat format = ChooseFormat(header, state);
         byte[] pixels = new byte[ImageIO.CheckPixelBuffer(header.Width, header.Height, format, limits, Fmt)];
-
-        ImageIO.InflateExact(state.CompressedData.GetBuffer().AsMemory(0, (int)state.CompressedData.Length), raw, Fmt, "image data", cancellationToken);
-
         var image = new RasterImage(header.Width, header.Height, format, pixels, state.DpiX, state.DpiY);
-        var emitter = new PixelEmitter(header, state, image);
-        int filterStride = Math.Max(1, bitsPerPixel / 8);
-        byte[] zeroRow = new byte[maxRowBytes];
-        int offset = 0;
+        var converter = new PngRowConverter(
+            header.Width, header.BitDepth, header.ColorType, header.Interlace == 1, state.Palette, state.Transparency, format);
 
+        using var inflater = new ZlibReader(state.CompressedData, state.CompressedData.Trailer, expected, Fmt, "image data");
+        int filterStride = Math.Max(1, bitsPerPixel / 8);
+        byte[] block = new byte[Math.Min(expected, Math.Max(InflateBlock, 1 + maxRowBytes))];
+        byte[] zeroRow = new byte[maxRowBytes];
+        byte[] rowBuffer = converter.CopiesRows ? [] : new byte[maxRowBytes];
+        byte[] priorBuffer = converter.CopiesRows ? [] : new byte[maxRowBytes];
+
+        // The first damaged row, reported only once the whole stream was read: damage to the stream goes first.
+        ImageCodecException? rowError = null;
         foreach (var (x0, y0, dx, dy) in passes)
         {
             int passWidth = PassSize(header.Width, x0, dx);
@@ -610,20 +620,47 @@ internal static class PngDecoder
             }
 
             int rowBytes = (int)((((long)passWidth * bitsPerPixel) + 7) / 8);
+            int blockRows = block.Length / (1 + rowBytes);
             ReadOnlySpan<byte> prior = zeroRow.AsSpan(0, rowBytes);
             for (int r = 0; r < passHeight; r++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                byte filter = raw[offset];
-                Span<byte> row = raw.AsSpan(offset + 1, rowBytes);
-                Unfilter(filter, row, prior, filterStride);
-                emitter.EmitRow(row, passWidth, y0 + (r * dy), x0, dx);
+                int blockRow = r % blockRows;
+                if (blockRow == 0)
+                {
+                    inflater.ReadExactly(block.AsSpan(0, Math.Min(blockRows, passHeight - r) * (1 + rowBytes)));
+                }
+
+                if (rowError is not null)
+                {
+                    continue;
+                }
+
+                ReadOnlySpan<byte> filtered = block.AsSpan(blockRow * (1 + rowBytes), 1 + rowBytes);
+                Span<byte> output = image.GetRowSpan(y0 + (r * dy));
+                Span<byte> row = converter.CopiesRows ? output : rowBuffer.AsSpan(0, rowBytes);
+                if (!PngUnfilter.TryApply(filtered[0], filtered[1..], prior, row, filterStride))
+                {
+                    rowError = new ImageCodecException($"PNG: invalid scanline filter type {filtered[0]}");
+                }
+                else if (!converter.CopiesRows)
+                {
+                    int invalid = converter.Convert(row, passWidth, output, x0, dx);
+                    if (invalid >= 0)
+                    {
+                        rowError = new ImageCodecException(
+                            $"PNG: palette index {invalid} is outside the {state.Palette!.Length / 3}-entry palette");
+                    }
+
+                    (rowBuffer, priorBuffer) = (priorBuffer, rowBuffer);
+                }
+
                 prior = row;
-                offset += 1 + rowBytes;
             }
         }
 
-        return image;
+        inflater.ReadEnd();
+        return rowError is null ? image : throw rowError;
     }
 
     private static int PassSize(int size, int start, int step) => size > start ? (size - start + step - 1) / step : 0;
@@ -688,49 +725,6 @@ internal static class PngDecoder
         };
     }
 
-    /// <summary>Reverses the PNG filter of one scanline in place (PNG spec §9).</summary>
-    private static void Unfilter(byte filter, Span<byte> row, ReadOnlySpan<byte> prior, int bpp)
-    {
-        switch (filter)
-        {
-            case 0: // None
-                break;
-            case 1: // Sub: left
-                for (int i = bpp; i < row.Length; i++)
-                {
-                    row[i] += row[i - bpp];
-                }
-
-                break;
-            case 2: // Up: above
-                for (int i = 0; i < row.Length; i++)
-                {
-                    row[i] += prior[i];
-                }
-
-                break;
-            case 3: // Average of left and above
-                for (int i = 0; i < row.Length; i++)
-                {
-                    int left = i >= bpp ? row[i - bpp] : 0;
-                    row[i] += (byte)((left + prior[i]) >> 1);
-                }
-
-                break;
-            case 4: // Paeth predictor
-                for (int i = 0; i < row.Length; i++)
-                {
-                    int left = i >= bpp ? row[i - bpp] : 0;
-                    int upLeft = i >= bpp ? prior[i - bpp] : 0;
-                    row[i] += (byte)Paeth(left, prior[i], upLeft);
-                }
-
-                break;
-            default:
-                throw new ImageCodecException($"PNG: invalid scanline filter type {filter}");
-        }
-    }
-
     /// <summary>The Paeth predictor: whichever of left, above, upper-left is closest to left + above - upper-left.</summary>
     internal static int Paeth(int a, int b, int c)
     {
@@ -758,7 +752,7 @@ internal static class PngDecoder
         /// <summary>True to decode 16-bit samples to the 16-bit pixel formats instead of keeping their high byte.</summary>
         public bool PreserveHighBitDepth { get; init; }
         public double DpiY { get; set; } = 72.0;
-        public MemoryStream CompressedData { get; } = new();
+        public PngImageData CompressedData { get; } = new();
 
         /// <summary>The inflated <c>iCCP</c> profile, or null when absent, malformed or over budget.</summary>
         public byte[]? IccProfile { get; set; }
@@ -783,202 +777,5 @@ internal static class PngDecoder
 
         /// <summary>True once a chunk other than IDAT followed the IDAT run.</summary>
         public bool IdatEnded { get; set; }
-    }
-
-    /// <summary>Converts unfiltered scanlines into the output pixel format.</summary>
-    private sealed class PixelEmitter
-    {
-        private readonly int _bitDepth;
-        private readonly int _colorType;
-        private readonly byte[] _palette;
-        private readonly byte[]? _trns;
-        private readonly RasterImage _image;
-
-        /// <summary>True when the output keeps 16-bit samples (<c>Gray16</c>, <c>Rgb48</c>, <c>Rgba64</c>).</summary>
-        private readonly bool _wide;
-
-        public PixelEmitter(PngHeader header, PngState state, RasterImage image)
-        {
-            _wide = image.Format.Is16Bit();
-            _bitDepth = header.BitDepth;
-            _colorType = header.ColorType;
-            _palette = state.Palette ?? [];
-            _trns = state.Transparency;
-            _image = image;
-        }
-
-        public void EmitRow(ReadOnlySpan<byte> row, int count, int y, int x0, int dx)
-        {
-            Span<byte> output = _image.GetRowSpan(y);
-            for (int i = 0, x = x0; i < count; i++, x += dx)
-            {
-                switch (_colorType)
-                {
-                    case 0:
-                        EmitGray(row, output, i, x);
-                        break;
-                    case 2:
-                        EmitRgb(row, output, i, x);
-                        break;
-                    case 3:
-                        EmitIndexed(row, output, i, x);
-                        break;
-                    case 4 when _wide:
-                    {
-                        int g = SampleReader.Read(row, i * 2, _bitDepth);
-                        Put16(output, x, g, g, g, SampleReader.Read(row, (i * 2) + 1, _bitDepth));
-                        break;
-                    }
-
-                    case 6 when _wide:
-                    {
-                        int s = i * 4;
-                        Put16(
-                            output,
-                            x,
-                            SampleReader.Read(row, s, _bitDepth),
-                            SampleReader.Read(row, s + 1, _bitDepth),
-                            SampleReader.Read(row, s + 2, _bitDepth),
-                            SampleReader.Read(row, s + 3, _bitDepth));
-                        break;
-                    }
-
-                    case 4:
-                    {
-                        byte g = SampleReader.To8Bit(SampleReader.Read(row, i * 2, _bitDepth), _bitDepth);
-                        byte a = SampleReader.To8Bit(SampleReader.Read(row, (i * 2) + 1, _bitDepth), _bitDepth);
-                        Put(output, x, g, g, g, a);
-                        break;
-                    }
-
-                    default:
-                    {
-                        int s = i * 4;
-                        Put(
-                            output,
-                            x,
-                            SampleReader.To8Bit(SampleReader.Read(row, s, _bitDepth), _bitDepth),
-                            SampleReader.To8Bit(SampleReader.Read(row, s + 1, _bitDepth), _bitDepth),
-                            SampleReader.To8Bit(SampleReader.Read(row, s + 2, _bitDepth), _bitDepth),
-                            SampleReader.To8Bit(SampleReader.Read(row, s + 3, _bitDepth), _bitDepth));
-                        break;
-                    }
-                }
-            }
-        }
-
-        private void EmitGray(ReadOnlySpan<byte> row, Span<byte> output, int i, int x)
-        {
-            int sample = SampleReader.Read(row, i, _bitDepth);
-            if (_image.Format == PixelFormat.Mono1)
-            {
-                if (sample != 0)
-                {
-                    output[x >> 3] |= (byte)(0x80 >> (x & 7));
-                }
-
-                return;
-            }
-
-            if (_wide)
-            {
-                int key16 = _trns is null ? -1 : (_trns[0] << 8) | _trns[1];
-                Put16(output, x, sample, sample, sample, sample == key16 ? 0 : 65535);
-                return;
-            }
-
-            byte g = SampleReader.To8Bit(sample, _bitDepth);
-            if (_trns is null)
-            {
-                output[x] = g;
-                return;
-            }
-
-            int key = (_trns[0] << 8) | _trns[1];
-            Put(output, x, g, g, g, sample == key ? (byte)0 : (byte)255);
-        }
-
-        private void EmitRgb(ReadOnlySpan<byte> row, Span<byte> output, int i, int x)
-        {
-            int r = SampleReader.Read(row, i * 3, _bitDepth);
-            int g = SampleReader.Read(row, (i * 3) + 1, _bitDepth);
-            int b = SampleReader.Read(row, (i * 3) + 2, _bitDepth);
-            byte alpha = 255;
-            if (_trns is not null
-                && r == ((_trns[0] << 8) | _trns[1])
-                && g == ((_trns[2] << 8) | _trns[3])
-                && b == ((_trns[4] << 8) | _trns[5]))
-            {
-                alpha = 0;
-            }
-
-            if (_wide)
-            {
-                Put16(output, x, r, g, b, alpha == 0 ? 0 : 65535);
-                return;
-            }
-
-            Put(output, x, SampleReader.To8Bit(r, _bitDepth), SampleReader.To8Bit(g, _bitDepth), SampleReader.To8Bit(b, _bitDepth), alpha);
-        }
-
-        /// <summary>Writes 16-bit samples to pixel <paramref name="x"/> of a <c>Gray16</c>, <c>Rgb48</c> or <c>Rgba64</c> row.</summary>
-        private void Put16(Span<byte> output, int x, int r, int g, int b, int a)
-        {
-            switch (_image.Format)
-            {
-                case PixelFormat.Gray16:
-                    BinaryPrimitives.WriteUInt16LittleEndian(output[(x * 2)..], (ushort)g);
-                    break;
-                case PixelFormat.Rgb48:
-                {
-                    int d = x * 6;
-                    BinaryPrimitives.WriteUInt16LittleEndian(output[d..], (ushort)r);
-                    BinaryPrimitives.WriteUInt16LittleEndian(output[(d + 2)..], (ushort)g);
-                    BinaryPrimitives.WriteUInt16LittleEndian(output[(d + 4)..], (ushort)b);
-                    break;
-                }
-                default:
-                {
-                    int d = x * 8;
-                    BinaryPrimitives.WriteUInt16LittleEndian(output[d..], (ushort)r);
-                    BinaryPrimitives.WriteUInt16LittleEndian(output[(d + 2)..], (ushort)g);
-                    BinaryPrimitives.WriteUInt16LittleEndian(output[(d + 4)..], (ushort)b);
-                    BinaryPrimitives.WriteUInt16LittleEndian(output[(d + 6)..], (ushort)a);
-                    break;
-                }
-            }
-        }
-
-        private void EmitIndexed(ReadOnlySpan<byte> row, Span<byte> output, int i, int x)
-        {
-            int index = SampleReader.Read(row, i, _bitDepth);
-            int p = index * 3;
-            if (p + 2 >= _palette.Length)
-            {
-                throw new ImageCodecException($"PNG: palette index {index} is outside the {_palette.Length / 3}-entry palette");
-            }
-
-            byte alpha = _trns is not null && index < _trns.Length ? _trns[index] : (byte)255;
-            Put(output, x, _palette[p], _palette[p + 1], _palette[p + 2], alpha);
-        }
-
-        private void Put(Span<byte> output, int x, byte r, byte g, byte b, byte a)
-        {
-            if (_image.Format == PixelFormat.Rgb24)
-            {
-                int d = x * 3;
-                output[d] = r;
-                output[d + 1] = g;
-                output[d + 2] = b;
-            }
-            else
-            {
-                int d = x * 4;
-                output[d] = r;
-                output[d + 1] = g;
-                output[d + 2] = b;
-                output[d + 3] = a;
-            }
-        }
     }
 }
