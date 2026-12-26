@@ -341,8 +341,29 @@ internal sealed class WindowedByteSource : IDisposable
             return;
         }
 
+        byte[] bytes = FillWindow(position, destination.Length, window, disposedTarget);
+        bytes.AsSpan((int)(position - window.Start), destination.Length).CopyTo(destination);
+    }
+
+    /// <summary>
+    /// Has <see cref="DefaultWindow"/> cover a range inside the data that is smaller than the window, for the reads that
+    /// follow. Does nothing when the whole file is in memory.
+    /// </summary>
+    public void Prefetch(long position, int length, object? disposedTarget = null)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, disposedTarget ?? this);
+        if (length > 0 && InMemory.Array is null)
+        {
+            FillWindow(position, length, DefaultWindow, disposedTarget);
+        }
+    }
+
+    /// <summary>Moves <paramref name="window"/> to <paramref name="position"/> unless it covers the range already.</summary>
+    /// <returns>The window's bytes.</returns>
+    private byte[] FillWindow(long position, int needed, Window window, object? disposedTarget)
+    {
         byte[] bytes = window.Bytes ??= new byte[WindowSize];
-        if (position < window.Start || position + destination.Length > window.Start + window.Length)
+        if (position < window.Start || position + needed > window.Start + window.Length)
         {
             int length = (int)Math.Min(WindowSize, Length - position);
 
@@ -354,7 +375,7 @@ internal sealed class WindowedByteSource : IDisposable
             window.Length = length;
         }
 
-        bytes.AsSpan((int)(position - window.Start), destination.Length).CopyTo(destination);
+        return bytes;
     }
 
     /// <summary>

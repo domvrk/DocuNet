@@ -1081,6 +1081,11 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
                 continue; // a /Pages node with a missing or malformed /Kids array contributes no pages
             }
 
+            if (!_source.IsInMemory)
+            {
+                LoadInFileOrder(kids, cancellationToken);
+            }
+
             // Push children in reverse so they are popped (and numbered) in document order.
             for (int i = kids.Count - 1; i >= 0; i--)
             {
@@ -1093,6 +1098,45 @@ public sealed class PdfDocument : IPdfObjectResolver, IDisposable
         }
 
         return pages.Count == 0 && IsLenient ? LoadOrphanPages(maxPages, cancellationToken) : pages;
+    }
+
+    /// <summary>
+    /// Stream-backed documents: loads the uncompressed objects <paramref name="kids"/> refers to into the object cache,
+    /// in the order of their file offsets, so that neighbours share one read of the input. The page walk needs all of
+    /// them anyway, but asks for them last to first, which would take a read for each.
+    /// </summary>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    internal void LoadInFileOrder(PdfArray kids, CancellationToken cancellationToken)
+    {
+        var missing = new List<(long Offset, PdfObjectId Id)>();
+        foreach (PdfObject kid in kids)
+        {
+            cancellationToken.ThrowIfCancellationRequested(); // a flat tree lists every page of the document here
+            if (kid is PdfIndirectReference { Id: var id }
+                && !_objectCache.ContainsKey(id.Number)
+                && _xref.TryGetEntry(id.Number, out PdfXrefEntry entry)
+                && entry.Type == PdfXrefEntryType.InUse
+                && (IsLenient || IsCurrentGeneration(entry, id.Generation)))
+            {
+                missing.Add((entry.Offset, id));
+            }
+        }
+
+        missing.Sort(static (a, b) => a.Offset.CompareTo(b.Offset));
+        foreach ((long offset, PdfObjectId id) in missing)
+        {
+            cancellationToken.ThrowIfCancellationRequested(); // each object may have to be read and parsed
+            try
+            {
+                _source.Prefetch(offset - 1, PdfByteSource.DefaultWindowSize + 1); // from the byte checked before the object
+                cancellationToken.ThrowIfCancellationRequested(); // that read may have been slow, and parsing may need more
+                GetObject(id);
+            }
+            catch (PdfParseException)
+            {
+                return; // the input is shorter than it claimed: leave it to the walk to report that
+            }
+        }
     }
 
     /// <summary>
