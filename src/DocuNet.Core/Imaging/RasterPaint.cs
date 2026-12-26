@@ -1,29 +1,5 @@
 namespace DocuNet.Core.Imaging;
 
-/// <summary>The color source of a filled shape, sampled at pixel centers, as straight-alpha channels in <c>[0, 1]</c>.</summary>
-internal interface IRasterPaint
-{
-    /// <summary>The color at (<paramref name="x"/>, <paramref name="y"/>).</summary>
-    void Sample(double x, double y, out double r, out double g, out double b, out double a);
-}
-
-/// <summary>A single color.</summary>
-internal sealed class SolidPaint(RgbaColor color) : IRasterPaint
-{
-    private readonly double _r = color.R / 255.0;
-    private readonly double _g = color.G / 255.0;
-    private readonly double _b = color.B / 255.0;
-    private readonly double _a = color.A / 255.0;
-
-    public void Sample(double x, double y, out double r, out double g, out double b, out double a)
-    {
-        r = _r;
-        g = _g;
-        b = _b;
-        a = _a;
-    }
-}
-
 /// <summary>
 /// A gradient over sorted stops, parameterized by <c>t</c> and padded (clamped to the end colors) outside <c>[0, 1]</c>.
 /// Colors are interpolated in premultiplied alpha (as CSS and SVG do), so fading to a transparent stop does not darken.
@@ -33,7 +9,7 @@ internal sealed class SolidPaint(RgbaColor color) : IRasterPaint
 /// does; before the first offset the first stop is used. A single stop paints its color everywhere, and a parameter
 /// that is not a number (a degenerate geometry) paints the last stop.
 /// </remarks>
-internal abstract class GradientPaint : IRasterPaint
+internal abstract class GradientPaint
 {
     /// <summary>Above this many stops, the stop pair around <c>t</c> is found by binary search.</summary>
     private const int LinearSearchLimit = 8;
@@ -76,7 +52,12 @@ internal abstract class GradientPaint : IRasterPaint
             _pg[i] = c.G / 255.0 * a;
             _pb[i] = c.B / 255.0 * a;
         }
+
+        IsOpaque = Array.TrueForAll(_a, static a => a >= 1);
     }
+
+    /// <summary>Whether every stop is opaque, so that <see cref="Sample"/> always gives an alpha of exactly 1.</summary>
+    public bool IsOpaque { get; }
 
     /// <summary>
     /// The gradient parameter at (<paramref name="x"/>, <paramref name="y"/>), any value (it is clamped to <c>[0, 1]</c>;
@@ -84,6 +65,7 @@ internal abstract class GradientPaint : IRasterPaint
     /// </summary>
     protected abstract double Parameter(double x, double y);
 
+    /// <summary>The color at (<paramref name="x"/>, <paramref name="y"/>), as straight-alpha channels in <c>[0, 1]</c>.</summary>
     public void Sample(double x, double y, out double r, out double g, out double b, out double a)
     {
         int last = _offsets.Length - 1;

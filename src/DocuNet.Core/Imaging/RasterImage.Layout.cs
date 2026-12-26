@@ -404,7 +404,8 @@ public sealed partial class RasterImage
         }
     }
 
-    private static void FillPattern(Span<byte> pixels, ReadOnlySpan<byte> pattern)
+    /// <summary>Fills <paramref name="pixels"/> with copies of <paramref name="pattern"/> (which may be its own start).</summary>
+    internal static void FillPattern(Span<byte> pixels, ReadOnlySpan<byte> pattern)
     {
         if (pixels.Length < pattern.Length)
         {
