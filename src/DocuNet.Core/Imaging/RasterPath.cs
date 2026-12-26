@@ -46,12 +46,6 @@ internal sealed class RasterPath
         _height = height;
     }
 
-    /// <summary>The number of stored (non-horizontal, possibly visible) edges.</summary>
-    public int EdgeCount => _count;
-
-    /// <summary>The number of stored (possibly visible) analytic shapes.</summary>
-    public int ShapeCount => _shapeCount;
-
     /// <summary>Adds the closed polygon through <paramref name="points"/> (the last point connects back to the first).</summary>
     public void AddPolygon(ReadOnlySpan<(double X, double Y)> points)
     {

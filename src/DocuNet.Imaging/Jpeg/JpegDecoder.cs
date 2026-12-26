@@ -307,7 +307,7 @@ internal sealed partial class JpegDecoder
                 ReadApp1(segment);
                 break;
             case 0xE0:
-                ReadJfif(segment);
+                _hasDensity |= ReadJfif(segment, ref _dpiX, ref _dpiY);
                 break;
             case 0xEE:
                 if (segment.Length >= 12 && segment.StartsWith("Adobe"u8))
@@ -420,8 +420,6 @@ internal sealed partial class JpegDecoder
 
         return chunks.Assemble();
     }
-
-    private void ReadJfif(ReadOnlySpan<byte> segment) => _hasDensity |= ReadJfif(segment, ref _dpiX, ref _dpiY);
 
     /// <summary>
     /// The resolution of an EXIF profile, for files whose JFIF segment is missing or states no physical density (cameras

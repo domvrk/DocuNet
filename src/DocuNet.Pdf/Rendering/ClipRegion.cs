@@ -25,26 +25,12 @@ internal sealed class ClipRegion
     /// <summary>True when nothing can be painted.</summary>
     public bool IsEmpty => Bounds.IsEmpty;
 
-    /// <summary>True when the region is exactly <see cref="Bounds"/> (no partial pixels).</summary>
-    public bool IsRectangular => _mask is null;
-
     /// <summary>A region that is the whole rectangle <paramref name="bounds"/>.</summary>
     public static ClipRegion FromRectangle(PixelRect bounds) => new(bounds, null);
 
     /// <summary>The mask row for device row <paramref name="y"/> (inside <see cref="Bounds"/>); empty for rectangular regions.</summary>
     public ReadOnlySpan<byte> MaskRow(int y) =>
         _mask is null ? ReadOnlySpan<byte>.Empty : _mask.AsSpan((y - Bounds.Y0) * Bounds.Width, Bounds.Width);
-
-    /// <summary>The coverage (0–255) of pixel <c>(x, y)</c>.</summary>
-    public byte Coverage(int x, int y)
-    {
-        if (x < Bounds.X0 || x >= Bounds.X1 || y < Bounds.Y0 || y >= Bounds.Y1)
-        {
-            return 0;
-        }
-
-        return _mask is null ? (byte)255 : _mask[((y - Bounds.Y0) * Bounds.Width) + (x - Bounds.X0)];
-    }
 
     /// <summary>Intersects with a pixel rectangle.</summary>
     public ClipRegion IntersectRectangle(PixelRect rectangle, RenderBudget budget)

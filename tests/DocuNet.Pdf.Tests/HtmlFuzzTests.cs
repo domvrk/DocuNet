@@ -414,7 +414,7 @@ internal static class HtmlFuzz
         for (int index = 0; index < count; index++)
         {
             HtmlFuzzCase fuzzCase = Create(category, seed, index);
-            if (await ExerciseAsync(fuzzCase).ConfigureAwait(false) is { } finding)
+            if (await RunAsync(fuzzCase).ConfigureAwait(false) is { } finding)
             {
                 findings.Add(finding);
             }
@@ -424,13 +424,7 @@ internal static class HtmlFuzz
     }
 
     /// <summary>Converts the case and checks the outcome; returns a description of a contract violation, or null.</summary>
-    public static async Task<string?> ExerciseAsync(HtmlFuzzCase fuzzCase) => (await RunAsync(fuzzCase).ConfigureAwait(false)).Finding;
-
-    /// <summary>
-    /// Converts the case and checks the outcome: the contract violation (or null) and a short description of how the
-    /// conversion ended (for the statistics of the exploratory sweep).
-    /// </summary>
-    public static async Task<(string? Finding, string Outcome)> RunAsync(HtmlFuzzCase fuzzCase)
+    public static async Task<string?> RunAsync(HtmlFuzzCase fuzzCase)
     {
         if (fuzzCase.Bytes is { } raw)
         {
@@ -440,7 +434,7 @@ internal static class HtmlFuzz
             }
             catch (Exception ex) when (ex is not HtmlToPdfException)
             {
-                return (Describe(fuzzCase, "HtmlTextDecoder threw", ex), "decoder crash");
+                return Describe(fuzzCase, "HtmlTextDecoder threw", ex);
             }
         }
 
@@ -449,51 +443,32 @@ internal static class HtmlFuzz
         {
             pdf = await ConvertAsync(fuzzCase).ConfigureAwait(false);
         }
-        catch (HtmlToPdfException ex)
+        catch (HtmlToPdfException)
         {
-            return (null, "limit: " + LimitName(ex.Message));
+            return null;
         }
         catch (OperationCanceledException) when (fuzzCase.Cancellation is { IsCancellationRequested: true })
         {
-            return (null, "cancelled");
+            return null;
         }
         catch (Exception ex)
         {
-            return (Describe(fuzzCase, "unexpected exception", ex), "crash");
+            return Describe(fuzzCase, "unexpected exception", ex);
         }
 
         if (fuzzCase.Cancellation is { IsCancellationRequested: true })
         {
-            return ($"{fuzzCase.Label}: the conversion completed although it was cancelled", "cancellation ignored");
+            return $"{fuzzCase.Label}: the conversion completed although it was cancelled";
         }
 
         try
         {
-            (string? problem, string outcome) = VerifyPdf(fuzzCase, pdf);
-            return problem is null ? (null, outcome) : (problem, "invalid pdf");
+            return VerifyPdf(fuzzCase, pdf);
         }
         catch (Exception ex)
         {
-            return (Describe(fuzzCase, "invalid PDF output", ex), "invalid pdf");
+            return Describe(fuzzCase, "invalid PDF output", ex);
         }
-    }
-
-    /// <summary>The option named by a limit message (<c>HtmlToPdfOptions.X</c>), or its first words.</summary>
-    private static string LimitName(string message)
-    {
-        int option = message.IndexOf("HtmlToPdfOptions.", StringComparison.Ordinal);
-        if (option < 0)
-        {
-            return message.Length > 48 ? message[..48] : message;
-        }
-
-        int end = option + 17;
-        while (end < message.Length && (char.IsAsciiLetterOrDigit(message[end]) || message[end] == '.'))
-        {
-            end++;
-        }
-
-        return message[option..end].TrimEnd('.');
     }
 
     /// <summary>Converts documents nested to <see cref="HtmlToPdfOptions.MaxSupportedDomDepth"/> in every recursive construct.</summary>
@@ -657,14 +632,14 @@ internal static class HtmlFuzz
 
     /// <summary>
     /// Opens the PDF strictly, checks the media boxes and content streams of its first pages and, for cases marked
-    /// <see cref="HtmlFuzzCase.Render"/>, renders the first page. Returns the problem found (or null) and the outcome.
+    /// <see cref="HtmlFuzzCase.Render"/>, renders the first page. Returns the problem found, or null.
     /// </summary>
-    private static (string? Problem, string Outcome) VerifyPdf(HtmlFuzzCase fuzzCase, byte[] pdf)
+    private static string? VerifyPdf(HtmlFuzzCase fuzzCase, byte[] pdf)
     {
         using PdfDocument doc = PdfDocument.Open(pdf, PdfOpenOptions.Strict);
         if (doc.Pages.Count == 0)
         {
-            return ($"{fuzzCase.Label}: the PDF has no pages", string.Empty);
+            return $"{fuzzCase.Label}: the PDF has no pages";
         }
 
         for (int p = 0; p < Math.Min(doc.Pages.Count, 40); p++)
@@ -673,18 +648,18 @@ internal static class HtmlFuzz
             PdfRectangle box = page.MediaBox;
             if (!double.IsFinite(box.Width) || !double.IsFinite(box.Height) || box.Width < 1 || box.Height < 1 || box.Width > 14_400 || box.Height > 14_400)
             {
-                return ($"{fuzzCase.Label}: page {p} has an invalid media box {box}", string.Empty);
+                return $"{fuzzCase.Label}: page {p} has an invalid media box {box}";
             }
 
             if (CheckContent(page.GetDecodedContentBytes()) is { } problem)
             {
-                return ($"{fuzzCase.Label}: page {p} content stream: {problem}", string.Empty);
+                return $"{fuzzCase.Label}: page {p} content stream: {problem}";
             }
         }
 
         if (!fuzzCase.Render)
         {
-            return (null, "converted");
+            return null;
         }
 
         PdfPage first = doc.Pages[0];
@@ -699,12 +674,12 @@ internal static class HtmlFuzz
         {
             // A valid page can be denser than the renderer's work budget (for example, hundreds of thousands of glyphs
             // stacked by a tiny line-height); that is the renderer's denial-of-service guard, not a conversion defect.
-            return (null, "converted, render budget exceeded");
+            return null;
         }
 
         return result.Warnings.Count > 0
-            ? ($"{fuzzCase.Label}: rendering warned: {result.Warnings[0]}", string.Empty)
-            : (null, "converted+rendered");
+            ? $"{fuzzCase.Label}: rendering warned: {result.Warnings[0]}"
+            : null;
     }
 
     /// <summary>Checks that a content stream lexes, keeps <c>q</c>/<c>Q</c> and <c>BT</c>/<c>ET</c> balanced and has only finite, moderate operands.</summary>

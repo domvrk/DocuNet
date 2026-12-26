@@ -124,7 +124,7 @@ internal static class RenderTestHelpers
     public static void AssertNear(RgbaColor expected, RgbaColor actual, int tolerance = 3) =>
         AssertColorNear(expected, actual, tolerance);
 
-    /// <summary>The 8-bit value PDF color component <paramref name="unit"/> renders as.</summary>
+    /// <summary>Constructs an opaque <see cref="RgbaColor"/> from normalized <c>[0, 1]</c> PDF color components.</summary>
     public static RgbaColor Rgb(double r, double g, double b) =>
         new((byte)Math.Round(r * 255), (byte)Math.Round(g * 255), (byte)Math.Round(b * 255));
 

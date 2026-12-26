@@ -47,9 +47,6 @@ internal sealed class PdfObjectParser
     {
     }
 
-    /// <summary>The underlying lexer (its <see cref="PdfLexer.Position"/> may be moved freely between calls).</summary>
-    public PdfLexer Lexer => _lexer;
-
     /// <summary>Parses the next direct object (or indirect reference).</summary>
     /// <exception cref="PdfParseException">The input is malformed or ends prematurely.</exception>
     public PdfObject ParseObject() => ParseObject(_lexer.NextToken(), depth: 0);

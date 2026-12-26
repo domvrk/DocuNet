@@ -140,10 +140,6 @@ public readonly record struct ProjectiveTransform(
     }
 
     /// <summary>Computes the inverse transform (by the adjugate matrix).</summary>
-    /// <remarks>
-    /// The matrix is scaled so its largest component has magnitude 1 before the determinant is formed, so uniformly
-    /// tiny or huge matrices (such as a scale by 1e-120 or 1e120) invert without underflow or overflow.
-    /// </remarks>
     /// <param name="inverse">The inverse, or <see cref="Identity"/> when there is none.</param>
     /// <returns>
     /// False when the transform is not invertible: a component is not finite, the determinant is zero or negligible

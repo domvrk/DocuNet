@@ -44,7 +44,7 @@ public sealed class RasterImageColorTests
         // Brightness 0 then a +0.25 offset gives 0.25; the other order gives 0.
         ColorMatrix black = ColorMatrix.CreateBrightness(0);
         ColorMatrix offset = ColorMatrix.Identity with { M51 = 0.25, M52 = 0.25, M53 = 0.25 };
-        var image = FilterTestSupport.Solid(2, 2, PixelFormat.Rgb24, new RgbaColor(200, 100, 50));
+        var image = RasterImageLayoutTests.Solid(2, 2, PixelFormat.Rgb24, new RgbaColor(200, 100, 50));
 
         Assert.Equal(new RgbaColor(64, 64, 64), image.ApplyColorMatrix(black.Then(offset)).GetPixel(0, 0));
         Assert.Equal(RgbaColor.Black, image.ApplyColorMatrix(offset.Then(black)).GetPixel(0, 0));
@@ -176,7 +176,7 @@ public sealed class RasterImageColorTests
     [Fact]
     public void Brightness_Contrast_And_Lightness_Hit_Their_Documented_Extremes()
     {
-        var image = FilterTestSupport.Solid(3, 2, PixelFormat.Rgba32, new RgbaColor(200, 90, 30, 77));
+        var image = RasterImageLayoutTests.Solid(3, 2, PixelFormat.Rgba32, new RgbaColor(200, 90, 30, 77));
 
         Assert.Equal(new RgbaColor(0, 0, 0, 77), image.Brightness(0).GetPixel(1, 1));
         Assert.Equal(new RgbaColor(100, 45, 15, 77), image.Brightness(0.5).GetPixel(1, 1));
@@ -190,7 +190,7 @@ public sealed class RasterImageColorTests
         Assert.Equal(new RgbaColor(200, 90, 30, 39), image.Opacity(0.5).GetPixel(0, 0));
 
         // Contrast stretches around mid-gray.
-        var gray = FilterTestSupport.Solid(1, 1, PixelFormat.Gray8, new RgbaColor(64, 64, 64));
+        var gray = RasterImageLayoutTests.Solid(1, 1, PixelFormat.Gray8, new RgbaColor(64, 64, 64));
         Assert.Equal(0, gray.Contrast(3).GetPixel(0, 0).R); // (0.251 - 0.5) * 3 + 0.5 < 0
         Assert.Equal(48, gray.Contrast(1.25).GetPixel(0, 0).R); // (0.251 - 0.5) * 1.25 + 0.5 = 0.1887
     }
@@ -229,7 +229,7 @@ public sealed class RasterImageColorTests
         }
 
         // Oversaturation pushes channels apart.
-        var muted = FilterTestSupport.Solid(1, 1, PixelFormat.Rgb24, new RgbaColor(150, 120, 110));
+        var muted = RasterImageLayoutTests.Solid(1, 1, PixelFormat.Rgb24, new RgbaColor(150, 120, 110));
         RgbaColor vivid = muted.Saturation(2).GetPixel(0, 0);
         Assert.True(vivid.R - vivid.B > 40);
     }
@@ -237,12 +237,12 @@ public sealed class RasterImageColorTests
     [Fact]
     public void Hue_Rotates_Primaries_And_Keeps_Grays()
     {
-        var red = FilterTestSupport.Solid(1, 1, PixelFormat.Rgb24, new RgbaColor(255, 0, 0));
+        var red = RasterImageLayoutTests.Solid(1, 1, PixelFormat.Rgb24, new RgbaColor(255, 0, 0));
         RgbaColor turned = red.Hue(120).GetPixel(0, 0);
         Assert.True(turned.G > turned.R && turned.G > turned.B, $"{turned}");
         Assert.Equal(new RgbaColor(255, 0, 0), red.Hue(360).GetPixel(0, 0));
 
-        var gray = FilterTestSupport.Solid(4, 4, PixelFormat.Rgb24, new RgbaColor(90, 90, 90));
+        var gray = RasterImageLayoutTests.Solid(4, 4, PixelFormat.Rgb24, new RgbaColor(90, 90, 90));
         FilterTestSupport.AssertNear(gray, gray.Hue(200), 1);
     }
 
@@ -252,7 +252,7 @@ public sealed class RasterImageColorTests
         RasterImage source = RasterImageRotationTests.CreateRandom(8, 8, PixelFormat.Rgb24, seed: 9);
         RasterImageRotationTests.AssertSameImage(source, source.Sepia(0));
 
-        var gray = FilterTestSupport.Solid(1, 1, PixelFormat.Rgb24, new RgbaColor(128, 128, 128));
+        var gray = RasterImageLayoutTests.Solid(1, 1, PixelFormat.Rgb24, new RgbaColor(128, 128, 128));
         RgbaColor sepia = gray.Sepia().GetPixel(0, 0);
         Assert.True(sepia.R > sepia.G && sepia.G > sepia.B, $"{sepia}");
         Assert.Equal(new RgbaColor(173, 154, 120), sepia);
@@ -380,7 +380,7 @@ public sealed class RasterImageColorTests
     [MemberData(nameof(Formats))]
     public void Histogram_Equalization_Of_A_Uniform_Image_Is_An_Unchanged_Copy(PixelFormat format)
     {
-        RasterImage source = FilterTestSupport.Solid(7, 3, format, new RgbaColor(90, 90, 90, 200));
+        RasterImage source = RasterImageLayoutTests.Solid(7, 3, format, new RgbaColor(90, 90, 90, 200));
         RasterImage result = source.HistogramEqualize();
         RasterImageRotationTests.AssertSameImage(source, result);
         Assert.NotSame(source, result);
@@ -497,7 +497,7 @@ public sealed class RasterImageColorTests
         Assert.Equal(0, result.GetPixel(2, 0).A);
 
         // Fully transparent images have no visible level at all.
-        var invisible = FilterTestSupport.Solid(3, 3, PixelFormat.Rgba32, new RgbaColor(10, 200, 30, 0));
+        var invisible = RasterImageLayoutTests.Solid(3, 3, PixelFormat.Rgba32, new RgbaColor(10, 200, 30, 0));
         RasterImageRotationTests.AssertSameImage(invisible, invisible.HistogramEqualize());
     }
 
@@ -576,9 +576,6 @@ internal static class FilterTestSupport
         Assert.Equal(source.ExifProfile.ToArray(), result.ExifProfile.ToArray());
         Assert.Equal(source.XmpProfile.ToArray(), result.XmpProfile.ToArray());
     }
-
-    public static RasterImage Solid(int width, int height, PixelFormat format, RgbaColor color) =>
-        RasterImageLayoutTests.Solid(width, height, format, color);
 
     public static IEnumerable<RgbaColor> Pixels(RasterImage image)
     {

@@ -269,12 +269,6 @@ internal static class PixelAccess
         }
     }
 
-    /// <summary>
-    /// The bytes of one pixel of <paramref name="format"/> showing <paramref name="color"/> (not for
-    /// <see cref="PixelFormat.Mono1"/>); <paramref name="pixel"/> holds at least <see cref="PixelFormatExtensions.GetBytesPerPixel"/> bytes.
-    /// </summary>
-    public static void EncodeColor(RgbaColor color, PixelFormat format, Span<byte> pixel) => Write(pixel, format, 0, color);
-
     /// <summary>A <c>[0, 1]</c> value (clamped) rounded to 8 bits, halves up.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static byte ToU8(double value) => (byte)((Math.Clamp(value, 0.0, 1.0) * 255.0) + 0.5);

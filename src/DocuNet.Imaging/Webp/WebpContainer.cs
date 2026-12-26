@@ -29,9 +29,6 @@ internal static class WebpContainer
     public const byte FlagAlpha = 0x10;
     public const byte FlagIcc = 0x20;
 
-    /// <summary>The largest canvas the 24-bit size fields of <c>VP8X</c> can describe.</summary>
-    public const int MaxCanvasSize = 1 << 24;
-
     private const int AnmfHeaderSize = 16;
 
     /// <summary>True when <paramref name="header"/> starts with <c>RIFF</c>, a size and <c>WEBP</c>.</summary>
@@ -203,7 +200,6 @@ internal static class WebpContainer
         }
 
         byte flags = payload[0];
-        file.Extended = true;
         file.Animated = (flags & FlagAnimation) != 0;
         file.HasAlpha = (flags & FlagAlpha) != 0;
         file.CanvasWidth = ReadUInt24(payload[4..]) + 1;
@@ -512,8 +508,6 @@ internal sealed class WebpFile
     public int CanvasWidth { get; set; }
 
     public int CanvasHeight { get; set; }
-
-    public bool Extended { get; set; }
 
     public bool Animated { get; set; }
 

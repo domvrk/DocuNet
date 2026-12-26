@@ -85,7 +85,7 @@ internal static class RasterResizer
             }
         }
 
-        int channels = ChannelCount(source.Format);
+        int channels = source.Format.GetChannelCount();
         int xMaxTaps = Kernel.ComputeMaxTaps(source.Width, scaledWidth, filter);
         int yMaxTaps = Kernel.ComputeMaxTaps(source.Height, scaledHeight, filter);
         CheckedArrayLength((long)dstWidth * xMaxTaps);
@@ -343,8 +343,6 @@ internal static class RasterResizer
             }
         }
     }
-
-    internal static int ChannelCount(PixelFormat format) => format.GetChannelCount();
 
     /// <summary>
     /// Unpacks pixel <paramref name="x"/> of a source row to float channels: RGBA as premultiplied <c>(R·A, G·A, B·A, A)</c>

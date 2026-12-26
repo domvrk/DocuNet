@@ -113,9 +113,6 @@ public static class PixelFormatExtensions
     public static bool IsGrayFamily(this PixelFormat format) =>
         format is PixelFormat.Gray8 or PixelFormat.Mono1 or PixelFormat.GrayAlpha16 or PixelFormat.Gray16;
 
-    /// <summary>True for the formats that store color channels in blue, green, red order: <see cref="PixelFormat.Bgra32"/> and <see cref="PixelFormat.Bgr24"/>.</summary>
-    internal static bool IsBgr(this PixelFormat format) => format is PixelFormat.Bgra32 or PixelFormat.Bgr24;
-
     /// <summary>True for the six formats added after <see cref="PixelFormat.Mono1"/>.</summary>
     internal static bool IsExtended(this PixelFormat format) => format > PixelFormat.Mono1;
 

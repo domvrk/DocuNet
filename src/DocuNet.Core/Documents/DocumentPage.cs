@@ -116,17 +116,8 @@ public sealed class DocumentPage
     /// <summary>
     /// Creates a lazy page whose rendered image carries the EXIF <paramref name="orientation"/> (known from the file's
     /// headers; null when the image has none), so that <see cref="AutoOrient"/> can give the upright page size without
-    /// rendering, and adds no work at all for a page that is already upright.
-    /// </summary>
-    internal static DocumentPage FromOrientedVector(double widthPoints, double heightPoints, Func<double, RasterImage> rasterizer, ExifOrientation? orientation)
-    {
-        ArgumentNullException.ThrowIfNull(rasterizer);
-        return FromOrientedVector(widthPoints, heightPoints, (dpi, _) => rasterizer(dpi), orientation);
-    }
-
-    /// <summary>
-    /// <see cref="FromOrientedVector(double, double, Func{double, RasterImage}, ExifOrientation?)"/> for a rasterizer that can stop
-    /// early: it receives the token given to <see cref="RenderToRaster(double, CancellationToken)"/>.
+    /// rendering, and adds no work at all for a page that is already upright. The rasterizer receives the token given
+    /// to <see cref="RenderToRaster(double, CancellationToken)"/> so it can stop early.
     /// </summary>
     internal static DocumentPage FromOrientedVector(
         double widthPoints, double heightPoints, Func<double, CancellationToken, RasterImage> rasterizer, ExifOrientation? orientation)

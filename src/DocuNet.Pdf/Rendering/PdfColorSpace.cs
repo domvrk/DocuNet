@@ -76,9 +76,9 @@ internal sealed class PdfColorSpace
         _range = range;
     }
 
-    /// <summary>An <c>ICCBased</c> space converted through its profile; <paramref name="fallback"/> is its device space.</summary>
-    private PdfColorSpace(IccTransform icc, PdfColorSpace fallback)
-        : this(Kind.Icc, icc.Components, fallback)
+    /// <summary>An <c>ICCBased</c> space converted through its profile.</summary>
+    private PdfColorSpace(IccTransform icc)
+        : this(Kind.Icc, icc.Components)
     {
         _icc = icc;
     }
@@ -108,9 +108,6 @@ internal sealed class PdfColorSpace
 
     /// <summary>True for <c>/Pattern</c> spaces (whose paint this renderer skips).</summary>
     public bool IsPattern => _kind == Kind.Pattern;
-
-    /// <summary>True for an <c>ICCBased</c> space color managed through its ICC profile.</summary>
-    public bool IsIccManaged => _kind == Kind.Icc;
 
     /// <summary>The initial color after <c>cs</c> / <c>CS</c> selects this space (§8.6.8).</summary>
     public RgbColor InitialColor => _kind switch
@@ -247,7 +244,7 @@ internal sealed class PdfColorSpace
         PdfColorSpace? device = !hasN ? null : n switch { 1 => DeviceGray, 3 => DeviceRgb, 4 => DeviceCmyk, _ => null };
         if (device is not null && icc?.Invoke(profile) is { } transform && transform.Components == n)
         {
-            return new PdfColorSpace(transform, device);
+            return new PdfColorSpace(transform);
         }
 
         PdfColorSpace? alternate = profile.Dictionary.Get("Alternate", document) is { } value and not PdfNull

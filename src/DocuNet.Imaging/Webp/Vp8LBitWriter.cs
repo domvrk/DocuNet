@@ -10,9 +10,6 @@ internal sealed class Vp8LBitWriter
 
     public Vp8LBitWriter(int capacity) => _buffer = new byte[Math.Max(capacity, 256)];
 
-    /// <summary>The number of bits written so far.</summary>
-    public long BitCount => (_length * 8L) + _bits;
-
     /// <summary>Writes the low <paramref name="count"/> (0 to 32) bits of <paramref name="value"/>.</summary>
     public void WriteBits(uint value, int count)
     {

@@ -782,8 +782,6 @@ public sealed class PdfMergerTests
         Assert.Equal("1.4", PdfDocument.Open(output.ToArray()).HeaderVersion);
     }
 
-    // ---- helpers ---------------------------------------------------------------------------------------------------
-
     [Fact]
     public void Merge_Copies_Overlong_Numbers_As_Finite_Reals()
     {

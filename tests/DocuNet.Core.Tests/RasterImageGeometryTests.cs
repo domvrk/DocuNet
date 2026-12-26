@@ -81,7 +81,7 @@ public sealed class RasterImageGeometryTests
 
         Assert.Equal((20, 10), (rotated.Width, rotated.Height));
         Assert.Equal(ExifOrientation.TopLeft, rotated.Orientation);
-        AssertMono1PaddingIsZero(rotated);
+        RasterImageLayoutTests.AssertMono1PaddingIsZero(rotated);
 
         // The 10x10 middle of the source turns into the middle of the result: source (x, y) lands at (14 - y, x - 5).
         for (int y = 0; y < 10; y++)
@@ -134,7 +134,7 @@ public sealed class RasterImageGeometryTests
         Assert.Equal(XmpWithoutOrientation, rotated.GetXmpProfileBytes());
         Assert.Equal(ExifOrientation.RightTop, source.Orientation); // the source is unchanged
         Assert.Equal(format.CalculateBufferSize(rotated.Width, rotated.Height), rotated.ReadOnlyData.Length);
-        AssertMono1PaddingIsZero(rotated);
+        RasterImageLayoutTests.AssertMono1PaddingIsZero(rotated);
     }
 
     [Theory]
@@ -246,7 +246,7 @@ public sealed class RasterImageGeometryTests
         Assert.Equal(PixelFormat.Mono1, rotated.Format);
         Assert.Equal(RgbaColor.Black, rotated.GetPixel(rotated.Width / 2, rotated.Height / 2));
         Assert.Equal(RgbaColor.White, rotated.GetPixel(0, 0));
-        AssertMono1PaddingIsZero(rotated);
+        RasterImageLayoutTests.AssertMono1PaddingIsZero(rotated);
 
         // The black area keeps (about) its size.
         int black = 0;
@@ -321,7 +321,7 @@ public sealed class RasterImageGeometryTests
         double top = DarkColumn(skewed, 0);
         double bottom = DarkColumn(skewed, skewed.Height - 1);
         Assert.InRange(bottom - top, (39 * Math.Tan(Math.PI / 6)) - 1.5, (39 * Math.Tan(Math.PI / 6)) + 1.5);
-        AssertMono1PaddingIsZero(skewed);
+        RasterImageLayoutTests.AssertMono1PaddingIsZero(skewed);
     }
 
     [Fact]
@@ -358,8 +358,12 @@ public sealed class RasterImageGeometryTests
         (double qx, double qy) = AffineTransform.CreateRotation(90, 10, 20).TransformPoint(15, 20);
         Assert.Equal((10.0, 25.0), (qx, qy));
 
-        Assert.Equal((1.0, 1.0), AffineTransform.CreateSkew(45, 0).TransformPoint(0, 1).Round());
-        Assert.Equal((1.0, 1.0), AffineTransform.CreateSkew(0, 45).TransformPoint(1, 0).Round());
+        (double sx1, double sy1) = AffineTransform.CreateSkew(45, 0).TransformPoint(0, 1);
+        Assert.Equal(1.0, sx1, 12);
+        Assert.Equal(1.0, sy1, 12);
+        (double sx2, double sy2) = AffineTransform.CreateSkew(0, 45).TransformPoint(1, 0);
+        Assert.Equal(1.0, sx2, 12);
+        Assert.Equal(1.0, sy2, 12);
 
         // Then applies left to right.
         Assert.Equal((2.0, 4.0), AffineTransform.CreateTranslation(1, 2).Then(AffineTransform.CreateScale(2)).TransformPoint(0, 0));
@@ -438,7 +442,7 @@ public sealed class RasterImageGeometryTests
             }
         }
 
-        AssertMono1PaddingIsZero(shifted);
+        RasterImageLayoutTests.AssertMono1PaddingIsZero(shifted);
     }
 
     [Theory]
@@ -668,7 +672,7 @@ public sealed class RasterImageGeometryTests
         Assert.Equal(format, straight.Format);
         Assert.True(straight.Width > skewed.Width && straight.Height > skewed.Height);
         Assert.InRange(straight.DetectSkewAngle(), -0.5, 0.5);
-        AssertMono1PaddingIsZero(straight);
+        RasterImageLayoutTests.AssertMono1PaddingIsZero(straight);
     }
 
     [Fact]
@@ -730,7 +734,7 @@ public sealed class RasterImageGeometryTests
         Assert.Equal(page.GetExifProfileBytes(), straight.GetExifProfileBytes());
         Assert.Equal(page.GetXmpProfileBytes(), straight.GetXmpProfileBytes());
         Assert.Equal(page.Rotate(0.4, ResizeFilter.Bilinear).Width, nearlyStraight.Width);
-        AssertMono1PaddingIsZero(straight);
+        RasterImageLayoutTests.AssertMono1PaddingIsZero(straight);
     }
 
     [Fact]
@@ -792,7 +796,7 @@ public sealed class RasterImageGeometryTests
         RasterImageRotationTests.AssertSameImage(image.Crop(6, 4, 12, 8), cropped);
         Assert.Equal(image.GetExifProfileBytes(), cropped.GetExifProfileBytes());
         Assert.Equal(Icc, cropped.GetIccProfileBytes());
-        AssertMono1PaddingIsZero(cropped);
+        RasterImageLayoutTests.AssertMono1PaddingIsZero(cropped);
     }
 
     [Theory]
@@ -807,7 +811,7 @@ public sealed class RasterImageGeometryTests
 
             RasterImageRotationTests.AssertSameImage(image, cropped);
             Assert.NotSame(image, cropped);
-            AssertMono1PaddingIsZero(cropped);
+            RasterImageLayoutTests.AssertMono1PaddingIsZero(cropped);
         }
     }
 
@@ -995,7 +999,7 @@ public sealed class RasterImageGeometryTests
 
         RasterImage copy = source.Transform(ProjectiveTransform.Identity, 13, 5);
 
-        AssertMono1PaddingIsZero(copy);
+        RasterImageLayoutTests.AssertMono1PaddingIsZero(copy);
         Assert.Equal(source.Width, copy.Width);
         for (int y = 0; y < 5; y++)
         {
@@ -1123,7 +1127,7 @@ public sealed class RasterImageGeometryTests
         {
             RasterImage rotated = source.Rotate(huge, ResizeFilter.Bilinear);
             Assert.True(rotated.Width >= 1 && rotated.Height >= 1);
-            AssertMono1PaddingIsZero(rotated);
+            RasterImageLayoutTests.AssertMono1PaddingIsZero(rotated);
         }
 
         RasterImage turned = source.Rotate(270.0, ResizeFilter.NearestNeighbor, expandCanvas: false);
@@ -1131,7 +1135,7 @@ public sealed class RasterImageGeometryTests
         Assert.Equal(XmpWithoutOrientation, turned.GetXmpProfileBytes());
         Assert.Equal(ExifOrientation.TopLeft, turned.Orientation);
         RasterImageRotationTests.AssertSameImage(turned, source.Rotate(-90.0, ResizeFilter.NearestNeighbor, expandCanvas: false));
-        AssertMono1PaddingIsZero(turned);
+        RasterImageLayoutTests.AssertMono1PaddingIsZero(turned);
     }
 
     [Fact]
@@ -1145,8 +1149,6 @@ public sealed class RasterImageGeometryTests
         Assert.Equal(XmpWithoutOrientation, straight.GetXmpProfileBytes());
         Assert.Equal(ExifOrientation.TopLeft, straight.Orientation);
     }
-
-    // ---------------------------------------------------------------- Regressions: Section 3 re-review
 
     [Theory]
     [InlineData(double.Epsilon)]
@@ -1232,7 +1234,7 @@ public sealed class RasterImageGeometryTests
         RasterImage copy = source.Transform(tiny, 9, 7);
 
         RasterImageRotationTests.AssertSameImage(source, copy);
-        AssertMono1PaddingIsZero(copy);
+        RasterImageLayoutTests.AssertMono1PaddingIsZero(copy);
     }
 
     // ---------------------------------------------------------------- helpers
@@ -1330,11 +1332,4 @@ public sealed class RasterImageGeometryTests
         Assert.True(count > 0, $"no dark pixel in row {y}");
         return sum / count;
     }
-
-    private static void AssertMono1PaddingIsZero(RasterImage image) => RasterImageLayoutTests.AssertMono1PaddingIsZero(image);
-}
-
-internal static class PointExtensions
-{
-    public static (double X, double Y) Round(this (double X, double Y) point) => (Math.Round(point.X, 12), Math.Round(point.Y, 12));
 }

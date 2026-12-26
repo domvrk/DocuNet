@@ -352,7 +352,7 @@ public sealed class IccProfile
             uint signature = BinaryPrimitives.ReadUInt32BigEndian(entry);
             int offset = (int)BinaryPrimitives.ReadUInt32BigEndian(entry[4..]);
             int size = (int)BinaryPrimitives.ReadUInt32BigEndian(entry[8..]);
-            tags.TryAdd(signature, (offset, size)); // the first entry of a duplicated signature wins
+            tags.TryAdd(signature, (offset, size));
         }
 
         return tags;

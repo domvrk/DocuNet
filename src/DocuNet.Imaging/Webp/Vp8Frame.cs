@@ -83,11 +83,11 @@ internal sealed class Vp8Frame
         uint l = Load(curUv);
 
         uint uv0 = ((3 * tl) + l + 0x00020002u) >> 2;
-        Store(Y[topY], uv0, output, topOut, bpp);
+        Store(Y[topY], uv0, output, topOut);
         if (bottomRow >= 0)
         {
             uv0 = ((3 * l) + tl + 0x00020002u) >> 2;
-            Store(Y[bottomY], uv0, output, bottomOut, bpp);
+            Store(Y[bottomY], uv0, output, bottomOut);
         }
 
         for (int x = 1; x <= lastPair; x++)
@@ -99,14 +99,14 @@ internal sealed class Vp8Frame
             uint diag03 = (avg + (2 * (tl + uv))) >> 3;
             uint a = (diag12 + tl) >> 1;
             uint b = (diag03 + t) >> 1;
-            Store(Y[topY + (2 * x) - 1], a, output, topOut + (((2 * x) - 1) * bpp), bpp);
-            Store(Y[topY + (2 * x)], b, output, topOut + (2 * x * bpp), bpp);
+            Store(Y[topY + (2 * x) - 1], a, output, topOut + (((2 * x) - 1) * bpp));
+            Store(Y[topY + (2 * x)], b, output, topOut + (2 * x * bpp));
             if (bottomRow >= 0)
             {
                 a = (diag03 + l) >> 1;
                 b = (diag12 + uv) >> 1;
-                Store(Y[bottomY + (2 * x) - 1], a, output, bottomOut + (((2 * x) - 1) * bpp), bpp);
-                Store(Y[bottomY + (2 * x)], b, output, bottomOut + (2 * x * bpp), bpp);
+                Store(Y[bottomY + (2 * x) - 1], a, output, bottomOut + (((2 * x) - 1) * bpp));
+                Store(Y[bottomY + (2 * x)], b, output, bottomOut + (2 * x * bpp));
             }
 
             tl = t;
@@ -116,11 +116,11 @@ internal sealed class Vp8Frame
         if ((len & 1) == 0)
         {
             uv0 = ((3 * tl) + l + 0x00020002u) >> 2;
-            Store(Y[topY + len - 1], uv0, output, topOut + ((len - 1) * bpp), bpp);
+            Store(Y[topY + len - 1], uv0, output, topOut + ((len - 1) * bpp));
             if (bottomRow >= 0)
             {
                 uv0 = ((3 * l) + tl + 0x00020002u) >> 2;
-                Store(Y[bottomY + len - 1], uv0, output, bottomOut + ((len - 1) * bpp), bpp);
+                Store(Y[bottomY + len - 1], uv0, output, bottomOut + ((len - 1) * bpp));
             }
         }
     }
@@ -128,7 +128,7 @@ internal sealed class Vp8Frame
     /// <summary>Packs the U and V samples at <paramref name="index"/> as U | V &lt;&lt; 16, to interpolate both at once.</summary>
     private uint Load(int index) => U[index] | ((uint)V[index] << 16);
 
-    private static void Store(int y, uint uv, byte[] output, int at, int bpp)
+    private static void Store(int y, uint uv, byte[] output, int at)
     {
         int u = (int)(uv & 0xFF);
         int v = (int)((uv >> 16) & 0xFF);
@@ -136,10 +136,6 @@ internal sealed class Vp8Frame
         output[at] = Clip8(luma + MultHi(v, 26149) - 14234);
         output[at + 1] = Clip8(luma - MultHi(u, 6419) - MultHi(v, 13320) + 8708);
         output[at + 2] = Clip8(luma + MultHi(u, 33050) - 17685);
-        if (bpp == 4)
-        {
-            output[at + 3] = 255;
-        }
     }
 
     private static int MultHi(int value, int coefficient) => (value * coefficient) >> 8;

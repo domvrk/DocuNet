@@ -33,7 +33,9 @@ public sealed class CodecRegistryPagesAndRotationTests
         RasterImage source = WithProfile(Pattern(37, 21, format, 300, 150));
         byte[] tiff = Encode(new TiffCodec(), source);
 
-        byte[] png = Convert(tiff, DocumentFormat.Png);
+        using var syncOutput = new MemoryStream();
+        _registry.Convert(new MemoryStream(tiff, writable: false), syncOutput, DocumentFormat.Png);
+        byte[] png = syncOutput.ToArray();
         using var asyncOutput = new MemoryStream();
         await _registry.ConvertAsync(new MemoryStream(tiff, writable: false), asyncOutput, DocumentFormat.Png);
 
@@ -315,13 +317,6 @@ public sealed class CodecRegistryPagesAndRotationTests
             AssertSameImage(expected[i], decoded);
             Assert.Equal(expected[i].IccProfile.ToArray(), decoded.IccProfile.ToArray());
         }
-    }
-
-    private byte[] Convert(byte[] input, DocumentFormat target)
-    {
-        using var output = new MemoryStream();
-        _registry.Convert(new MemoryStream(input, writable: false), output, target);
-        return output.ToArray();
     }
 
     private byte[] Rotate(byte[] input, RotationAngle angle)

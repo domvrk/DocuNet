@@ -147,7 +147,7 @@ public sealed class IccProfileTests
         BinaryPrimitives.WriteUInt32BigEndian(curve.AsSpan(8), 1_000_000); // the table runs past the tag
         IccProfile profile = IccProfile.Parse(RgbWithCurve(curve));
         Assert.False(profile.IsMatrixTrcRgb);
-        Assert.False(IccColorConverter.TryConvertToSrgb(WithProfile(Pattern(4, 4, PixelFormat.Rgb24), RgbWithCurve(curve)), out _));
+        Assert.False(IccColorConverter.TryConvertToSrgb(Pattern(4, 4, PixelFormat.Rgb24).WithIccProfile(RgbWithCurve(curve)), out _));
     }
 
     // ---- Conversion accuracy ----------------------------------------------------------------------------------------
@@ -156,7 +156,7 @@ public sealed class IccProfileTests
     public void Srgb_Profile_Converts_As_Near_Identity_Within_One_Lsb()
     {
         RasterImage source = ColorGrid(PixelFormat.Rgb24, step: 15);
-        RasterImage converted = IccColorConverter.ConvertToSrgb(WithProfile(source, Srgb()));
+        RasterImage converted = IccColorConverter.ConvertToSrgb(source.WithIccProfile(Srgb()));
 
         Assert.False(converted.HasIccProfile);
         AssertWithin(source, converted, tolerance: 1);
@@ -166,7 +166,7 @@ public sealed class IccProfileTests
     public void Display_P3_Profile_Matches_Reference_And_Shifts_Saturated_Colors()
     {
         RasterImage source = ColorGrid(PixelFormat.Rgb24, step: 17);
-        RasterImage converted = IccColorConverter.ConvertToSrgb(WithProfile(source, DisplayP3()));
+        RasterImage converted = IccColorConverter.ConvertToSrgb(source.WithIccProfile(DisplayP3()));
 
         int maxShift = 0;
         for (int y = 0; y < source.Height; y++)
@@ -190,7 +190,7 @@ public sealed class IccProfileTests
         AssertNear((255, 255, 255), Convert1(DisplayP3(), 255, 255, 255), 1, "white");
 
         // Deterministic: converting twice gives identical bytes.
-        RasterImage again = IccColorConverter.ConvertToSrgb(WithProfile(source, DisplayP3()));
+        RasterImage again = IccColorConverter.ConvertToSrgb(source.WithIccProfile(DisplayP3()));
         Assert.True(converted.ReadOnlyData.SequenceEqual(again.ReadOnlyData));
     }
 
@@ -198,7 +198,7 @@ public sealed class IccProfileTests
     public void Rgba32_Conversion_Preserves_Alpha_Exactly()
     {
         RasterImage source = Pattern(37, 23, PixelFormat.Rgba32);
-        RasterImage converted = IccColorConverter.ConvertToSrgb(WithProfile(source, DisplayP3()));
+        RasterImage converted = IccColorConverter.ConvertToSrgb(source.WithIccProfile(DisplayP3()));
 
         Assert.Equal(PixelFormat.Rgba32, converted.Format);
         for (int y = 0; y < source.Height; y++)
@@ -214,7 +214,7 @@ public sealed class IccProfileTests
     public void Gray_Gamma_2_8_Profile_Matches_Reference()
     {
         RasterImage source = GrayRamp();
-        RasterImage converted = IccColorConverter.ConvertToSrgb(WithProfile(source, GrayGamma(2.8)));
+        RasterImage converted = IccColorConverter.ConvertToSrgb(source.WithIccProfile(GrayGamma(2.8)));
 
         Assert.Equal(PixelFormat.Gray8, converted.Format);
         Assert.False(converted.HasIccProfile);
@@ -242,7 +242,7 @@ public sealed class IccProfileTests
     [MemberData(nameof(ParametricCurves))]
     public void Parametric_Curve_Types_0_To_4_Match_Their_Definitions(int function, double[] parameters)
     {
-        RasterImage converted = IccColorConverter.ConvertToSrgb(WithProfile(GrayRamp(), Gray(Para(function, parameters))));
+        RasterImage converted = IccColorConverter.ConvertToSrgb(GrayRamp().WithIccProfile(Gray(Para(function, parameters))));
         for (int v = 0; v < 256; v++)
         {
             byte expected = ReferenceGray(x => ParametricReference(function, parameters, x), (byte)v);
@@ -255,7 +255,7 @@ public sealed class IccProfileTests
     {
         double[] points = [0, 0.1, 0.3, 0.6, 1.0];
         ushort[] table = Array.ConvertAll(points, p => (ushort)Math.Round(p * 65535));
-        RasterImage converted = IccColorConverter.ConvertToSrgb(WithProfile(GrayRamp(), Gray(Curv(table))));
+        RasterImage converted = IccColorConverter.ConvertToSrgb(GrayRamp().WithIccProfile(Gray(Curv(table))));
 
         for (int v = 0; v < 256; v++)
         {
@@ -271,11 +271,11 @@ public sealed class IccProfileTests
     public void Curv_Identity_And_Lab_Pcs_Gray_Profiles_Convert()
     {
         // Identity curve: the gray value is linear light, so sRGB encoding brightens it.
-        RasterImage linear = IccColorConverter.ConvertToSrgb(WithProfile(GrayRamp(), Gray(CurvIdentity())));
+        RasterImage linear = IccColorConverter.ConvertToSrgb(GrayRamp().WithIccProfile(Gray(CurvIdentity())));
         Assert.Equal(ToByte(SrgbEncode(64 / 255.0)), linear.GetReadOnlyRowSpan(0)[64]);
 
         // Lab PCS: the curve gives L*/100; identity means L* = 100 * value.
-        RasterImage lab = IccColorConverter.ConvertToSrgb(WithProfile(GrayRamp(), Gray(CurvIdentity(), pcs: "Lab ")));
+        RasterImage lab = IccColorConverter.ConvertToSrgb(GrayRamp().WithIccProfile(Gray(CurvIdentity(), pcs: "Lab ")));
         double l = 50.0;
         double fy = (l + 16) / 116;
         Assert.InRange(lab.GetReadOnlyRowSpan(0)[(int)Math.Round(l / 100 * 255)], ToByte(SrgbEncode(fy * fy * fy)) - 1, ToByte(SrgbEncode(fy * fy * fy)) + 2);
@@ -289,7 +289,7 @@ public sealed class IccProfileTests
         Assert.False(IccColorConverter.TryConvertToSrgb(plain, out RasterImage same));
         Assert.Same(plain, same);
 
-        RasterImage clut = WithProfile(plain, ClutOnlyRgb());
+        RasterImage clut = plain.WithIccProfile(ClutOnlyRgb());
         Assert.False(IccColorConverter.TryConvertToSrgb(clut, out RasterImage unchanged));
         Assert.Same(clut, unchanged);
         Assert.True(unchanged.HasIccProfile);
@@ -325,7 +325,7 @@ public sealed class IccProfileTests
     public void Codecs_Round_Trip_A_Matching_Profile(string codecName, PixelFormat format)
     {
         byte[] profile = format is PixelFormat.Gray8 or PixelFormat.Mono1 ? GrayGamma(2.2) : DisplayP3();
-        RasterImage source = WithProfile(Pattern(19, 13, format), profile);
+        RasterImage source = Pattern(19, 13, format).WithIccProfile(profile);
 
         RasterImage decoded = RoundTrip(Codec(codecName), source);
 
@@ -350,7 +350,7 @@ public sealed class IccProfileTests
     [Fact]
     public void Png_Writes_Iccp_Before_Image_Data_And_Never_Srgb()
     {
-        byte[] png = Encode(new PngCodec(), WithProfile(Pattern(8, 8, PixelFormat.Rgb24), Srgb()));
+        byte[] png = Encode(new PngCodec(), Pattern(8, 8, PixelFormat.Rgb24).WithIccProfile(Srgb()));
         List<string> chunks = PngChunks(png).Select(c => c.Type).ToList();
         Assert.Contains("iCCP", chunks);
         Assert.DoesNotContain("sRGB", chunks);
@@ -364,7 +364,7 @@ public sealed class IccProfileTests
         byte[] profile = RgbMatrixTrc(P3ToXyzD65, Para(3, SrgbParameters), paddingBytes: 150_000);
         Assert.True(profile.Length > 2 * JpegMaxChunk);
 
-        byte[] jpeg = Encode(new JpegCodec(), WithProfile(Smooth(32, 32, PixelFormat.Rgb24), profile));
+        byte[] jpeg = Encode(new JpegCodec(), Smooth(32, 32, PixelFormat.Rgb24).WithIccProfile(profile));
         List<byte[]> chunks = JpegIccSegments(jpeg);
 
         Assert.Equal(3, chunks.Count);
@@ -386,7 +386,7 @@ public sealed class IccProfileTests
     public void Oversized_Profiles_Are_Ignored_By_Every_Decoder()
     {
         var tight = new ImageDecodeLimits { MaxIccProfileBytes = 500 };
-        RasterImage source = WithProfile(Pattern(8, 8, PixelFormat.Rgb24), Srgb());
+        RasterImage source = Pattern(8, 8, PixelFormat.Rgb24).WithIccProfile(Srgb());
         Assert.True(Srgb().Length > 500);
 
         foreach (string name in new[] { "png", "jpeg", "tiff" })
@@ -665,8 +665,6 @@ public sealed class IccProfileTests
         "jpeg" => new JpegCodec(limits),
         _ => new TiffCodec(limits),
     };
-
-    internal static RasterImage WithProfile(RasterImage image, byte[] profile) => image.WithIccProfile(profile);
 
     internal static RasterImage RoundTrip(IFormatCodec codec, RasterImage image) => DecodeRaster(codec, Encode(codec, image));
 

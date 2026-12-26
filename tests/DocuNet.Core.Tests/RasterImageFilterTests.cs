@@ -64,7 +64,7 @@ public sealed class RasterImageFilterTests
     [MemberData(nameof(Formats))]
     public void Uniform_Images_Are_Unchanged_By_Smoothing_And_Sharpening(PixelFormat format)
     {
-        RasterImage source = FilterTestSupport.Solid(9, 6, format, new RgbaColor(180, 60, 20, 140));
+        RasterImage source = RasterImageLayoutTests.Solid(9, 6, format, new RgbaColor(180, 60, 20, 140));
         RasterImageRotationTests.AssertSameImage(source, source.GaussianBlur(2));
         RasterImageRotationTests.AssertSameImage(source, source.BoxBlur(3));
         RasterImageRotationTests.AssertSameImage(source, source.UnsharpMask(1, 2));
@@ -411,7 +411,7 @@ public sealed class RasterImageFilterTests
             Assert.Equal(new RgbaColor(response, response, response, 200), edges.GetPixel(5, y));
         }
 
-        RasterImage flat = FilterTestSupport.Solid(6, 6, PixelFormat.Gray8, new RgbaColor(77, 77, 77));
+        RasterImage flat = RasterImageLayoutTests.Solid(6, 6, PixelFormat.Gray8, new RgbaColor(77, 77, 77));
         Assert.All(FilterTestSupport.Pixels(flat.EdgeDetection(mode)), p => Assert.Equal(RgbaColor.Black, p));
     }
 
@@ -479,7 +479,7 @@ public sealed class RasterImageFilterTests
     [Fact]
     public void Vignette_Darkens_The_Edges_And_Keeps_The_Center()
     {
-        RasterImage white = FilterTestSupport.Solid(41, 31, PixelFormat.Rgb24, RgbaColor.White);
+        RasterImage white = RasterImageLayoutTests.Solid(41, 31, PixelFormat.Rgb24, RgbaColor.White);
         RasterImage vignetted = white.Vignette();
 
         Assert.Equal(RgbaColor.White, vignetted.GetPixel(20, 15));
@@ -488,7 +488,7 @@ public sealed class RasterImageFilterTests
         Assert.True(vignetted.GetPixel(10, 15).R < 255 && vignetted.GetPixel(10, 15).R > 0);
         Assert.Equal(vignetted.GetPixel(10, 15), vignetted.GetPixel(30, 15)); // symmetric
 
-        RasterImage tinted = FilterTestSupport.Solid(9, 9, PixelFormat.Rgb24, RgbaColor.Black).Vignette(new RgbaColor(255, 0, 0), 0.25, 0.25);
+        RasterImage tinted = RasterImageLayoutTests.Solid(9, 9, PixelFormat.Rgb24, RgbaColor.Black).Vignette(new RgbaColor(255, 0, 0), 0.25, 0.25);
         Assert.Equal(new RgbaColor(255, 0, 0), tinted.GetPixel(0, 4));
         Assert.Equal(RgbaColor.Black, tinted.GetPixel(4, 4));
 
@@ -500,7 +500,7 @@ public sealed class RasterImageFilterTests
     [Fact]
     public void Vignette_Composites_Over_Transparency_And_Handles_Every_Format()
     {
-        RasterImage clear = FilterTestSupport.Solid(9, 9, PixelFormat.Rgba32, RgbaColor.Transparent);
+        RasterImage clear = RasterImageLayoutTests.Solid(9, 9, PixelFormat.Rgba32, RgbaColor.Transparent);
         RasterImage result = clear.Vignette(new RgbaColor(0, 0, 255, 255));
         Assert.Equal(new RgbaColor(0, 0, 255, 255), result.GetPixel(0, 0));
         Assert.Equal(RgbaColor.Transparent, result.GetPixel(4, 4));
@@ -508,10 +508,10 @@ public sealed class RasterImageFilterTests
         RasterImage halfClear = clear.Vignette(new RgbaColor(0, 0, 255, 0)); // an invisible vignette changes nothing
         Assert.All(FilterTestSupport.Pixels(halfClear), p => Assert.Equal(RgbaColor.Transparent, p));
 
-        RasterImage gray = FilterTestSupport.Solid(9, 9, PixelFormat.Gray8, RgbaColor.White).Vignette(new RgbaColor(0, 255, 0));
+        RasterImage gray = RasterImageLayoutTests.Solid(9, 9, PixelFormat.Gray8, RgbaColor.White).Vignette(new RgbaColor(0, 255, 0));
         Assert.Equal(new RgbaColor(149, 149, 149), gray.GetPixel(0, 0)); // the color reduced with ToGray8
 
-        RasterImage mono = FilterTestSupport.Solid(9, 9, PixelFormat.Mono1, RgbaColor.White).Vignette();
+        RasterImage mono = RasterImageLayoutTests.Solid(9, 9, PixelFormat.Mono1, RgbaColor.White).Vignette();
         Assert.Equal(RgbaColor.Black, mono.GetPixel(0, 0));
         Assert.Equal(RgbaColor.White, mono.GetPixel(4, 4));
     }

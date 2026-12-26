@@ -397,8 +397,6 @@ public sealed class RasterImageLayoutTests
         Assert.Equal(source.GetXmpProfileBytes(), result.GetXmpProfileBytes());
     }
 
-    // ---------------------------------------------------------------- Regressions
-
     [Theory]
     [InlineData(ResizeMode.Stretch)]
     [InlineData(ResizeMode.Max)]

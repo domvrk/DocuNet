@@ -635,7 +635,7 @@ public static class PdfImageExtractor
                 $"PDF: image /{image.Name} stream of {image.Stream.RawData.Length} bytes exceeds the {limits.MaxInputBytes} byte limit");
         }
 
-        CheckBuffer(CcittGroup4.ScratchBytes(image.Width), limits, image.Name, "CCITT change-position buffers");
+        CheckBuffer(CcittCoding.ScratchBytes(image.Width), limits, image.Name, "CCITT change-position buffers");
         PdfDecodedStream encoded = DecodeStreamData(image, Math.Min(limits.MaxInputBytes, limits.MaxPixelBufferBytes), warnings.CancellationToken);
         if (encoded.RemainingFilters.Count != 1)
         {

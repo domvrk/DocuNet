@@ -13,7 +13,6 @@ internal static class ImageIO
     /// The byte budget for an input read whole into one array: <see cref="ImageDecodeLimits.MaxInputBytes"/>, capped at
     /// <see cref="Array.MaxLength"/>.
     /// </summary>
-    /// <exception cref="ArgumentOutOfRangeException">The limit is negative.</exception>
     internal static long BufferedInputBudget(ImageDecodeLimits limits)
     {
         ArgumentNullException.ThrowIfNull(limits);
