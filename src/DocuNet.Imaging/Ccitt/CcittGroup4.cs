@@ -66,7 +66,7 @@ public static class CcittGroup4
         ReadOnlySpan<byte> input, Span<byte> output, int width, int rows, CcittGroup4Options? options, CcittCoding.LineBuffers? scratch,
         CancellationToken cancellationToken = default)
     {
-        int rowBytes = CcittCoding.CheckDecodeArguments(output.Length, width, rows, nameof(output));
+        int rowBytes = CcittCoding.CheckBufferArguments(output.Length, width, rows, nameof(output));
         options ??= CcittGroup4Options.Default;
         if (rows == 0)
         {
@@ -129,16 +129,7 @@ public static class CcittGroup4
     public static RasterImage DecodeImage(
         ReadOnlySpan<byte> input, int width, int height, CcittGroup4Options? options = null, ImageDecodeLimits? limits = null)
     {
-        limits ??= ImageDecodeLimits.Default;
-        if (input.Length > limits.MaxInputBytes)
-        {
-            throw ImageCodecException.LimitExceeded($"{Fmt}: the {input.Length} byte stream exceeds the {limits.MaxInputBytes} byte input limit");
-        }
-
-        ImageIO.CheckDimensions(width, height, limits, Fmt);
-        int pixelBytes = ImageIO.CheckPixelBuffer(width, height, PixelFormat.Mono1, limits, Fmt);
-        ImageIO.CheckBuffer(CcittCoding.ScratchBytes(width), limits, Fmt, "change-position buffers");
-        byte[] pixels = new byte[pixelBytes];
+        byte[] pixels = CcittCoding.AllocateDecodeImageBuffer(input.Length, width, height, limits, Fmt);
         Decode(input, pixels, width, height, (options ?? CcittGroup4Options.Default) with { BlackIs1 = false });
         return new RasterImage(width, height, PixelFormat.Mono1, pixels);
     }
@@ -165,7 +156,7 @@ public static class CcittGroup4
     /// <summary><see cref="Encode(ReadOnlySpan{byte}, int, int, CcittGroup4Options?)"/>, checking for cancellation before every row.</summary>
     internal static byte[] EncodeRows(ReadOnlySpan<byte> input, int width, int rows, CcittGroup4Options? options, CancellationToken cancellationToken)
     {
-        int stride = CcittCoding.CheckEncodeArguments(input.Length, width, rows, nameof(input));
+        int stride = CcittCoding.CheckBufferArguments(input.Length, width, rows, nameof(input));
         options ??= CcittGroup4Options.Default;
         var writer = new CcittCoding.BitWriter((int)Math.Clamp((long)stride * rows / 8, 64, 1 << 20));
         var lines = new CcittCoding.LineBuffers();

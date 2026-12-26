@@ -1,4 +1,5 @@
 using System.Runtime.Intrinsics;
+using DocuNet.Imaging.Internal;
 using DocuNet.Pdf.Objects;
 
 namespace DocuNet.Pdf.Filters;
@@ -205,29 +206,14 @@ internal static class PdfPredictor
         for (int rowStart = 0; rowStart < output.Length; rowStart += rowLength)
         {
             Span<byte> row = output.AsSpan(rowStart, Math.Min(rowLength, output.Length - rowStart));
-            switch (bitsPerComponent)
+            if (bitsPerComponent is 8 or 16)
             {
-                case 8:
-                    for (int i = colors; i < row.Length; i++)
-                    {
-                        row[i] += row[i - colors];
-                    }
-
-                    break;
-
-                case 16:
-                    for (int i = colors * 2; i + 1 < row.Length; i += 2)
-                    {
-                        int sum = ((row[i] << 8) | row[i + 1]) + ((row[i - colors * 2] << 8) | row[i - colors * 2 + 1]);
-                        row[i] = (byte)(sum >> 8);
-                        row[i + 1] = (byte)sum;
-                    }
-
-                    break;
-
-                default: // 1, 2 or 4 (validated by GetRowLength)
-                    DecodeTiffSubByteRow(row, colors, bitsPerComponent, columns);
-                    break;
+                ImageIO.UndoHorizontalDifferencing(row, colors, bitsPerComponent);
+            }
+            else
+            {
+                // 1, 2 or 4 (validated by GetRowLength)
+                DecodeTiffSubByteRow(row, colors, bitsPerComponent, columns);
             }
         }
 

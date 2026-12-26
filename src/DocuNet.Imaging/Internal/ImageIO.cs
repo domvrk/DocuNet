@@ -367,6 +367,55 @@ internal static class ImageIO
         return output.ToArray();
     }
 
+    /// <summary>Reverses TIFF Predictor 2 (horizontal differencing) in place on one 8-bit or 16-bit big-endian row.</summary>
+    public static void UndoHorizontalDifferencing(Span<byte> row, int samplesPerPixel, int bitsPerSample)
+    {
+        if (bitsPerSample == 8)
+        {
+            for (int i = samplesPerPixel; i < row.Length; i++)
+            {
+                row[i] += row[i - samplesPerPixel];
+            }
+        }
+        else
+        {
+            int byteStride = samplesPerPixel * 2;
+            for (int i = byteStride; i + 1 < row.Length; i += 2)
+            {
+                int value = BinaryPrimitives.ReadUInt16BigEndian(row[i..]) + BinaryPrimitives.ReadUInt16BigEndian(row[(i - byteStride)..]);
+                BinaryPrimitives.WriteUInt16BigEndian(row[i..], (ushort)value);
+            }
+        }
+    }
+
+    /// <summary>Validates that <see cref="DecodeOptions.StartPage"/> and <see cref="DecodeOptions.PageCount"/> are not negative.</summary>
+    /// <exception cref="ArgumentOutOfRangeException">Either value is negative.</exception>
+    public static void ValidatePageRange(DecodeOptions? options)
+    {
+        if (options is not null && (options.StartPage < 0 || options.PageCount < 0))
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "StartPage and PageCount must not be negative.");
+        }
+    }
+
+    /// <summary>
+    /// Validates the page range of <paramref name="options"/> against a multi-page document with <paramref name="totalPages"/>
+    /// pages and returns the starting index and clamped page count.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">The range is negative or starts after the last page.</exception>
+    public static (int Start, int Count) ResolvePageRange(DecodeOptions options, int totalPages)
+    {
+        ValidatePageRange(options);
+        int start = options.StartPage ?? 0;
+        if (start >= totalPages)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), $"StartPage {start} is beyond the last page ({totalPages} pages).");
+        }
+
+        int count = Math.Min(options.PageCount ?? int.MaxValue, totalPages - start);
+        return (start, count);
+    }
+
     /// <summary>
     /// Validates the page range of <paramref name="options"/> for a single-image format (PNG, JPEG, BMP), the same way
     /// the multi-page TIFF and PDF codecs do: <c>StartPage</c> and <c>PageCount</c> must not be negative, and the only
@@ -384,12 +433,8 @@ internal static class ImageIO
             return true;
         }
 
+        ValidatePageRange(options);
         int start = options.StartPage ?? 0;
-        if (start < 0 || options.PageCount < 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(options), "StartPage and PageCount must not be negative.");
-        }
-
         if (start >= 1)
         {
             throw new ArgumentOutOfRangeException(nameof(options), $"StartPage {start} is beyond the last page (1 page).");

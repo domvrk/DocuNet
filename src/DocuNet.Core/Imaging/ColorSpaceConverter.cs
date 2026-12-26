@@ -48,7 +48,7 @@ public static class ColorSpaceConverter
     private static readonly CieXyzColor LabWhite = new(M11 + M12 + M13, M21 + M22 + M23, M31 + M32 + M33);
 
     /// <summary>The exact inverse of the XYZ matrix (row-major), so that RGB → XYZ → RGB round trips to rounding error.</summary>
-    private static readonly double[] InverseMatrix = Invert3x3(M11, M12, M13, M21, M22, M23, M31, M32, M33);
+    private static readonly double[] InverseMatrix = Invert3x3([M11, M12, M13, M21, M22, M23, M31, M32, M33])!;
 
     // ------------------------------------------------------------------ sRGB transfer function
 
@@ -582,17 +582,23 @@ public static class ColorSpaceConverter
 
     private static double LabF(double t) => t > Epsilon ? Math.Cbrt(t) : ((Kappa * t) + 16) / 116.0;
 
-    private static double[] Invert3x3(double a, double b, double c, double d, double e, double f, double g, double h, double i)
+    /// <summary>The exact inverse of a row-major 3×3 matrix, or null when the matrix is singular.</summary>
+    internal static double[]? Invert3x3(ReadOnlySpan<double> m)
     {
-        double co11 = (e * i) - (f * h);
-        double co12 = (f * g) - (d * i);
-        double co13 = (d * h) - (e * g);
-        double det = (a * co11) + (b * co12) + (c * co13);
+        double c00 = (m[4] * m[8]) - (m[5] * m[7]);
+        double c01 = (m[5] * m[6]) - (m[3] * m[8]);
+        double c02 = (m[3] * m[7]) - (m[4] * m[6]);
+        double det = (m[0] * c00) + (m[1] * c01) + (m[2] * c02);
+        if (Math.Abs(det) < 1e-12 || !double.IsFinite(det))
+        {
+            return null;
+        }
+
         return
         [
-            co11 / det, ((c * h) - (b * i)) / det, ((b * f) - (c * e)) / det,
-            co12 / det, ((a * i) - (c * g)) / det, ((c * d) - (a * f)) / det,
-            co13 / det, ((b * g) - (a * h)) / det, ((a * e) - (b * d)) / det,
+            c00 / det, ((m[2] * m[7]) - (m[1] * m[8])) / det, ((m[1] * m[5]) - (m[2] * m[4])) / det,
+            c01 / det, ((m[0] * m[8]) - (m[2] * m[6])) / det, ((m[2] * m[3]) - (m[0] * m[5])) / det,
+            c02 / det, ((m[1] * m[6]) - (m[0] * m[7])) / det, ((m[0] * m[4]) - (m[1] * m[3])) / det,
         ];
     }
 }

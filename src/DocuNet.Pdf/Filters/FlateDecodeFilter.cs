@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Runtime.InteropServices;
+using DocuNet.Imaging.Internal;
 using DocuNet.Pdf.Objects;
 
 namespace DocuNet.Pdf.Filters;
@@ -158,16 +159,7 @@ public sealed class FlateDecodeFilter : IPdfStreamFilter
         truncated = false;
 
         // Minimum valid zlib stream is 2-byte header + 4-byte Adler-32 trailer (+ at least 2 bytes deflate).
-        const uint ModAdler = 65521;
-        uint s1 = 1;
-        uint s2 = 0;
-        foreach (byte b in decoded)
-        {
-            s1 = (s1 + b) % ModAdler;
-            s2 = (s2 + s1) % ModAdler;
-        }
-
-        uint actual = (s2 << 16) | s1;
+        uint actual = ImageIO.Adler32(decoded);
 
         // The exact last four bytes first: a valid checksum may itself end in a byte that looks like whitespace.
         if (TrailerMatches(zlibInput, actual))

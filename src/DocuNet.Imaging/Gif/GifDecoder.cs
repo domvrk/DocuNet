@@ -34,21 +34,12 @@ internal static class GifDecoder
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
     public static Document Decode(byte[] data, DecodeOptions options, ImageDecodeLimits limits, CancellationToken cancellationToken)
     {
-        int start = options.StartPage ?? 0;
-        if (start < 0 || options.PageCount < 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(options), "StartPage and PageCount must not be negative.");
-        }
+        ImageIO.ValidatePageRange(options);
 
         using var input = new MemoryStream(data, writable: false);
         var reader = HeaderReader.ForSync(input, limits, GifFile.Fmt, cancellationToken);
         GifFile file = HeaderReader.Run(GifFile.ReadAsync(reader, limits, keepFrames: true));
-        if (start >= file.FrameCount)
-        {
-            throw new ArgumentOutOfRangeException(nameof(options), $"StartPage {start} is beyond the last page ({file.FrameCount} pages).");
-        }
-
-        int count = Math.Min(options.PageCount ?? int.MaxValue, file.FrameCount - start);
+        (int start, int count) = ImageIO.ResolvePageRange(options, file.FrameCount);
         AnimationMetadata? animation = file.RepeatCount is { } repeatCount ? new AnimationMetadata { RepeatCount = repeatCount } : null;
         List<DocumentPage> pages = count == 0 ? [] : DecodePages(data, file, start, count, limits, cancellationToken);
         return new Document(pages, DocumentFormat.Gif, backingResource: null, animation);

@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Numerics;
 using DocuNet.Core.Imaging;
+using DocuNet.Imaging.Internal;
 
 namespace DocuNet.Imaging.Ccitt;
 
@@ -506,32 +507,33 @@ internal static class CcittCoding
     // Shared helpers
     // ---------------------------------------------------------------------------------------------------------
 
-    /// <summary>Checks the arguments of a decode call; returns the row stride.</summary>
-    public static int CheckDecodeArguments(int outputLength, int width, int rows, string paramName)
+    /// <summary>Checks the buffer arguments of an encode or decode call; returns the row stride.</summary>
+    public static int CheckBufferArguments(int bufferLength, int width, int rows, string paramName)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
         ArgumentOutOfRangeException.ThrowIfNegative(rows);
         long stride = ((long)width + 7) / 8;
-        if (stride * rows > outputLength)
+        if (stride * rows > bufferLength)
         {
-            throw new ArgumentException($"The output holds {outputLength} bytes but {rows} rows need {stride * rows}.", paramName);
+            throw new ArgumentException($"The {paramName} holds {bufferLength} bytes but {rows} rows need {stride * rows}.", paramName);
         }
 
         return (int)stride;
     }
 
-    /// <summary>Checks the arguments of an encode call; returns the row stride.</summary>
-    public static int CheckEncodeArguments(int inputLength, int width, int rows, string paramName)
+    /// <summary>Validates decode limits for a <c>Mono1</c> CCITT image and allocates its pixel buffer.</summary>
+    public static byte[] AllocateDecodeImageBuffer(int inputLength, int width, int height, ImageDecodeLimits? limits, string format)
     {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
-        ArgumentOutOfRangeException.ThrowIfNegative(rows);
-        long stride = ((long)width + 7) / 8;
-        if (stride * rows > inputLength)
+        limits ??= ImageDecodeLimits.Default;
+        if (inputLength > limits.MaxInputBytes)
         {
-            throw new ArgumentException($"The input holds {inputLength} bytes but {rows} rows need {stride * rows}.", paramName);
+            throw ImageCodecException.LimitExceeded($"{format}: the {inputLength} byte stream exceeds the {limits.MaxInputBytes} byte input limit");
         }
 
-        return (int)stride;
+        ImageIO.CheckDimensions(width, height, limits, format);
+        int pixelBytes = ImageIO.CheckPixelBuffer(width, height, PixelFormat.Mono1, limits, format);
+        ImageIO.CheckBuffer(ScratchBytes(width), limits, format, "change-position buffers");
+        return new byte[pixelBytes];
     }
 
     /// <summary>Returns a copy of <paramref name="data"/> with the bits of every byte reversed (TIFF FillOrder 2 ↔ 1).</summary>

@@ -10,26 +10,15 @@ internal sealed partial class JpegDecoder
     private int ReadProgressiveScan(Frame frame, ReadOnlySpan<byte> segment, int count, int pos)
     {
         ScanParameters parameters = ScanParameters.Read(segment, count);
-        var scan = new Component[count];
-        for (int i = 0; i < count; i++)
+        Component[] scan = ReadScanComponents(frame, segment, count, (component, current, index, dcId, acId) =>
         {
-            byte id = segment[1 + (i * 2)];
-            byte tables = segment[2 + (i * 2)];
-            Component component = Array.Find(frame.Components, c => c.Id == id)
-                ?? throw new ImageCodecException($"JPEG: scan references unknown component {id}");
-            if (Array.IndexOf(scan, component, 0, i) >= 0)
+            if (Array.IndexOf(current, component, 0, index) >= 0)
             {
-                throw new ImageCodecException($"JPEG: scan lists component {id} more than once");
+                throw new ImageCodecException($"JPEG: scan lists component {component.Id} more than once");
             }
 
-            SelectTables(component, parameters, dcId: tables >> 4, acId: tables & 15);
-            scan[i] = component;
-        }
-
-        if (count > 1 && Frame.BlocksPerMcu(scan) > 10)
-        {
-            throw new ImageCodecException("JPEG: an MCU may hold at most 10 blocks");
-        }
+            SelectTables(component, parameters, dcId, acId);
+        });
 
         foreach (Component component in scan)
         {
@@ -295,19 +284,8 @@ internal sealed partial class JpegDecoder
             c.Coefficients.AsSpan(((blockY * c.BlocksX) + blockX) * 64, 64);
 
         /// <summary>Called before each MCU: expects a restart marker where one is due (and checks for cancellation).</summary>
-        private void HandleRestart(int mcu)
-        {
-            if (mcu % McusPerCancellationCheck == 0)
-            {
-                _cancellationToken.ThrowIfCancellationRequested();
-            }
-
-            if (_restartInterval > 0 && mcu > 0 && mcu % _restartInterval == 0)
-            {
-                _reader.Restart(((mcu / _restartInterval) - 1) % 8);
-                ResetPredictors();
-            }
-        }
+        private void HandleRestart(int mcu) =>
+            HandleScanRestart(ref _reader, _scan, _restartInterval, mcu, _cancellationToken, _endOfBandRun);
 
         private readonly void ResetPredictors()
         {

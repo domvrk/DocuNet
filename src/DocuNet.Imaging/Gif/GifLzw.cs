@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using DocuNet.Imaging.Internal;
 
 namespace DocuNet.Imaging.Gif;
 
@@ -180,26 +181,10 @@ internal static class GifLzw
     }
 
     /// <summary>The decoder's string table: every entry is an earlier entry (its prefix) and a final index.</summary>
-    internal sealed class StringTable
+    internal sealed class StringTable : LzwStringTable
     {
-        public short[] Prefix { get; } = new short[TableSize];
-
-        public byte[] Suffix { get; } = new byte[TableSize];
-
-        public byte[] First { get; } = new byte[TableSize];
-
-        public short[] Length { get; } = new short[TableSize];
-
         /// <summary>Sets up the single-index strings; the other entries are always written before they are used.</summary>
-        public void Reset(int colors)
-        {
-            for (int i = 0; i < colors; i++)
-            {
-                Suffix[i] = (byte)i;
-                First[i] = (byte)i;
-                Length[i] = 1;
-            }
-        }
+        public void Reset(int colors) => Initialize(colors);
     }
 
     /// <summary>The encoder's string table: an open-addressing hash from (prefix code, index) to code.</summary>
