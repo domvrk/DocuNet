@@ -1,7 +1,6 @@
-namespace DocuNet.Core.Imaging;
+using System.Numerics;
 
-/// <summary>Receives one row of anti-aliased coverage: <paramref name="coverage"/>[i] is the coverage of pixel (<paramref name="x0"/> + i, <paramref name="y"/>).</summary>
-internal delegate void CoverageRowCallback(int y, int x0, ReadOnlySpan<float> coverage);
+namespace DocuNet.Core.Imaging;
 
 /// <summary>
 /// A set of closed regions in pixel space (y down, pixel (x, y) spans <c>[x, x + 1) × [y, y + 1)</c>) for one
@@ -262,10 +261,10 @@ internal sealed class RasterPath
     }
 
     /// <summary>
-    /// Rasterizes the path with <paramref name="rule"/> into the target, calling <paramref name="emit"/> for each row that
-    /// has coverage (only within the path's bounds).
+    /// Rasterizes the path with <paramref name="rule"/> into the target and paints the covered pixels with
+    /// <paramref name="painter"/>, each pixel once.
     /// </summary>
-    public void Fill(FillRule rule, CoverageRowCallback emit)
+    public void Fill(FillRule rule, RasterPainter painter)
     {
         if (_count == 0 && _shapeCount == 0)
         {
@@ -312,7 +311,8 @@ internal sealed class RasterPath
 
         int span = right - left;
         float[] cover = new float[span];
-        float[] delta = new float[span + 1];
+        float[] delta = new float[span + 1]; // the last one only takes the ends of spans that reach the right edge
+        ulong[] touched = new ulong[(span >> 6) + 1];
         int[] active = new int[Math.Clamp(_count, 1, 64)];
         int activeCount = 0;
         int[] activeShapes = new int[Math.Clamp(_shapeCount, 1, 64)];
@@ -320,6 +320,7 @@ internal sealed class RasterPath
         double[] crossX = new double[16];
         int[] crossDir = new int[16];
         const float Weight = 1f / SubScanlines;
+        SpanUnion? union = rule == FillRule.NonZero && _count == 0 && _shapeCount > 1 ? new SpanUnion(_shapeCount) : null;
 
         int next = 0;
         int nextShape = 0;
@@ -346,6 +347,7 @@ internal sealed class RasterPath
                         Array.Resize(ref activeShapes, activeShapes.Length * 2);
                     }
 
+                    union?.Add(nextShape);
                     activeShapes[activeShapeCount++] = nextShape++;
                 }
 
@@ -368,18 +370,22 @@ internal sealed class RasterPath
 
                 for (int k = activeShapeCount - 1; k >= 0; k--)
                 {
-                    ref readonly Shape shape = ref shapes[activeShapes[k]];
+                    int index = activeShapes[k];
+                    ref readonly Shape shape = ref shapes[index];
                     if (shape.MaxY <= sampleY)
                     {
+                        union?.Remove(index);
                         activeShapes[k] = activeShapes[--activeShapeCount];
                         continue;
                     }
 
                     if (!shape.Span(sampleY, out double xa, out double xb))
                     {
+                        union?.Hide(index);
                         continue;
                     }
 
+                    union?.Set(index, xa, xb);
                     EnsureCrossings(ref crossX, ref crossDir, crossings + 2);
                     crossX[crossings] = xa;
                     crossDir[crossings] = -1;
@@ -393,7 +399,22 @@ internal sealed class RasterPath
                     continue;
                 }
 
-                Array.Sort(crossX, crossDir, 0, crossings);
+                if (union is not null && union.TryMerge())
+                {
+                    foreach ((double xa, double xb) in union.Merged)
+                    {
+                        any |= AddSpan(cover, delta, touched, left, right, xa, xb, Weight);
+                    }
+
+                    continue;
+                }
+
+                bool isSorted = crossings == 2 && crossX[0] <= crossX[1];
+                if (!isSorted)
+                {
+                    Array.Sort(crossX, crossDir, 0, crossings);
+                }
+
                 int winding = 0;
                 double start = 0;
                 for (int k = 0; k < crossings; k++)
@@ -407,27 +428,75 @@ internal sealed class RasterPath
                     }
                     else if (wasInside && !isInside)
                     {
-                        any |= AddSpan(cover, delta, left, right, start, crossX[k], Weight);
+                        any |= AddSpan(cover, delta, touched, left, right, start, crossX[k], Weight);
                     }
                 }
             }
 
-            if (!any)
+            if (any)
             {
-                continue;
+                PaintRow(painter, y, left, cover, delta, touched);
             }
-
-            float run = 0;
-            for (int i = 0; i < span; i++)
-            {
-                run += delta[i];
-                cover[i] += run;
-            }
-
-            emit(y, left, cover);
-            Array.Clear(cover);
-            Array.Clear(delta);
         }
+
+        painter.Complete();
+    }
+
+    /// <summary>
+    /// Adds up the cells of one row, paints it and clears it again. Between two touched cells the coverage stays the same:
+    /// it is a sum of whole sample weights, which are exact.
+    /// </summary>
+    private static void PaintRow(RasterPainter painter, int y, int left, float[] cover, float[] delta, ulong[] touched)
+    {
+        float run = 0;
+        int end = 0; // of what is painted
+        for (int start = NextTouched(touched, 0); start < cover.Length; start = NextTouched(touched, end))
+        {
+            if (run > 0)
+            {
+                painter.PaintRun(y, left + end, start - end, run);
+            }
+
+            end = start;
+            do
+            {
+                run += delta[end];
+                cover[end] += run;
+                end++;
+            }
+            while (end < cover.Length && IsTouched(touched, end));
+
+            painter.PaintCells(y, left + start, cover.AsSpan(start..end));
+            Array.Clear(cover, start, end - start);
+            Array.Clear(delta, start, end - start);
+        }
+
+        if (run > 0 && end < cover.Length)
+        {
+            painter.PaintRun(y, left + end, cover.Length - end, run);
+        }
+
+        Array.Clear(touched);
+    }
+
+    private static bool IsTouched(ulong[] touched, int cell) => (touched[cell >> 6] >> (cell & 63) & 1) != 0;
+
+    /// <summary>The first touched cell at or after <paramref name="from"/>, or <see cref="int.MaxValue"/>.</summary>
+    private static int NextTouched(ulong[] touched, int from)
+    {
+        int word = from >> 6;
+        ulong bits = word < touched.Length ? touched[word] & (ulong.MaxValue << (from & 63)) : 0;
+        while (bits == 0)
+        {
+            if (++word >= touched.Length)
+            {
+                return int.MaxValue;
+            }
+
+            bits = touched[word];
+        }
+
+        return (word << 6) + BitOperations.TrailingZeroCount(bits);
     }
 
     private static void EnsureCrossings(ref double[] crossX, ref int[] crossDir, int needed)
@@ -443,8 +512,8 @@ internal sealed class RasterPath
     private static bool IsInside(FillRule rule, int winding) =>
         rule == FillRule.NonZero ? winding != 0 : (winding & 1) != 0;
 
-    /// <summary>Adds <paramref name="weight"/> times the exact horizontal coverage of <c>[xa, xb)</c>, clipped to <c>[left, right)</c>.</summary>
-    private static bool AddSpan(float[] cover, float[] delta, int left, int right, double xa, double xb, float weight)
+    /// <summary>Adds <paramref name="weight"/> times the exact horizontal coverage of <c>[xa, xb)</c>, clipped to <c>[left, right)</c>, and marks the changed cells as touched.</summary>
+    private static bool AddSpan(float[] cover, float[] delta, ulong[] touched, int left, int right, double xa, double xb, float weight)
     {
         xa = Math.Max(xa, left);
         xb = Math.Min(xb, right);
@@ -459,6 +528,7 @@ internal sealed class RasterPath
         int ib = (int)b;
         if (ia == ib)
         {
+            touched[ia >> 6] |= 1UL << (ia & 63);
             cover[ia] += (float)(b - a) * weight;
             return true;
         }
@@ -466,6 +536,17 @@ internal sealed class RasterPath
         cover[ia] += (float)(ia + 1 - a) * weight;
         delta[ia + 1] += weight;
         delta[ib] -= weight;
+        if (ia >> 6 == ib >> 6)
+        {
+            touched[ia >> 6] |= (3UL << (ia & 63)) | (1UL << (ib & 63));
+        }
+        else
+        {
+            touched[ia >> 6] |= 1UL << (ia & 63);
+            touched[(ia + 1) >> 6] |= 1UL << ((ia + 1) & 63);
+            touched[ib >> 6] |= 1UL << (ib & 63);
+        }
+
         if (ib < cover.Length)
         {
             cover[ib] += (float)(b - ib) * weight;
@@ -612,6 +693,112 @@ internal sealed class RasterPath
             lo = Math.Max(lo, a);
             hi = Math.Min(hi, b);
             return !double.IsNaN(lo) && !double.IsNaN(hi) && lo <= hi;
+        }
+    }
+
+    /// <summary>
+    /// The union of the active shapes' spans on one sample row, which is what <see cref="FillRule.NonZero"/> fills when
+    /// there are only shapes. The shapes stay ordered by their left ends from one sample row to the next, where that order
+    /// hardly changes, so this takes far less time than sorting all crossings again.
+    /// </summary>
+    private sealed class SpanUnion(int shapeCount)
+    {
+        private readonly double[] _left = new double[shapeCount];
+        private readonly double[] _right = new double[shapeCount];
+        private readonly int[] _order = new int[shapeCount];
+        private (double Left, double Right)[] _merged = new (double, double)[4];
+        private int _count;
+        private int _mergedCount;
+
+        /// <summary>The spans found by <see cref="TryMerge"/>, from left to right.</summary>
+        public ReadOnlySpan<(double Left, double Right)> Merged => _merged.AsSpan(0, _mergedCount);
+
+        public void Add(int shape) => _order[_count++] = shape;
+
+        public void Remove(int shape) => _left[shape] = double.NaN;
+
+        /// <summary>Records that <paramref name="shape"/> has no span on this sample row.</summary>
+        public void Hide(int shape) => _left[shape] = double.PositiveInfinity;
+
+        public void Set(int shape, double left, double right)
+        {
+            _left[shape] = left;
+            _right[shape] = right;
+        }
+
+        /// <summary>
+        /// Merges the spans. False when one ends exactly where the next one starts: whether those are one span or two
+        /// can change the rounding of the coverage, and it depends on the order in which the crossings are sorted.
+        /// </summary>
+        public bool TryMerge()
+        {
+            SortByLeft();
+            _mergedCount = 0;
+            int i = 0;
+            while (i < _count && !double.IsPositiveInfinity(_left[_order[i]])) // the hidden shapes come last
+            {
+                double left = _left[_order[i]];
+                double right = _right[_order[i]];
+                for (i++; i < _count && _left[_order[i]] <= right; i++)
+                {
+                    if (_left[_order[i]] >= right)
+                    {
+                        return false;
+                    }
+
+                    right = Math.Max(right, _right[_order[i]]);
+                }
+
+                if (_mergedCount == _merged.Length)
+                {
+                    Array.Resize(ref _merged, _merged.Length * 2);
+                }
+
+                _merged[_mergedCount++] = (left, right);
+            }
+
+            return true;
+        }
+
+        /// <summary>Drops the removed shapes and moves the others into order.</summary>
+        private void SortByLeft()
+        {
+            int count = 0;
+            for (int i = 0; i < _count; i++)
+            {
+                if (!double.IsNaN(_left[_order[i]]))
+                {
+                    _order[count++] = _order[i];
+                }
+            }
+
+            _count = count;
+            int movesLeft = 64 + (8 * count);
+            for (int i = 1; i < count; i++)
+            {
+                int shape = _order[i];
+                double left = _left[shape];
+                int to = i;
+                for (; to > 0 && _left[_order[to - 1]] > left; to--)
+                {
+                    _order[to] = _order[to - 1];
+                }
+
+                _order[to] = shape;
+                movesLeft -= i - to;
+                if (movesLeft < 0)
+                {
+                    // Far from sorted, for example because many shapes start here.
+                    double[] keys = new double[count];
+                    for (int k = 0; k < count; k++)
+                    {
+                        keys[k] = _left[_order[k]];
+                    }
+
+                    Array.Sort(keys, _order, 0, count);
+                    return;
+                }
+            }
         }
     }
 

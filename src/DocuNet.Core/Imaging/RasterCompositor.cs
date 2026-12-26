@@ -79,6 +79,7 @@ internal static class RasterCompositor
         upper <= 0.5 ? lower * (2 * upper) : Screen(lower, (2 * upper) - 1);
 
     /// <summary>The Porter–Duff fractions <c>(Fa, Fb)</c> of <paramref name="mode"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static (double Fa, double Fb) Factors(AlphaCompositionMode mode, double alphaSource, double alphaBackdrop) => mode switch
     {
         AlphaCompositionMode.SrcOver => (1, 1 - alphaSource),
@@ -100,6 +101,7 @@ internal static class RasterCompositor
     /// Composites straight-alpha source <c>(sr, sg, sb, sa)</c> onto backdrop <c>(br, bg, bb, ba)</c>, all in
     /// <c>[0, 1]</c>, and returns the premultiplied result color and its alpha.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void Composite(
         BlendMode blend,
         AlphaCompositionMode alphaMode,
@@ -243,6 +245,7 @@ internal static class RasterCompositor
     /// Composites straight-alpha source <c>(sr, sg, sb, sa)</c> onto pixel <paramref name="x"/> of
     /// <paramref name="row"/> in place.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void CompositePixel(
         Span<byte> row, PixelFormat format, int x,
         double sr, double sg, double sb, double sa,

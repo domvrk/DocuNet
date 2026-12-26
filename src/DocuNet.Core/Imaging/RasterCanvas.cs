@@ -184,7 +184,7 @@ public sealed class RasterCanvas
 
         var path = new RasterPath(target.Width, target.Height);
         path.AddRectangle(x, y, width, height);
-        Fill(target, path, FillRule.NonZero, new SolidPaint(color), blendMode);
+        path.Fill(FillRule.NonZero, new SolidPainter(target, color, blendMode));
         return this;
     }
 
@@ -219,7 +219,7 @@ public sealed class RasterCanvas
             path.AddRectangle(x + half, y + half, width - strokeWidth, height - strokeWidth);
         }
 
-        Fill(target, path, FillRule.EvenOdd, new SolidPaint(color), blendMode);
+        path.Fill(FillRule.EvenOdd, new SolidPainter(target, color, blendMode));
         return this;
     }
 
@@ -248,7 +248,7 @@ public sealed class RasterCanvas
 
         var path = new RasterPath(target.Width, target.Height);
         path.AddRoundedRectangle(x, y, width, height, cornerRadius);
-        Fill(target, path, FillRule.NonZero, new SolidPaint(color), blendMode);
+        path.Fill(FillRule.NonZero, new SolidPainter(target, color, blendMode));
         return this;
     }
 
@@ -289,7 +289,7 @@ public sealed class RasterCanvas
             path.AddRoundedRectangle(x + half, y + half, width - strokeWidth, height - strokeWidth, Math.Max(0, radius - half));
         }
 
-        Fill(target, path, FillRule.EvenOdd, new SolidPaint(color), blendMode);
+        path.Fill(FillRule.EvenOdd, new SolidPainter(target, color, blendMode));
         return this;
     }
 
@@ -320,7 +320,7 @@ public sealed class RasterCanvas
 
         var path = new RasterPath(target.Width, target.Height);
         path.AddCapsule(x0, y0, x1, y1, strokeWidth / 2);
-        Fill(target, path, FillRule.NonZero, new SolidPaint(color), blendMode);
+        path.Fill(FillRule.NonZero, new SolidPainter(target, color, blendMode));
         return this;
     }
 
@@ -346,7 +346,7 @@ public sealed class RasterCanvas
 
         var path = new RasterPath(target.Width, target.Height);
         path.AddStroke(points, strokeWidth / 2, closed: false);
-        Fill(target, path, FillRule.NonZero, new SolidPaint(color), blendMode);
+        path.Fill(FillRule.NonZero, new SolidPainter(target, color, blendMode));
         return this;
     }
 
@@ -375,7 +375,7 @@ public sealed class RasterCanvas
 
         var path = new RasterPath(target.Width, target.Height);
         path.AddEllipse(centerX, centerY, radiusX, radiusY);
-        Fill(target, path, FillRule.NonZero, new SolidPaint(color), blendMode);
+        path.Fill(FillRule.NonZero, new SolidPainter(target, color, blendMode));
         return this;
     }
 
@@ -409,7 +409,7 @@ public sealed class RasterCanvas
         var path = new RasterPath(target.Width, target.Height);
         path.AddEllipse(centerX, centerY, radiusX + half, radiusY + half);
         path.AddEllipse(centerX, centerY, radiusX - half, radiusY - half); // skipped when a radius is not positive
-        Fill(target, path, FillRule.EvenOdd, new SolidPaint(color), blendMode);
+        path.Fill(FillRule.EvenOdd, new SolidPainter(target, color, blendMode));
         return this;
     }
 
@@ -469,7 +469,7 @@ public sealed class RasterCanvas
 
         var path = new RasterPath(target.Width, target.Height);
         path.AddPolygon(points);
-        Fill(target, path, fillRule, new SolidPaint(color), blendMode);
+        path.Fill(fillRule, new SolidPainter(target, color, blendMode));
         return this;
     }
 
@@ -495,7 +495,7 @@ public sealed class RasterCanvas
 
         var path = new RasterPath(target.Width, target.Height);
         path.AddStroke(points, strokeWidth / 2, closed: true);
-        Fill(target, path, FillRule.NonZero, new SolidPaint(color), blendMode);
+        path.Fill(FillRule.NonZero, new SolidPainter(target, color, blendMode));
         return this;
     }
 
@@ -566,7 +566,7 @@ public sealed class RasterCanvas
 
         var path = new RasterPath(target.Width, target.Height);
         path.AddRectangle(rectX, rectY, rectWidth, rectHeight);
-        Fill(target, path, FillRule.NonZero, new LinearGradientPaint(x0, y0, x1, y1, stops), blendMode);
+        path.Fill(FillRule.NonZero, new GradientPainter(target, new LinearGradientPaint(x0, y0, x1, y1, stops), blendMode));
         return this;
     }
 
@@ -629,7 +629,7 @@ public sealed class RasterCanvas
 
         var path = new RasterPath(target.Width, target.Height);
         path.AddRectangle(rectX, rectY, rectWidth, rectHeight);
-        Fill(target, path, FillRule.NonZero, new RadialGradientPaint(centerX, centerY, radius, stops), blendMode);
+        path.Fill(FillRule.NonZero, new GradientPainter(target, new RadialGradientPaint(centerX, centerY, radius, stops), blendMode));
         return this;
     }
 
@@ -677,7 +677,7 @@ public sealed class RasterCanvas
         double pen = strokeWidth ?? (RasterVectorFont.DefaultStrokeWidth * fontSize);
         var path = new RasterPath(target.Width, target.Height);
         RasterVectorFont.AddText(path, text, x, y, fontSize, pen / 2);
-        Fill(target, path, FillRule.NonZero, new SolidPaint(color), blendMode);
+        path.Fill(FillRule.NonZero, new SolidPainter(target, color, blendMode));
         return this;
     }
 
@@ -700,29 +700,6 @@ public sealed class RasterCanvas
     }
 
     // ------------------------------------------------------------------ Helpers
-
-    /// <summary>Rasterizes <paramref name="path"/> and composites <paramref name="paint"/> through its coverage.</summary>
-    private static void Fill(RasterImage target, RasterPath path, FillRule rule, IRasterPaint paint, BlendMode blendMode)
-    {
-        PixelFormat format = target.Format;
-        path.Fill(rule, (y, x0, coverage) =>
-        {
-            Span<byte> row = target.GetRowSpan(y);
-            double centerY = y + 0.5;
-            for (int i = 0; i < coverage.Length; i++)
-            {
-                double c = coverage[i];
-                if (c < 1e-6)
-                {
-                    continue;
-                }
-
-                int x = x0 + i;
-                paint.Sample(x + 0.5, centerY, out double r, out double g, out double b, out double a);
-                RasterCompositor.CompositePixel(row, format, x, r, g, b, a * Math.Min(c, 1), blendMode, AlphaCompositionMode.SrcOver);
-            }
-        });
-    }
 
     private static void ThrowIfNotFinite(double value, [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(value))] string? paramName = null)
     {
