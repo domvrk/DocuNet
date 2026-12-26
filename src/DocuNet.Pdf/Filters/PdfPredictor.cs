@@ -1,3 +1,4 @@
+using System.Runtime.Intrinsics;
 using DocuNet.Pdf.Objects;
 
 namespace DocuNet.Pdf.Filters;
@@ -94,35 +95,105 @@ internal static class PdfPredictor
         for (int row = 0; row < rowCount; row++)
         {
             int inputStart = row * stride;
-            byte filterType = data[inputStart];
-            if (filterType > 4)
-            {
-                throw new PdfFilterException($"PNG predictor: unknown row filter type {filterType} in row {row}");
-            }
-
             Span<byte> current = output.AsSpan(row * rowLength, rowLength);
             data.Slice(inputStart + 1, rowLength).CopyTo(current);
 
-            for (int i = 0; i < rowLength; i++)
+            // The filter type is constant for a row, so select the loop once instead of testing it per byte.
+            byte filterType = data[inputStart];
+            switch (filterType)
             {
-                int left = i >= bytesPerPixel ? current[i - bytesPerPixel] : 0;
-                int up = previous[i];
-                int upLeft = i >= bytesPerPixel ? previous[i - bytesPerPixel] : 0;
-
-                current[i] = filterType switch
-                {
-                    1 => (byte)(current[i] + left),                // Sub
-                    2 => (byte)(current[i] + up),                  // Up
-                    3 => (byte)(current[i] + ((left + up) >> 1)),  // Average
-                    4 => (byte)(current[i] + Paeth(left, up, upLeft)),
-                    _ => current[i],                               // None
-                };
+                case 0: // None
+                    break;
+                case 1:
+                    UndoSub(current, bytesPerPixel);
+                    break;
+                case 2:
+                    UndoUp(current, previous);
+                    break;
+                case 3:
+                    UndoAverage(current, previous, bytesPerPixel);
+                    break;
+                case 4:
+                    UndoPaeth(current, previous, bytesPerPixel);
+                    break;
+                default:
+                    throw new PdfFilterException($"PNG predictor: unknown row filter type {filterType} in row {row}");
             }
 
             previous = current;
         }
 
         return output;
+    }
+
+    /// <summary>Reverses PNG Sub: each byte was stored as the difference from the byte one pixel to its left.</summary>
+    private static void UndoSub(Span<byte> row, int bytesPerPixel)
+    {
+        for (int i = bytesPerPixel; i < row.Length; i++)
+        {
+            row[i] += row[i - bytesPerPixel];
+        }
+    }
+
+    /// <summary>
+    /// Reverses PNG Up: each byte was stored as the difference from the byte above. Bytes in a row do not depend on
+    /// each other, so whole vectors are added at a time (byte lanes wrap modulo 256, as the filter requires).
+    /// </summary>
+    private static void UndoUp(Span<byte> row, ReadOnlySpan<byte> previous)
+    {
+        int i = 0;
+        if (Vector256.IsHardwareAccelerated)
+        {
+            for (; i <= row.Length - Vector256<byte>.Count; i += Vector256<byte>.Count)
+            {
+                Span<byte> target = row.Slice(i, Vector256<byte>.Count);
+                (Vector256.Create<byte>(target) + Vector256.Create(previous.Slice(i, Vector256<byte>.Count))).CopyTo(target);
+            }
+        }
+
+        if (Vector128.IsHardwareAccelerated)
+        {
+            for (; i <= row.Length - Vector128<byte>.Count; i += Vector128<byte>.Count)
+            {
+                Span<byte> target = row.Slice(i, Vector128<byte>.Count);
+                (Vector128.Create<byte>(target) + Vector128.Create(previous.Slice(i, Vector128<byte>.Count))).CopyTo(target);
+            }
+        }
+
+        for (; i < row.Length; i++)
+        {
+            row[i] += previous[i];
+        }
+    }
+
+    /// <summary>Reverses PNG Average: the prediction is the mean of the left and above bytes, rounded down.</summary>
+    private static void UndoAverage(Span<byte> row, ReadOnlySpan<byte> previous, int bytesPerPixel)
+    {
+        // The first pixel has no left neighbour (it counts as zero). A row always holds at least one pixel.
+        for (int i = 0; i < bytesPerPixel; i++)
+        {
+            row[i] += (byte)(previous[i] >> 1);
+        }
+
+        for (int i = bytesPerPixel; i < row.Length; i++)
+        {
+            row[i] += (byte)((row[i - bytesPerPixel] + previous[i]) >> 1);
+        }
+    }
+
+    /// <summary>Reverses PNG Paeth: the prediction is the left, above or upper-left byte (see <see cref="Paeth"/>).</summary>
+    private static void UndoPaeth(Span<byte> row, ReadOnlySpan<byte> previous, int bytesPerPixel)
+    {
+        // For the first pixel left and upper-left are zero, for which Paeth always selects the byte above.
+        for (int i = 0; i < bytesPerPixel; i++)
+        {
+            row[i] += previous[i];
+        }
+
+        for (int i = bytesPerPixel; i < row.Length; i++)
+        {
+            row[i] += (byte)Paeth(row[i - bytesPerPixel], previous[i], previous[i - bytesPerPixel]);
+        }
     }
 
     /// <summary>Reverses TIFF Predictor 2: each sample was stored as the difference from the sample to its left.</summary>
