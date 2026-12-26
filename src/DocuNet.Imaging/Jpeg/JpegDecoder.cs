@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
 using DocuNet.Imaging.Color;
 using DocuNet.Imaging.Internal;
@@ -981,6 +982,7 @@ internal sealed partial class JpegDecoder
                 ImageIO.CheckBuffer(total, limits, Fmt, "component sample planes");
             }
 
+            PageReservation.Require(Math.Max(total, (long)width * height * components.Length));
             if (progressiveOutputSamples is { } outputSamples)
             {
                 // The sample planes follow once every scan has been read (see ReconstructPlanes).

@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
 using DocuNet.Imaging;
 using DocuNet.Imaging.Color;
@@ -36,6 +37,7 @@ internal sealed class RasterDevice : IRenderDevice
     private readonly PdfIccProfileCache _iccProfiles;
     private ImageSampler.SampleRange[] _imageColumns = []; // scratch of PaintAlignedImage, as is _imageRow
     private byte[] _imageRow = [];
+    private long _keptImageBytes; // of _images
 
     /// <param name="canvas">The RGB24 canvas (already filled with the page background).</param>
     /// <param name="pageToDevice">Maps page space (points) to canvas pixels.</param>
@@ -475,6 +477,7 @@ internal sealed class RasterDevice : IRenderDevice
         {
             rgba = Decode(image);
             _images[image.Stream] = rgba;
+            _keptImageBytes += rgba?.ReadOnlyData.Length ?? 0;
         }
 
         return rgba;
@@ -488,9 +491,14 @@ internal sealed class RasterDevice : IRenderDevice
     private RasterImage? Decode(PdfImageXObject image)
     {
         ImageDecodeLimits limits = _budget.Limits;
+
+        // Whatever the decoder reserves (an explicit mask can make the result much larger than the image) comes on top of these.
+        using PageReservation.RetainedScope retained = PageReservation.Retain(_canvas.ReadOnlyData.Length + _keptImageBytes);
         if (image.Width > 0 && image.Height > 0)
         {
-            RenderBudget.CheckBuffer((long)image.Width * image.Height * 4, limits); // fail before decoding anything
+            long rgbaBytes = (long)image.Width * image.Height * 4;
+            RenderBudget.CheckBuffer(rgbaBytes, limits); // fail before decoding anything
+            PageReservation.Require(rgbaBytes);
         }
 
         RasterImage decoded;

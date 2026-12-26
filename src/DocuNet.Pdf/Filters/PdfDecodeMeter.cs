@@ -9,7 +9,7 @@ namespace DocuNet.Pdf.Filters;
 internal sealed class PdfDecodeMeter(long limit, CancellationToken cancellationToken = default)
 {
     /// <summary>The bytes produced so far.</summary>
-    public long Used { get; private set; }
+    public long Used { get; set; }
 
     /// <summary>The token checked while decoding.</summary>
     public CancellationToken CancellationToken { get; set; } = cancellationToken;
@@ -20,7 +20,7 @@ internal sealed class PdfDecodeMeter(long limit, CancellationToken cancellationT
     public bool TolerateObjectStreamChecksums { get; init; }
 
     /// <summary>True once data with a wrong or missing checksum was accepted (see <see cref="PdfFilterContext.TolerateChecksum"/>).</summary>
-    public bool ChecksumMismatchFound { get; private set; }
+    public bool ChecksumMismatchFound { get; set; }
 
     /// <summary>Notes that data with a wrong or missing checksum was accepted.</summary>
     public void ReportChecksumMismatch() => ChecksumMismatchFound = true;

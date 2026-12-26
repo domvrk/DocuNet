@@ -1,3 +1,4 @@
+using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
 using DocuNet.Imaging;
 using DocuNet.Imaging.Ccitt;
@@ -1376,6 +1377,8 @@ public static class PdfImageExtractor
             throw ImageCodecException.LimitExceeded($"PDF: image /{name} {what} of {bytes} bytes exceeds the {limits.MaxPixelBufferBytes} byte limit");
         }
 
+        // Every buffer is checked here first, so a page prepared ahead waits when there is no room for its image.
+        PageReservation.Require(bytes);
         return (int)bytes;
     }
 

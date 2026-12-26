@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.IO.Compression;
 using System.Numerics;
@@ -321,15 +322,15 @@ public sealed class PdfDocumentBuilder
     }
 
     /// <summary>
-    /// Writes image pages straight to <paramref name="output"/> as they are produced, holding only the current page's
-    /// encoded image: the forward-only counterpart of <see cref="AddImagePage"/> followed by <see cref="Save"/>, with
-    /// identical output (same objects, image and ICC profile deduplication, and this builder's <c>/Info</c> metadata). Only
-    /// the keys and references of written images are kept to find repeated ones, not their data. Small writes are
-    /// collected into blocks of about 64 KB, so a failure part-way leaves an incomplete PDF (or nothing yet) on the output.
+    /// Writes image pages straight to <paramref name="output"/> as they are produced, holding only the encoded images of
+    /// the pages <see cref="PagesAhead{T}"/> prepares ahead: the forward-only counterpart of <see cref="AddImagePage"/>
+    /// followed by <see cref="Save"/>, with identical output (same objects, image and ICC profile deduplication, and this
+    /// builder's <c>/Info</c> metadata). Only the keys and references of written images are kept to find repeated ones, not
+    /// their data. Small writes are collected into blocks of about 64 KB, so a failure part-way leaves an incomplete PDF
+    /// (or nothing yet) on the output.
     /// </summary>
     /// <param name="output">The destination; it need not be seekable.</param>
-    /// <param name="pages">The pages, rendered in order: each is rendered, encoded and handed to the buffered
-    /// writer (and its raster dropped) before the next is rendered.</param>
+    /// <param name="pages">The pages, written in order; the raster of each is dropped as soon as it is encoded.</param>
     /// <param name="dpi">The resolution vector pages are rendered at.</param>
     /// <param name="options">How the images are compressed.</param>
     /// <returns>The number of pages written.</returns>
@@ -344,9 +345,10 @@ public sealed class PdfDocumentBuilder
         }
 
         var stream = new PageStream(PdfWriter.CreateBuffered(output));
+        using PagesAhead<StreamedImagePage> imagePages = EncodeAhead(stream, pages, dpi, options, asynchronous: false, CancellationToken.None);
         for (int i = 0; i < pages.Count; i++)
         {
-            WriteStreamedPage(stream, RenderImagePage(stream, pages[i], dpi, options));
+            WriteStreamedPage(stream, imagePages.GetNext());
         }
 
         Finish(stream, BuildInfo());
@@ -390,9 +392,9 @@ public sealed class PdfDocumentBuilder
     }
 
     /// <summary>
-    /// Asynchronous counterpart of <see cref="StreamImagePages"/>, with identical output: each page is rendered, encoded
-    /// and handed to the buffered writer (its raster dropped) before the next is rendered, the output is written
-    /// asynchronously only, and cancellation is checked between pages. The output is flushed asynchronously at the end.
+    /// Asynchronous counterpart of <see cref="StreamImagePages"/>, with identical output written through the buffered
+    /// writer with asynchronous writes only. Cancellation is checked between pages and while they are rendered. The output
+    /// is flushed asynchronously at the end.
     /// </summary>
     /// <returns>The number of pages written.</returns>
     /// <exception cref="InvalidOperationException">There are no pages (nothing has been written then).</exception>
@@ -416,14 +418,14 @@ public sealed class PdfDocumentBuilder
         cancellationToken.ThrowIfCancellationRequested();
         var stream = new PageStream(PdfWriter.CreateBuffered(output, deferOutput: true));
         await stream.Writer.WritePendingAsync(cancellationToken).ConfigureAwait(false);
-        for (int i = 0; i < pages.Count; i++)
+        PagesAhead<StreamedImagePage> imagePages = EncodeAhead(stream, pages, dpi, options, asynchronous: true, cancellationToken);
+        await using (imagePages.ConfigureAwait(false))
         {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            // Rendered and encoded out of line, so no reference to the raster is captured by this state machine; only
-            // the page's serialized objects are queued, then written.
-            WriteStreamedPage(stream, RenderImagePage(stream, pages[i], dpi, options, cancellationToken));
-            await stream.Writer.WritePendingAsync(cancellationToken).ConfigureAwait(false);
+            for (int i = 0; i < pages.Count; i++)
+            {
+                WriteStreamedPage(stream, await imagePages.GetNextAsync().ConfigureAwait(false));
+                await stream.Writer.WritePendingAsync(cancellationToken).ConfigureAwait(false);
+            }
         }
 
         Finish(stream, BuildInfo());
@@ -431,15 +433,21 @@ public sealed class PdfDocumentBuilder
         return stream.Kids.Count;
     }
 
-    /// <summary>
-    /// Renders one page and encodes it unless the same image is already written. Kept out of line so the page's
-    /// <see cref="RasterImage"/> is only referenced from this frame and becomes unreachable as soon as its encoded image exists.
-    /// </summary>
-    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-    private static StreamedImagePage RenderImagePage(
-        PageStream stream, DocumentPage page, double dpi, PdfImageEncodingOptions? options, CancellationToken cancellationToken = default)
+    /// <summary>The rendered <paramref name="pages"/> with encoded images, ready to be written.</summary>
+    private static PagesAhead<StreamedImagePage> EncodeAhead(
+        PageStream stream, IReadOnlyList<DocumentPage> pages, double dpi, PdfImageEncodingOptions? options, bool asynchronous, CancellationToken cancellationToken) =>
+        new(
+            pages,
+            dpi,
+            (image, _, _) => EncodeImagePage(stream, image, options),
+            page => (page.UnwrittenImage?.Data.Length ?? 0L) + (page.UnwrittenImage?.SoftMask?.Data.Length ?? 0L),
+            asynchronous,
+            cancellationToken);
+
+    /// <summary>Encodes a rendered page unless the same image is already written. Called on several threads at once.</summary>
+    private static StreamedImagePage EncodeImagePage(PageStream stream, RasterImage image, PdfImageEncodingOptions? options)
     {
-        RasterImage image = Upright(page.RenderToRaster(dpi, cancellationToken));
+        image = Upright(image);
         ImageContentKey key = stream.ImageHasher.GetKey(image, options ?? PdfImageEncodingOptions.Default);
         ImageEntry? unwritten = stream.StreamedImages.ContainsKey(key) ? null : EncodeImage(image, options);
         return new StreamedImagePage(PageSize(image.WidthPoints), PageSize(image.HeightPoints), key, unwritten);
@@ -448,12 +456,13 @@ public sealed class PdfDocumentBuilder
     /// <summary>Writes one page of <see cref="StreamImagePages"/>, with its image if that is not written yet.</summary>
     private static void WriteStreamedPage(PageStream stream, StreamedImagePage page)
     {
-        if (page.UnwrittenImage is { } entry)
+        // Pages prepared at the same time may all hold the same image, so the first one written decides.
+        if (!stream.StreamedImages.TryGetValue(page.Key, out PdfIndirectReference? image))
         {
-            stream.StreamedImages.Add(page.Key, WriteImage(stream.Writer, entry, stream.Resources.IccStreams));
+            image = WriteImage(stream.Writer, page.UnwrittenImage!, stream.Resources.IccStreams);
+            stream.StreamedImages[page.Key] = image;
         }
 
-        PdfIndirectReference image = stream.StreamedImages[page.Key];
         stream.Kids.Add(WriteImagePage(stream.Writer, page.Width, page.Height, ExifOrientation.TopLeft, image, stream.PagesRoot));
     }
 
@@ -1123,7 +1132,7 @@ public sealed class PdfDocumentBuilder
     /// <param name="Width">The page width in points.</param>
     /// <param name="Height">The page height in points.</param>
     /// <param name="Key">Identifies the image.</param>
-    /// <param name="UnwrittenImage">The image, or null when an earlier page already wrote the same one.</param>
+    /// <param name="UnwrittenImage">The image, or null when an earlier page had already written the same one.</param>
     private sealed record StreamedImagePage(double Width, double Height, ImageContentKey Key, ImageEntry? UnwrittenImage);
 
     /// <summary>
@@ -1195,8 +1204,8 @@ public sealed class PdfDocumentBuilder
         /// <summary>Computes the keys of <see cref="StreamedImages"/>.</summary>
         public ImageContentHasher ImageHasher { get; } = new();
 
-        /// <summary>The images written by <see cref="StreamImagePages"/>.</summary>
-        public Dictionary<ImageContentKey, PdfIndirectReference> StreamedImages { get; } = [];
+        /// <summary>The images written by <see cref="StreamImagePages"/>; looked up on other threads by the pages prepared ahead.</summary>
+        public ConcurrentDictionary<ImageContentKey, PdfIndirectReference> StreamedImages { get; } = [];
     }
 
     /// <summary>Objects written once per document and shared by every page that uses them.</summary>

@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Numerics;
 using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
@@ -15,8 +16,8 @@ namespace DocuNet.Imaging.Tiff;
 /// stream works as well as a file): an 8-byte header whose first-IFD offset is 8, then for every page
 /// <c>[IFD][out-of-line tag values][strip data]</c>. A page's strips are compressed into memory first, so the exact
 /// size of the page, and therefore every <c>StripOffsets</c> value and the next-IFD pointer (the following page's
-/// IFD, or 0 after the last page) are known before its IFD is written. Memory use is bounded by one page: its raster
-/// and its compressed strips; each page's raster is released before the next page is rendered.
+/// IFD, or 0 after the last page) are known before its IFD is written. A page that waits to be written holds its
+/// compressed strips only, not its raster. How many pages are prepared ahead is limited by <see cref="PagesAhead{T}"/>.
 /// </para>
 /// <para>
 /// Seekable and non-seekable outputs get the same bytes; offsets are relative to the position the TIFF starts at.
@@ -61,10 +62,10 @@ internal sealed class TiffEncoder
     private readonly MemoryStream _small = new();
 
     /// <summary>
-    /// The LZW string table and output buffer of each worker of <see cref="ParallelItems"/>, created by its first LZW strip
-    /// and reused by its later ones, on every page. They are mutable, so workers must not share them.
+    /// The LZW string tables and output buffers not in use, reused by later strips. There are as many as strips were compressed
+    /// at once across parallel strips and pages (see <see cref="ParallelItems"/> and <see cref="PagesAhead{T}"/>).
     /// </summary>
-    private readonly TiffLzw.EncodeScratch?[] _lzwScratches = new TiffLzw.EncodeScratch?[Environment.ProcessorCount];
+    private readonly ConcurrentBag<TiffLzw.EncodeScratch> _lzwScratch = [];
 
     /// <summary>Bytes written so far: the current offset relative to the start of the TIFF file.</summary>
     private long _position;
@@ -83,11 +84,17 @@ internal sealed class TiffEncoder
         var encoder = new TiffEncoder(output, compression);
         encoder.WriteHeader();
         encoder.Drain();
+        encoder.WritePages(document, dpi);
+    }
+
+    private void WritePages(Document document, double dpi)
+    {
         int pageCount = document.PageCount;
+        using PagesAhead<EncodedPage> pages = EncodeAhead(document, dpi, asynchronous: false, CancellationToken.None);
         for (int i = 0; i < pageCount; i++)
         {
-            encoder.EncodePage(document, i, pageCount, dpi);
-            encoder.Drain();
+            WritePage(pages.GetNext(), isLastPage: i == pageCount - 1);
+            Drain();
         }
     }
 
@@ -95,8 +102,8 @@ internal sealed class TiffEncoder
     /// Asynchronous counterpart of <see cref="Encode"/> producing the same bytes: the header and then each page
     /// (<c>[IFD][out-of-line values][strips]</c>) are written with
     /// <see cref="Stream.WriteAsync(ReadOnlyMemory{byte}, CancellationToken)"/> only, followed by an asynchronous flush,
-    /// so async-only outputs work. Cancellation is checked while each page is rendered and compressed; each page's raster is released
-    /// before the next page is rendered. A cancelled or failed encode leaves a truncated TIFF on the output.
+    /// so async-only outputs work. Cancellation is checked while each page is rendered and compressed. A cancelled or
+    /// failed encode leaves a truncated TIFF on the output.
     /// </summary>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
     public static async ValueTask EncodeAsync(Document document, Stream output, double dpi, TiffCompression compression, CancellationToken cancellationToken)
@@ -108,14 +115,14 @@ internal sealed class TiffEncoder
         encoder.WriteHeader();
         await encoder.DrainAsync(cancellationToken).ConfigureAwait(false);
         int pageCount = document.PageCount;
-        for (int i = 0; i < pageCount; i++)
+        PagesAhead<EncodedPage> pages = encoder.EncodeAhead(document, dpi, asynchronous: true, cancellationToken);
+        await using (pages.ConfigureAwait(false))
         {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            // Out of line (no raster reference survives into this state machine), then written while only the page's
-            // encoded bytes are alive.
-            encoder.EncodePage(document, i, pageCount, dpi, cancellationToken);
-            await encoder.DrainAsync(cancellationToken).ConfigureAwait(false);
+            for (int i = 0; i < pageCount; i++)
+            {
+                encoder.WritePage(await pages.GetNextAsync().ConfigureAwait(false), isLastPage: i == pageCount - 1);
+                await encoder.DrainAsync(cancellationToken).ConfigureAwait(false);
+            }
         }
 
         await output.FlushAsync(cancellationToken).ConfigureAwait(false);
@@ -143,12 +150,7 @@ internal sealed class TiffEncoder
     internal static long EncodePagesAt(Document document, Stream output, double dpi, TiffCompression compression, long startPosition)
     {
         var encoder = new TiffEncoder(output, compression, startPosition);
-        for (int i = 0; i < document.PageCount; i++)
-        {
-            encoder.EncodePage(document, i, document.PageCount, dpi);
-            encoder.Drain();
-        }
-
+        encoder.WritePages(document, dpi);
         return encoder._position;
     }
 
@@ -192,17 +194,21 @@ internal sealed class TiffEncoder
         }
     }
 
-    /// <summary>
-    /// Renders and lays out one page into the pending bytes. Kept out of line so that no reference to the page's raster survives in the
-    /// caller's frame while the next page is rendered.
-    /// </summary>
-    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-    private void EncodePage(Document document, int pageIndex, int pageCount, double dpi, CancellationToken cancellationToken = default)
+    /// <summary>The pages of <paramref name="document"/>, compressed and ready for <see cref="WritePage"/>.</summary>
+    private PagesAhead<EncodedPage> EncodeAhead(Document document, double dpi, bool asynchronous, CancellationToken cancellationToken)
     {
-        RasterImage image = document.Pages[pageIndex].RenderToRaster(dpi, cancellationToken);
-        var strips = new List<byte[]>();
-        List<IfdEntry> entries = BuildPage(image, pageIndex, pageCount, strips, cancellationToken);
-        WritePage(entries, strips, isLastPage: pageIndex == pageCount - 1);
+        int pageCount = document.PageCount;
+        return new PagesAhead<EncodedPage>(
+            document.Pages,
+            dpi,
+            (image, pageIndex, token) =>
+            {
+                var strips = new List<byte[]>();
+                return new EncodedPage(BuildPage(image, pageIndex, pageCount, strips, token), strips);
+            },
+            page => page.Strips.Sum(strip => (long)strip.Length),
+            asynchronous,
+            cancellationToken);
     }
 
     /// <summary>
@@ -244,15 +250,15 @@ internal sealed class TiffEncoder
         uint[] stripByteCounts = new uint[stripCount];
 
         byte[][] packedStrips = new byte[stripCount][];
-        ParallelItems.ForEach(stripCount, MaxWorkers(stripCount, rowsPerStrip * stride), (s, worker) =>
+        ParallelItems.ForEach(stripCount, MaxWorkers(stripCount, rowsPerStrip * stride), s =>
         {
             cancellationToken.ThrowIfCancellationRequested();
             int firstRow = s * rowsPerStrip;
             int rows = Math.Min(rowsPerStrip, image.Height - firstRow);
             ReadOnlySpan<byte> raw = image.ReadOnlyData.Slice(firstRow * stride, rows * stride);
             byte[] packed = usePredictor
-                ? CompressDifferenced(raw, stride, samples, worker, cancellationToken)
-                : Compress(raw, stride, worker, cancellationToken);
+                ? CompressDifferenced(raw, stride, samples, cancellationToken)
+                : Compress(raw, stride, cancellationToken);
             stripByteCounts[s] = (uint)packed.Length;
             packedStrips[s] = packed;
         });
@@ -368,8 +374,9 @@ internal sealed class TiffEncoder
     /// is computed first, so that <c>StripOffsets</c> and the next-IFD pointer are exact before the first byte of the
     /// page is written, and every offset is checked against the 4 GiB limit of classic TIFF.
     /// </summary>
-    private void WritePage(List<IfdEntry> entries, List<byte[]> strips, bool isLastPage)
+    private void WritePage(EncodedPage page, bool isLastPage)
     {
+        (List<IfdEntry> entries, List<byte[]> strips) = page;
         long position = AlignUp(_position);
         long ifdOffset = position;
         CheckedOffset(ifdOffset);
@@ -461,7 +468,7 @@ internal sealed class TiffEncoder
     private int MaxWorkers(int stripCount, int stripBytes) => MaxWorkers(_compression, stripCount, stripBytes);
 
     /// <summary>Applies the horizontal predictor to a pooled copy of <paramref name="raw"/> and compresses that.</summary>
-    private byte[] CompressDifferenced(ReadOnlySpan<byte> raw, int stride, int samples, int worker, CancellationToken cancellationToken)
+    private byte[] CompressDifferenced(ReadOnlySpan<byte> raw, int stride, int samples, CancellationToken cancellationToken)
     {
         byte[] rented = ArrayPool<byte>.Shared.Rent(raw.Length);
         try
@@ -469,7 +476,7 @@ internal sealed class TiffEncoder
             Span<byte> differenced = rented.AsSpan(0, raw.Length); // the rented array may be longer
             raw.CopyTo(differenced);
             ApplyHorizontalDifferencing(differenced, stride, samples);
-            return Compress(differenced, stride, worker, cancellationToken);
+            return Compress(differenced, stride, cancellationToken);
         }
         finally
         {
@@ -478,13 +485,20 @@ internal sealed class TiffEncoder
     }
 
     /// <summary>Compresses one strip. The result is always a new array: it is queued until the page is written.</summary>
-    private byte[] Compress(ReadOnlySpan<byte> raw, int stride, int worker, CancellationToken cancellationToken)
+    private byte[] Compress(ReadOnlySpan<byte> raw, int stride, CancellationToken cancellationToken)
     {
         switch (_compression)
         {
             case TiffCompression.Lzw:
-                _lzwScratches[worker] ??= new TiffLzw.EncodeScratch();
-                return TiffLzw.Encode(raw, _lzwScratches[worker]!);
+                TiffLzw.EncodeScratch scratch = _lzwScratch.TryTake(out TiffLzw.EncodeScratch? free) ? free : new TiffLzw.EncodeScratch();
+                try
+                {
+                    return TiffLzw.Encode(raw, scratch);
+                }
+                finally
+                {
+                    _lzwScratch.Add(scratch);
+                }
             case TiffCompression.Deflate:
                 return ImageIO.ZlibCompress(raw, cancellationToken);
             case TiffCompression.PackBits:
@@ -567,6 +581,9 @@ internal sealed class TiffEncoder
         BinaryPrimitives.WriteUInt32LittleEndian(bytes, value);
         Write(bytes);
     }
+
+    /// <summary>A page that only lacks its place in the file (see <see cref="BuildPage"/>).</summary>
+    private sealed record EncodedPage(List<IfdEntry> Entries, List<byte[]> Strips);
 
     /// <summary>An IFD entry with its value already serialized (little-endian).</summary>
     private sealed record IfdEntry(ushort Tag, ushort Type, uint Count, byte[] Value)

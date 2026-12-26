@@ -1,3 +1,4 @@
+using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
 using DocuNet.Imaging;
 using DocuNet.Pdf.Filters;
@@ -285,8 +286,9 @@ internal static class PdfPageRenderer
         long canvasBytes = (long)width * height * 3;
         var budget = new RenderBudget(limits, (long)width * height, cache.Warnings.CancellationToken);
         budget.Allocate(canvasBytes);
+        PageReservation.Require(canvasBytes);
 
-        byte[] pixels = new byte[canvasBytes];
+        byte[] pixels = PageBuffers.Allocate((int)canvasBytes);
         Array.Fill(pixels, (byte)255);
         var canvas = new RasterImage(width, height, PixelFormat.Rgb24, pixels, dpi, dpi);
 
@@ -333,6 +335,8 @@ internal static class PdfPageRenderer
                 $"PDF: rotating a {image.Width}x{image.Height} image exceeds the {limits.MaxTotalPixelBytes} byte total pixel limit");
         }
 
-        return image.Rotate((RotationAngle)(turns * 90));
+        RasterImage rotated = image.Rotate((RotationAngle)(turns * 90));
+        image.ReleaseBuffer();
+        return rotated;
     }
 }

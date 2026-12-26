@@ -60,6 +60,10 @@ public sealed class PdfFilterPipeline
         new RunLengthDecodeFilter(),
     ]);
 
+    /// <summary>True when no filter is the application's.</summary>
+    internal bool HasOnlyBuiltInFilters => _filters.Values.All(filter =>
+        filter is FlateDecodeFilter or AsciiHexDecodeFilter or Ascii85DecodeFilter or LzwDecodeFilter or RunLengthDecodeFilter);
+
     /// <summary>
     /// The largest number of bytes any single filter step may produce for one stream (default 64 MiB). Exceeding it
     /// throws <see cref="PdfFilterException"/>, which protects against decompression bombs.

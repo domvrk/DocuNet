@@ -585,7 +585,7 @@ public sealed class CodecRegistry
     /// <see cref="Document.Rotate(RotationAngle)"/> and encoded by the codec registered for
     /// <see cref="Document.SourceFormat"/> (with its own encoder settings, such as a <c>TiffCodec</c>'s compression).
     /// Raster pages are re-encoded losslessly by the lossless formats (PNG, TIFF, BMP); JPEG is re-encoded. Lazily
-    /// decoded pages (TIFF, PDF) are rendered and rotated one at a time while the decoded document stays open.
+    /// decoded pages (TIFF, PDF) are rendered and rotated as they are written, while the decoded document stays open.
     /// </remarks>
     /// <param name="input">The document to rotate.</param>
     /// <param name="output">Receives the rotated document. Must not be <paramref name="input"/>.</param>
@@ -698,7 +698,7 @@ public sealed class CodecRegistry
     /// </summary>
     /// <remarks>
     /// The pages are flipped with <see cref="Document.Flip(FlipMode)"/> and encoded by the codec registered for
-    /// <see cref="Document.SourceFormat"/>; lazily decoded pages are rendered and flipped one at a time.
+    /// <see cref="Document.SourceFormat"/>; lazily decoded pages are rendered and flipped as they are written.
     /// </remarks>
     /// <param name="input">The document to flip.</param>
     /// <param name="output">Receives the flipped document. Must not be <paramref name="input"/>.</param>
@@ -752,7 +752,7 @@ public sealed class CodecRegistry
     /// <remarks>
     /// The orientation comes from a JPEG <c>APP1</c> EXIF segment, a PNG <c>eXIf</c> chunk or a TIFF
     /// <c>Orientation</c> tag; pages without one are re-encoded unchanged. Lazily decoded pages are rendered and
-    /// reoriented one at a time.
+    /// reoriented as they are written.
     /// </remarks>
     /// <param name="input">The document to reorient.</param>
     /// <param name="output">Receives the upright document. Must not be <paramref name="input"/>.</param>

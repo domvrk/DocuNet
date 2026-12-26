@@ -84,6 +84,10 @@ internal sealed class WindowedByteSource : IDisposable
     /// <summary>True when the data was spilled to a temporary file.</summary>
     public bool IsFileBacked => OwnsStream && _stream is FileStream;
 
+    /// <summary>True when reading may call code of the application: the caller's stream is neither a <see cref="MemoryStream"/> nor a <see cref="FileStream"/>.</summary>
+    public bool ReadsCustomStream =>
+        !OwnsStream && _stream is { } stream && stream.GetType() != typeof(MemoryStream) && stream.GetType() != typeof(FileStream);
+
     /// <summary>The temporary file's path, when <see cref="IsFileBacked"/> (for tests).</summary>
     public string? TempFilePath => IsFileBacked ? ((FileStream)_stream!).Name : null;
 
