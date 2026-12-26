@@ -1006,6 +1006,48 @@ public sealed class RasterImageGeometryTests
         }
     }
 
+    [Theory]
+    [InlineData(0.0, 15.0)]
+    [InlineData(3.3, 15.0)]
+    [InlineData(-7.45, 15.0)]
+    [InlineData(-20.0, 15.0)]
+    [InlineData(2.0, 0.7)]
+    [InlineData(-38.0, 30.006)]
+    [InlineData(12.0, 45.0)]
+    public void DetectSkewAngle_Is_Identical_For_Any_Worker_Count(double skew, double maxAngleDegrees)
+    {
+        RasterImage page = TextPage(500, 650).Rotate(skew, ResizeFilter.Bilinear);
+
+        double sequential = page.DetectSkewAngleCore(maxAngleDegrees, workers: 1);
+
+        foreach (int workers in new[] { 2, 3, 8, 1000 })
+        {
+            Assert.Equal(sequential, page.DetectSkewAngleCore(maxAngleDegrees, workers));
+        }
+
+        Assert.Equal(sequential, page.DetectSkewAngle(maxAngleDegrees));
+    }
+
+    [Theory]
+    [InlineData(100, 100, 0.0)] // One row at 0° and at its neighbors: the unrotated image wins.
+    [InlineData(100, 104, -13.0)] // One row over a range of angles: the earliest candidate wins.
+    [InlineData(20, 180, 0.0)] // Never one row within ±15°: every candidate ties, so the unrotated image wins.
+    public void DetectSkewAngle_Breaks_Ties_Like_A_Sequential_Search(int firstY, int secondY, double expected)
+    {
+        // Two ink pixels: the score of every angle is 2 or 4, so nearly all candidates tie. The expected angles were
+        // recorded from the original one-angle-at-a-time search.
+        var image = new RasterImage(200, 200, PixelFormat.Gray8);
+        image.Data.Fill(255);
+        image.GetRowSpan(firstY)[90] = 0;
+        image.GetRowSpan(secondY)[110] = 0;
+
+        Assert.Equal(expected, image.DetectSkewAngleCore(15.0, workers: 1));
+        for (int run = 0; run < 20; run++)
+        {
+            Assert.Equal(expected, image.DetectSkewAngleCore(15.0, workers: 8));
+        }
+    }
+
     // ---------------------------------------------------------------- Regressions: edge cases
 
     [Fact]
