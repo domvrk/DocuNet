@@ -67,7 +67,7 @@ public sealed partial class RasterImage
             return CopyImageWithZeroPadding();
         }
 
-        return new RasterImage(Width, Height, Format, RasterFilters.BoxBlur(this, radius), DpiX, DpiY)
+        return new RasterImage(Width, Height, Format, RasterAverages.BoxBlur(this, radius), DpiX, DpiY)
         {
             IccProfileData = IccProfileData,
             ExifProfileData = ExifProfileData,
@@ -289,7 +289,7 @@ public sealed partial class RasterImage
         }
 
         RasterImage result = CreateSameShape();
-        int channels = RasterFilters.IntegerLanes(Format);
+        int channels = RasterAverages.IntegerLanes(Format);
         int blocksX = (int)(((long)Width + blockSize - 1) / blockSize);
         long[] ints = new long[Width * channels];
         long[] blockSums = new long[blocksX * channels];
@@ -302,7 +302,7 @@ public sealed partial class RasterImage
             Array.Clear(blockSums);
             for (int y = (int)top; y < top + bandHeight; y++)
             {
-                RasterFilters.DecodeIntegers(this, y, ints);
+                RasterAverages.DecodeIntegers(this, y, ints);
                 for (int x = 0; x < Width; x++)
                 {
                     int b = (x / blockSize) * channels;
@@ -322,7 +322,7 @@ public sealed partial class RasterImage
                 blockSums.AsSpan(bx * channels, channels).CopyTo(pixelSums);
                 for (int x = (int)left; x < left + blockWidth; x++)
                 {
-                    RasterFilters.WritePixelAverage(pixelSums, Format, count, firstRow, x);
+                    RasterAverages.WritePixelAverage(pixelSums, Format, count, firstRow, x);
                 }
             }
 
@@ -518,7 +518,7 @@ public sealed partial class RasterImage
         }
 
         RasterImage result = CreateSameShape();
-        RasterFilters.Correlate(this, kernel, kernelWidth, kernelHeight, (y, row) => RasterFilters.EncodeRow(row, Format, result.GetRowSpan(y), Width));
+        RasterFilters.Correlate(this, kernel, kernelWidth, kernelHeight, (y, row) => RasterConvolutionKernels.EncodeRow(row, Format, result.GetRowSpan(y), Width));
         return result;
     }
 }
