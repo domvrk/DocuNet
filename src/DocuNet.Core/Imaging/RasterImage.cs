@@ -304,6 +304,12 @@ public sealed partial class RasterImage
         byte monoThreshold)
     {
         // Fast paths for the most common pairs; fallback handles every remaining pair cleanly.
+        if (dstFormat == PixelFormat.Mono1)
+        {
+            RasterGray.ToMono1(src, srcFormat, dst, width, monoThreshold);
+            return;
+        }
+
         if (srcFormat == PixelFormat.Rgb24 && dstFormat == PixelFormat.Rgba32)
         {
             RasterSimd.Rgb24ToRgba32(src, dst, width);
@@ -334,7 +340,7 @@ public sealed partial class RasterImage
 
         if (srcFormat.IsExtended() || dstFormat.IsExtended())
         {
-            ConvertExtendedScanline(src, srcFormat, dst, dstFormat, width, monoThreshold);
+            ConvertExtendedScanline(src, srcFormat, dst, dstFormat, width);
             return;
         }
 
@@ -366,12 +372,6 @@ public sealed partial class RasterImage
                 case PixelFormat.Gray8:
                     dst[x] = pixel.ToGray8();
                     break;
-                case PixelFormat.Mono1:
-                    if (pixel.ToGray8() >= monoThreshold)
-                    {
-                        dst[x >> 3] |= (byte)(1 << (7 - (x & 7)));
-                    }
-                    break;
                 default:
                     throw new InvalidOperationException($"Unsupported destination format: {dstFormat}");
             }
@@ -384,7 +384,7 @@ public sealed partial class RasterImage
     /// go pixel by pixel through <see cref="Rgba64Color"/> when either side is 16-bit, and <see cref="RgbaColor"/> otherwise.
     /// </summary>
     private static void ConvertExtendedScanline(
-        ReadOnlySpan<byte> src, PixelFormat srcFormat, Span<byte> dst, PixelFormat dstFormat, int width, byte monoThreshold)
+        ReadOnlySpan<byte> src, PixelFormat srcFormat, Span<byte> dst, PixelFormat dstFormat, int width)
     {
         switch ((srcFormat, dstFormat))
         {
@@ -418,7 +418,7 @@ public sealed partial class RasterImage
         {
             for (int x = 0; x < width; x++)
             {
-                PixelAccess.Write64(dst, dstFormat, x, PixelAccess.Read64(src, srcFormat, x), monoThreshold);
+                PixelAccess.Write64(dst, dstFormat, x, PixelAccess.Read64(src, srcFormat, x));
             }
 
             return;
@@ -426,7 +426,7 @@ public sealed partial class RasterImage
 
         for (int x = 0; x < width; x++)
         {
-            PixelAccess.Write(dst, dstFormat, x, PixelAccess.Read(src, srcFormat, x), monoThreshold);
+            PixelAccess.Write(dst, dstFormat, x, PixelAccess.Read(src, srcFormat, x));
         }
     }
 
