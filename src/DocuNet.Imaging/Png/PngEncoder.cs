@@ -13,6 +13,9 @@ internal static class PngEncoder
 {
     private const int MaxIdatChunk = 256 * 1024;
 
+    /// <summary>How many bytes of 16-bit samples are swapped between two cancellation checks.</summary>
+    private const int CancellationCheckBytes = 1024 * 1024;
+
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
     public static void Encode(RasterImage image, Stream output, CancellationToken cancellationToken = default)
     {
@@ -73,10 +76,11 @@ internal static class PngEncoder
         WriteChunk(output, "pHYs"u8, phys);
 
         // PNG stores 16-bit samples big-endian; the RasterImage formats are little-endian, so the rows are byte-swapped.
-        RasterImage samples = bitDepth == 16 ? SwapSampleBytes(image) : image;
-        byte[] compressed = ImageIO.ZlibCompress(FilterRows(samples, bytesPerPixel, adaptive: bitDepth >= 8, cancellationToken), cancellationToken);
+        RasterImage samples = bitDepth == 16 ? SwapSampleBytes(image, cancellationToken) : image;
+        byte[] compressed = CompressRows(samples, bytesPerPixel, adaptive: bitDepth >= 8, cancellationToken);
         for (int offset = 0; offset < compressed.Length; offset += MaxIdatChunk)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             WriteChunk(output, "IDAT"u8, compressed.AsSpan(offset, Math.Min(MaxIdatChunk, compressed.Length - offset)));
         }
 
@@ -84,11 +88,16 @@ internal static class PngEncoder
     }
 
     /// <summary>A pixel-only copy of a 16-bit image with the two bytes of every sample swapped (little- to big-endian).</summary>
-    private static RasterImage SwapSampleBytes(RasterImage image)
+    private static RasterImage SwapSampleBytes(RasterImage image, CancellationToken cancellationToken)
     {
         byte[] swapped = image.ReadOnlyData[..image.Format.CalculateBufferSize(image.Width, image.Height)].ToArray();
         for (int i = 0; i + 1 < swapped.Length; i += 2)
         {
+            if (i % CancellationCheckBytes == 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
             (swapped[i], swapped[i + 1]) = (swapped[i + 1], swapped[i]);
         }
 
@@ -122,22 +131,50 @@ internal static class PngEncoder
     private static uint DpiToPixelsPerMetre(double dpi) => (uint)Math.Clamp(Math.Round(dpi / 0.0254), 1, uint.MaxValue);
 
     /// <summary>
-    /// Prefixes every row with a filter type. For 8- and 16-bit data each row uses whichever of the five filters gives the
+    /// The zlib stream of all filtered rows. Those of a large image are filtered and compressed in blocks, on several cores;
+    /// its bytes do not depend on how many.
+    /// </summary>
+    private static byte[] CompressRows(RasterImage image, int bpp, bool adaptive, CancellationToken cancellationToken)
+    {
+        byte[]? compressed = ParallelDeflate.TryCompress(
+            image.Stride + 1,
+            image.Height,
+            Environment.ProcessorCount,
+            (long)PngFilters.Count * image.Stride,
+            () => CreateCandidates(image.Stride),
+            (startRow, endRow, candidates, result) => FilterRows(image, bpp, adaptive, startRow, endRow, candidates, result, cancellationToken),
+            cancellationToken);
+        if (compressed is not null)
+        {
+            return compressed;
+        }
+
+        byte[] rows = new byte[checked((image.Stride + 1) * image.Height)];
+        FilterRows(image, bpp, adaptive, 0, image.Height, CreateCandidates(image.Stride), rows, cancellationToken);
+        return ImageIO.ZlibCompress(rows, cancellationToken);
+    }
+
+    /// <summary>A buffer for one row under each of the five filters.</summary>
+    private static byte[][] CreateCandidates(int stride) =>
+        [new byte[stride], new byte[stride], new byte[stride], new byte[stride], new byte[stride]];
+
+    /// <summary>
+    /// Prefixes every row from <paramref name="startRow"/> to before <paramref name="endRow"/> with a filter type.
+    /// For 8- and 16-bit data each row uses whichever of the five filters gives the
     /// smallest sum of absolute (signed) residuals, the heuristic recommended by the PNG specification; sub-byte
     /// images use filter 0, which compresses best for them.
     /// </summary>
-    private static byte[] FilterRows(RasterImage image, int bpp, bool adaptive, CancellationToken cancellationToken)
+    private static void FilterRows(
+        RasterImage image, int bpp, bool adaptive, int startRow, int endRow, byte[][] candidates, Span<byte> result, CancellationToken cancellationToken)
     {
         int stride = image.Stride;
-        byte[] result = new byte[checked((stride + 1) * image.Height)];
-        byte[][] candidates = [new byte[stride], new byte[stride], new byte[stride], new byte[stride], new byte[stride]];
-        ReadOnlySpan<byte> prior = new byte[stride];
+        ReadOnlySpan<byte> prior = startRow == 0 ? new byte[stride] : image.GetReadOnlyRowSpan(startRow - 1);
 
-        for (int y = 0; y < image.Height; y++)
+        for (int y = startRow; y < endRow; y++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             ReadOnlySpan<byte> row = image.GetReadOnlyRowSpan(y);
-            Span<byte> target = result.AsSpan(y * (stride + 1), stride + 1);
+            Span<byte> target = result.Slice((y - startRow) * (stride + 1), stride + 1);
 
             int best = 0;
             if (adaptive)
@@ -145,6 +182,7 @@ internal static class PngEncoder
                 long bestScore = long.MaxValue;
                 for (int filter = 0; filter < PngFilters.Count; filter++)
                 {
+                    cancellationToken.ThrowIfCancellationRequested(); // a row can be many megabytes
                     PngFilters.Apply(filter, row, prior, bpp, candidates[filter]);
                     long score = PngFilters.Score(candidates[filter]);
                     if (score < bestScore)
@@ -164,8 +202,6 @@ internal static class PngEncoder
             target[0] = (byte)best;
             prior = row;
         }
-
-        return result;
     }
 
     private static void WriteChunk(Stream output, ReadOnlySpan<byte> type, ReadOnlySpan<byte> data)
