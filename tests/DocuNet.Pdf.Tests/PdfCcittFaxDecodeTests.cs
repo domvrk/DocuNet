@@ -103,7 +103,7 @@ public sealed class PdfCcittFaxDecodeTests
         entries.RemoveAll(e => e.Key is "Filter" or "DecodeParms" or "BitsPerComponent");
         entries.Add(("Filter", A(N("FlateDecode"), N("CCITTFaxDecode"))));
         entries.Add(("DecodeParms", A(PdfNull.Instance, D(("K", I(-1)), ("Columns", I(Size))))));
-        AssertPixelsEqual(Scan, Extract(entries, Zlib(CcittGroup4.Encode(Scan))));
+        AssertPixelsEqual(Scan, Extract(entries, TestHelpers.ZlibCompress(CcittGroup4.Encode(Scan))));
 
         // The abbreviated filter name of inline-image syntax.
         entries = CcittEntries();
@@ -316,14 +316,14 @@ public sealed class PdfCcittFaxDecodeTests
         return entries;
     }
 
-    private static void AssertRejected(List<(string Key, PdfObject Value)> entries, byte[] data, string messagePart)
+    internal static void AssertRejected(List<(string Key, PdfObject Value)> entries, byte[] data, string messagePart)
     {
         var ex = Assert.Throws<PdfParseException>(() => Extract(entries, data));
         Assert.Contains(messagePart, ex.Message, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>Asserts that <paramref name="image"/> appears 1:1 at (25, 25) of a 100 x 100 render, white elsewhere.</summary>
-    private static void AssertPlacedAt(RasterImage page, RasterImage image, RgbaColor white, RgbaColor black)
+    internal static void AssertPlacedAt(RasterImage page, RasterImage image, RgbaColor white, RgbaColor black)
     {
         for (int y = 0; y < page.Height; y++)
         {
@@ -339,7 +339,7 @@ public sealed class PdfCcittFaxDecodeTests
         }
     }
 
-    private static RasterImage BuildScan()
+    internal static RasterImage BuildScan()
     {
         var image = new RasterImage(Size, Size, PixelFormat.Mono1);
         for (int y = 0; y < Size; y++)
@@ -356,7 +356,7 @@ public sealed class PdfCcittFaxDecodeTests
         return image;
     }
 
-    private static RasterImage Invert(RasterImage image)
+    internal static RasterImage Invert(RasterImage image)
     {
         var result = new RasterImage(image.Width, image.Height, PixelFormat.Mono1);
         for (int y = 0; y < image.Height; y++)
@@ -370,7 +370,7 @@ public sealed class PdfCcittFaxDecodeTests
         return result;
     }
 
-    private static void AssertTopRowsThenWhite(RasterImage source, int rows, RasterImage actual)
+    internal static void AssertTopRowsThenWhite(RasterImage source, int rows, RasterImage actual)
     {
         for (int y = 0; y < source.Height; y++)
         {
@@ -381,17 +381,6 @@ public sealed class PdfCcittFaxDecodeTests
         }
     }
 
-    private static RasterImage Crop(RasterImage image, int rows) =>
+    internal static RasterImage Crop(RasterImage image, int rows) =>
         new(image.Width, rows, PixelFormat.Mono1, image.ReadOnlyData[..(image.Stride * rows)].ToArray());
-
-    private static byte[] Zlib(byte[] data)
-    {
-        using var output = new MemoryStream();
-        using (var zlib = new ZLibStream(output, CompressionLevel.Optimal, leaveOpen: true))
-        {
-            zlib.Write(data);
-        }
-
-        return output.ToArray();
-    }
 }

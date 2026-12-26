@@ -557,28 +557,14 @@ public sealed class PngCodecTests
         return Assemble(chunks);
     }
 
-    private static void WriteChunk(Stream output, ReadOnlySpan<byte> type, byte[] data)
-    {
-        byte[] length = new byte[4];
-        BinaryPrimitives.WriteInt32BigEndian(length, data.Length);
-        output.Write(length);
-        output.Write(type);
-        output.Write(data);
-        byte[] crc = new byte[4];
-        BinaryPrimitives.WriteUInt32BigEndian(crc, ReferenceCrc32([.. type, .. data]));
-        output.Write(crc);
-    }
+    private static void WriteChunk(Stream output, ReadOnlySpan<byte> type, byte[] data) =>
+        PngTestWriter.WriteChunk(output, type, data);
 
     /// <summary>Inserts a chunk before the first chunk of type <paramref name="before"/>, optionally with a wrong CRC.</summary>
     private static byte[] InsertChunkWithCrc(byte[] png, string before, string type, byte[] data, bool corruptCrc)
     {
         int at = FindChunk(png, before);
-        byte[] chunk = new byte[12 + data.Length];
-        BinaryPrimitives.WriteUInt32BigEndian(chunk, (uint)data.Length);
-        System.Text.Encoding.ASCII.GetBytes(type, chunk.AsSpan(4));
-        data.CopyTo(chunk, 8);
-        uint crc = ReferenceCrc32(chunk.AsSpan(4, 4 + data.Length));
-        BinaryPrimitives.WriteUInt32BigEndian(chunk.AsSpan(8 + data.Length), corruptCrc ? ~crc : crc);
+        byte[] chunk = PngTestWriter.BuildChunk(type, data, corruptCrc);
         return [.. png[..at], .. chunk, .. png[at..]];
     }
 

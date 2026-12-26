@@ -15,4 +15,9 @@
     <ProjectReference Include="..\..\src\DocuNet.Imaging\DocuNet.Imaging.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- Synthetic EXIF profile builders shared with the core tests. -->
+    <Compile Include="..\DocuNet.Core.Tests\ExifTestProfiles.cs" Link="ExifTestProfiles.cs" />
+  </ItemGroup>
+
 </Project>

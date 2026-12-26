@@ -156,15 +156,6 @@ public sealed class PdfIdentifyTests
     private static PdfIndirectReference WriteGrayPixel(PdfWriter writer) =>
         writer.WriteObject(new PdfStream(D([.. ImageHeader(1, 1, N("DeviceGray"), 8)]), new byte[] { 128 }));
 
-    private static byte[] EmptyPdf()
-    {
-        using var output = new MemoryStream();
-        var writer = new PdfWriter(output);
-        PdfIndirectReference pages = writer.WriteObject(D(("Type", N("Pages")), ("Kids", A()), ("Count", I(0))));
-        writer.Finish(writer.WriteObject(D(("Type", N("Catalog")), ("Pages", pages))));
-        return output.ToArray();
-    }
-
     private static byte[] Sample(string name)
     {
         RasterImage image = Pattern(60, 40, PixelFormat.Rgb24, dpiX: 144, dpiY: 144);

@@ -1084,41 +1084,7 @@ internal static class HtmlFuzz
             [0xC0, 0x80], [0xED, 0xA0, 0x80], [0xF4, 0x90, 0x80, 0x80], [0x80], [0xBF, 0xBF], [0xFF, 0xFE], [0xFE, 0xFF], [0xEF, 0xBB, 0xBF],
             [0x00], [0x00, 0x00], [0xE2, 0x82], [0xF0, 0x9F, 0x98], [0xC3], [0xFF], [0x85], [0xE2, 0x80, 0xA8], [0x3C, 0x00],
         ];
-        switch (rng.Next(5))
-        {
-            case 0:
-                return source[..rng.Next(source.Length + 1)];
-            case 1:
-            {
-                byte[] copy = [.. source];
-                int flips = rng.Next(1, 9);
-                for (int i = 0; i < flips && copy.Length > 0; i++)
-                {
-                    copy[rng.Next(copy.Length)] = (byte)rng.Next(256);
-                }
-
-                return copy;
-            }
-
-            case 2:
-            {
-                if (source.Length == 0)
-                {
-                    return source;
-                }
-
-                int start = rng.Next(source.Length);
-                int removeLength = rng.Next(1, Math.Min(64, source.Length - start) + 1);
-                return [.. source.AsSpan(0, start), .. source.AsSpan(start + removeLength)];
-            }
-
-            default:
-            {
-                int at = rng.Next(source.Length + 1);
-                byte[] insert = rng.Next(3) == 0 ? RandomBytes(rng, rng.Next(1, 32)) : Pick(rng, inserts);
-                return [.. source.AsSpan(0, at), .. insert, .. source.AsSpan(at)];
-            }
-        }
+        return TestHelpers.MutateBytes(source, rng, inserts);
     }
 
     private static byte[] RandomBytes(Random rng, int length)
@@ -1823,25 +1789,10 @@ internal static class HtmlFuzz
             System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(length, data.Length);
             byte[] typed = [.. Encoding.ASCII.GetBytes(type), .. data];
             byte[] crc = new byte[4];
-            System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(crc, Crc32(typed));
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(crc, TestHelpers.Crc32(typed));
             stream.Write(length);
             stream.Write(typed);
             stream.Write(crc);
-        }
-
-        static uint Crc32(byte[] data)
-        {
-            uint crc = 0xFFFFFFFF;
-            foreach (byte b in data)
-            {
-                crc ^= b;
-                for (int k = 0; k < 8; k++)
-                {
-                    crc = (crc & 1) != 0 ? 0xEDB88320 ^ (crc >> 1) : crc >> 1;
-                }
-            }
-
-            return ~crc;
         }
     }
 

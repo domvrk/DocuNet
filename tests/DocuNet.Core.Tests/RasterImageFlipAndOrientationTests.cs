@@ -1,6 +1,9 @@
 using System.Buffers.Binary;
 using DocuNet.Core.Imaging;
 using Xunit;
+using static DocuNet.Core.Tests.ExifTestProfiles;
+using static DocuNet.Core.Tests.RasterImageLayoutTests;
+using static DocuNet.Core.Tests.RasterImageRotationTests;
 
 namespace DocuNet.Core.Tests;
 
@@ -686,55 +689,8 @@ public sealed class RasterImageFlipAndOrientationTests
     /// An EXIF profile whose IFD0 holds a Make tag (ASCII "DocuNet", out of line at the end) and, unless null, an
     /// Orientation tag.
     /// </summary>
-    internal static byte[] ExifWithMakeTag(ExifOrientation? orientation, bool bigEndian)
-    {
-        int entries = orientation is null ? 1 : 2;
-        int ifdSize = 2 + (entries * 12) + 4;
-        byte[] exif = new byte[8 + ifdSize + 8];
-        exif[0] = exif[1] = bigEndian ? (byte)'M' : (byte)'I';
-        WriteU16(exif.AsSpan(2), 42, bigEndian);
-        WriteU32(exif.AsSpan(4), 8, bigEndian);
-        WriteU16(exif.AsSpan(8), (ushort)entries, bigEndian);
-        int valueOffset = 8 + ifdSize;
-        WriteU16(exif.AsSpan(10), 0x010F, bigEndian); // Make
-        WriteU16(exif.AsSpan(12), 2, bigEndian); // ASCII
-        WriteU32(exif.AsSpan(14), 8, bigEndian);
-        WriteU32(exif.AsSpan(18), (uint)valueOffset, bigEndian);
-        if (orientation is { } value)
-        {
-            WriteU16(exif.AsSpan(22), ExifMetadata.OrientationTag, bigEndian);
-            WriteU16(exif.AsSpan(24), 3, bigEndian);
-            WriteU32(exif.AsSpan(26), 1, bigEndian);
-            WriteU16(exif.AsSpan(30), (ushort)value, bigEndian);
-        }
-
-        "DocuNet\0"u8.CopyTo(exif.AsSpan(valueOffset));
-        return exif;
-    }
-
-    private static void WriteU16(Span<byte> data, ushort value, bool bigEndian)
-    {
-        if (bigEndian)
-        {
-            BinaryPrimitives.WriteUInt16BigEndian(data, value);
-        }
-        else
-        {
-            BinaryPrimitives.WriteUInt16LittleEndian(data, value);
-        }
-    }
-
-    private static void WriteU32(Span<byte> data, uint value, bool bigEndian)
-    {
-        if (bigEndian)
-        {
-            BinaryPrimitives.WriteUInt32BigEndian(data, value);
-        }
-        else
-        {
-            BinaryPrimitives.WriteUInt32LittleEndian(data, value);
-        }
-    }
+    internal static byte[] ExifWithMakeTag(ExifOrientation? orientation, bool bigEndian) =>
+        ExifTestProfiles.ExifWithMakeTag(orientation, bigEndian);
 
     /// <summary>Sets every Mono1 padding bit, so a result that copies padding through shows up.</summary>
     private static RasterImage DirtyPadding(RasterImage image)
@@ -749,30 +705,5 @@ public sealed class RasterImageFlipAndOrientationTests
         }
 
         return image;
-    }
-
-    private static string RawPixel(RasterImage image, int x, int y)
-    {
-        ReadOnlySpan<byte> row = image.GetReadOnlyRowSpan(y);
-        return image.Format switch
-        {
-            PixelFormat.Mono1 => ((row[x >> 3] >> (7 - (x & 7))) & 1).ToString(System.Globalization.CultureInfo.InvariantCulture),
-            _ => Convert.ToHexString(row.Slice(x * image.Format.GetBitsPerPixel() / 8, image.Format.GetBitsPerPixel() / 8)),
-        };
-    }
-
-    private static void AssertMono1PaddingIsZero(RasterImage image)
-    {
-        int padBits = (image.Stride * 8) - image.Width;
-        if (image.Format != PixelFormat.Mono1 || padBits == 0)
-        {
-            return;
-        }
-
-        byte padMask = (byte)((1 << padBits) - 1);
-        for (int y = 0; y < image.Height; y++)
-        {
-            Assert.Equal(0, image.GetReadOnlyRowSpan(y)[^1] & padMask);
-        }
     }
 }

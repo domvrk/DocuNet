@@ -146,7 +146,7 @@ public sealed class InputLimitTests
         Assert.True(exception.IsLimitExceeded, exception.Message);
 
     private static Stream Input(byte[] data, bool seekable) =>
-        seekable ? new MemoryStream(data, writable: false) : new NonSeekableStream(data);
+        seekable ? new MemoryStream(data, writable: false) : new NonSeekableStream(data, maxChunkSize: 7001);
 
     private static async Task<byte[]> ReadAll(byte[] data, ImageDecodeLimits limits, bool seekable, bool asynchronous)
     {
@@ -164,42 +164,6 @@ public sealed class InputLimitTests
         return asynchronous
             ? await TiffByteSource.OpenAsync(input, limits, CancellationToken.None)
             : TiffByteSource.Open(input, limits);
-    }
-
-    /// <summary>A non-seekable stream serving odd-sized chunks, with synchronous and asynchronous reads.</summary>
-    private sealed class NonSeekableStream(byte[] data) : Stream
-    {
-        private readonly MemoryStream _inner = new(data, writable: false);
-
-        public override bool CanRead => true;
-
-        public override bool CanSeek => false;
-
-        public override bool CanWrite => false;
-
-        public override long Length => throw new NotSupportedException();
-
-        public override long Position
-        {
-            get => throw new NotSupportedException();
-            set => throw new NotSupportedException();
-        }
-
-        public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, Math.Min(count, 7001));
-
-        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
-            ValueTask.FromResult(_inner.Read(buffer.Span[..Math.Min(buffer.Length, 7001)]));
-
-        public override void Flush()
-        {
-            // Read-only.
-        }
-
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-
-        public override void SetLength(long value) => throw new NotSupportedException();
-
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     /// <summary>A seekable stream that reports <paramref name="length"/> bytes and counts reads (serving zeros).</summary>

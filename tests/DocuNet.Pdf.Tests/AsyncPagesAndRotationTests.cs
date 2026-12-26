@@ -218,12 +218,7 @@ public sealed class AsyncPagesAndRotationTests
         _ => new TiffCodec(),
     };
 
-    private static RasterImage[] MixedPages() =>
-    [
-        Pattern(31, 17, PixelFormat.Rgb24, 300, 300),
-        Pattern(12, 40, PixelFormat.Gray8, 200, 100),
-        Pattern(45, 9, PixelFormat.Mono1, 72, 72),
-    ];
+    private static RasterImage[] MixedPages() => ThreePages();
 
     private static T Add<T>(List<T> outputs, T stream, int index)
         where T : Stream

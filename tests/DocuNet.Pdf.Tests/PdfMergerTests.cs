@@ -984,14 +984,4 @@ public sealed class PdfMergerTests
         writer.Finish(catalog);
         return output.ToArray();
     }
-
-    private static byte[] EmptyPdf()
-    {
-        using var output = new MemoryStream();
-        var writer = new PdfWriter(output);
-        PdfIndirectReference root = writer.WriteObject(D(("Type", N("Pages")), ("Kids", A()), ("Count", I(0))));
-        PdfIndirectReference catalog = writer.WriteObject(D(("Type", N("Catalog")), ("Pages", root)));
-        writer.Finish(catalog);
-        return output.ToArray();
-    }
 }

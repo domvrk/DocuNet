@@ -188,32 +188,7 @@ public sealed class StreamingTiffConversionTests
     {
         // Each page checks, while it is being rendered, that the previous page's raster is already unreachable.
         const int pageCount = 3;
-        var previous = new WeakReference?[pageCount];
-        var stillAlive = new List<int>();
-        var pages = new List<DocumentPage>();
-        for (int i = 0; i < pageCount; i++)
-        {
-            int index = i;
-            pages.Add(DocumentPage.FromVector(72, 72, _ =>
-            {
-                if (index > 0)
-                {
-#pragma warning disable S1215 // the test is about reachability: it must force a collection
-                    GC.Collect();
-                    GC.WaitForPendingFinalizers();
-                    GC.Collect();
-#pragma warning restore S1215
-                    if (previous[index - 1]!.IsAlive)
-                    {
-                        stillAlive.Add(index - 1);
-                    }
-                }
-
-                RasterImage image = Pattern(64, 64, PixelFormat.Rgb24);
-                previous[index] = new WeakReference(image);
-                return image;
-            }));
-        }
+        (List<DocumentPage> pages, List<int> stillAlive) = CreateReachabilityTrackingPages(pageCount);
 
         using var document = new Document(pages, DocumentFormat.Tiff);
         using var pdf = new MemoryStream();
@@ -240,19 +215,5 @@ public sealed class StreamingTiffConversionTests
         using Document decoded = new TiffCodec(limits).Decode(input);
 
         AssertPixelsEqual(image, Assert.Single(decoded.Pages).RenderToRaster());
-    }
-
-    private static RasterImage[] ThreePages() =>
-    [
-        Pattern(31, 17, PixelFormat.Rgb24, 300, 300),
-        Pattern(12, 40, PixelFormat.Gray8, 200, 100),
-        Pattern(45, 9, PixelFormat.Mono1, 72, 72),
-    ];
-
-    private static RasterImage Noise(int width, int height, int seed)
-    {
-        var image = new RasterImage(width, height, PixelFormat.Rgb24, 150, 150);
-        new Random(seed).NextBytes(image.Data);
-        return image;
     }
 }

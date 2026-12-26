@@ -283,33 +283,12 @@ public sealed class StreamingPdfSourceTests
         return (builder.ToArray(), pages);
     }
 
-    private static RasterImage Noise(int width, int height, int seed)
-    {
-        var image = new RasterImage(width, height, PixelFormat.Rgb24, 72, 72);
-        var random = new Random(seed);
-        for (int y = 0; y < height; y++)
-        {
-            random.NextBytes(image.GetRowSpan(y));
-        }
-
-        return image;
-    }
+    private static RasterImage Noise(int width, int height, int seed) =>
+        PdfImageTestHelpers.Noise(width, height, seed, dpiX: 72, dpiY: 72);
 
     /// <summary>The <see cref="PdfDocument"/> a decoded <see cref="Document"/> owns as its backing resource.</summary>
     private static PdfDocument BackingPdf(Document document) =>
         (PdfDocument)typeof(Document).GetField("_backingResource", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(document)!;
 
-    private static string FindTestData(string name)
-    {
-        for (DirectoryInfo? dir = new(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
-        {
-            string candidate = Path.Combine(dir.FullName, "test-data", name);
-            if (Directory.Exists(candidate))
-            {
-                return candidate;
-            }
-        }
-
-        throw new DirectoryNotFoundException($"Could not locate test-data/{name} above {AppContext.BaseDirectory}");
-    }
+    private static string FindTestData(string name) => TestHelpers.FindTestDataDirectory(name);
 }

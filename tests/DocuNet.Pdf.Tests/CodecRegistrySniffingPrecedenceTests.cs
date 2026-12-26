@@ -15,8 +15,6 @@ namespace DocuNet.Pdf.Tests;
 /// </summary>
 public sealed class CodecRegistrySniffingPrecedenceTests
 {
-    private static readonly uint[] CrcTable = BuildCrcTable();
-
     [Theory]
     [InlineData(DocumentFormat.Png, false)]
     [InlineData(DocumentFormat.Png, true)]
@@ -93,38 +91,10 @@ public sealed class CodecRegistrySniffingPrecedenceTests
         BinaryPrimitives.WriteUInt32BigEndian(chunk, (uint)text.Length);
         "tEXt"u8.CopyTo(chunk.AsSpan(4));
         text.CopyTo(chunk, 8);
-        BinaryPrimitives.WriteUInt32BigEndian(chunk.AsSpan(8 + text.Length), Crc(chunk.AsSpan(4, 4 + text.Length)));
+        BinaryPrimitives.WriteUInt32BigEndian(chunk.AsSpan(8 + text.Length), TestHelpers.Crc32(chunk.AsSpan(4, 4 + text.Length)));
 
         byte[] result = [.. png.AsSpan(0, ihdrEnd), .. chunk, .. png.AsSpan(ihdrEnd)];
         markerOffset = result.AsSpan().IndexOf("%PDF-1.7"u8);
         return result;
-    }
-
-    private static uint Crc(ReadOnlySpan<byte> data)
-    {
-        uint crc = 0xFFFFFFFF;
-        foreach (byte b in data)
-        {
-            crc = CrcTable[(crc ^ b) & 0xFF] ^ (crc >> 8);
-        }
-
-        return crc ^ 0xFFFFFFFF;
-    }
-
-    private static uint[] BuildCrcTable()
-    {
-        uint[] table = new uint[256];
-        for (uint n = 0; n < 256; n++)
-        {
-            uint c = n;
-            for (int k = 0; k < 8; k++)
-            {
-                c = (c & 1) != 0 ? 0xEDB88320 ^ (c >> 1) : c >> 1;
-            }
-
-            table[n] = c;
-        }
-
-        return table;
     }
 }

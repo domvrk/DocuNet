@@ -80,7 +80,7 @@ public sealed class IccFuzzTests
             }
 
             FixPngCrcs(mutated);
-            RasterImage decoded = DecodeRaster(new PngCodec(), mutated);
+            RasterImage decoded = DecodeSingle(new PngCodec(), mutated);
             AssertSameImage(source, decoded);
             Assert.True(!decoded.HasIccProfile || IccProfile.IsCompatible(decoded.IccProfile, decoded.Format), $"png #{i}");
         }
@@ -106,28 +106,16 @@ public sealed class IccFuzzTests
         foreach (byte[] variant in new[] { badMethod, noName, noTerminator, truncatedZlib })
         {
             FixPngCrcs(variant);
-            RasterImage decoded = DecodeRaster(new PngCodec(), variant);
+            RasterImage decoded = DecodeSingle(new PngCodec(), variant);
             AssertSameImage(source, decoded);
             Assert.False(decoded.HasIccProfile);
         }
 
         // A decompression bomb in iCCP stops at the budget.
-        byte[] bomb = InsertPngChunkAfterHeader(png, "iCCP"u8, [.. "bomb"u8, 0, 0, .. Zlib(new byte[5_000_000])]);
-        RasterImage first = DecodeRaster(new PngCodec(), bomb);
+        byte[] bomb = PngTestWriter.InsertChunksAfterIhdr(png, ("iCCP", [.. "bomb"u8, 0, 0, .. Zlib(new byte[5_000_000])]));
+        RasterImage first = DecodeSingle(new PngCodec(), bomb);
         Assert.False(first.HasIccProfile); // the first iCCP wins, and it is over the 4 MiB budget
         AssertSameImage(source, first);
-    }
-
-    /// <summary>Inserts a chunk right after IHDR (8-byte signature + 25-byte IHDR chunk) and fixes every CRC.</summary>
-    private static byte[] InsertPngChunkAfterHeader(byte[] png, ReadOnlySpan<byte> type, byte[] body)
-    {
-        byte[] chunk = new byte[12 + body.Length];
-        BinaryPrimitives.WriteInt32BigEndian(chunk, body.Length);
-        type.CopyTo(chunk.AsSpan(4));
-        body.CopyTo(chunk, 8);
-        byte[] result = [.. png.AsSpan(0, 33), .. chunk, .. png.AsSpan(33)];
-        FixPngCrcs(result);
-        return result;
     }
 
     public static TheoryData<string> BrokenJpegChunkSets() =>
@@ -176,7 +164,7 @@ public sealed class IccFuzzTests
                 break;
         }
 
-        RasterImage decoded = DecodeRaster(new JpegCodec(limits), broken);
+        RasterImage decoded = DecodeSingle(new JpegCodec(limits), broken);
         Assert.False(decoded.HasIccProfile, kind);
         AssertSameImage(expected, decoded);
     }
@@ -193,7 +181,7 @@ public sealed class IccFuzzTests
         int afterLast = icc[2].Start + icc[2].Length - icc[0].Length;
         reordered = Insert(reordered, afterLast, chunk1);
 
-        RasterImage decoded = DecodeRaster(new JpegCodec(), reordered);
+        RasterImage decoded = DecodeSingle(new JpegCodec(), reordered);
         AssertSameImage(expected, decoded);
         Assert.Equal(LargeProfile(), decoded.IccProfile.ToArray());
     }
@@ -215,7 +203,7 @@ public sealed class IccFuzzTests
             int position = rng.Next(3) == 0 ? headerStart + rng.Next(2) : segment.Start + 4 + rng.Next(segment.Length - 4);
             mutated[position] = (byte)rng.Next(256);
 
-            RasterImage decoded = DecodeRaster(new JpegCodec(), mutated);
+            RasterImage decoded = DecodeSingle(new JpegCodec(), mutated);
             AssertSameImage(expected, decoded);
             Assert.True(!decoded.HasIccProfile || IccProfile.IsCompatible(decoded.IccProfile, decoded.Format), $"jpeg #{i}");
         }
@@ -242,7 +230,7 @@ public sealed class IccFuzzTests
 
         foreach (byte[] variant in new[] { wrongType, hugeCount, outsideFile, garbageProfile })
         {
-            RasterImage decoded = DecodeRaster(new TiffCodec(), variant);
+            RasterImage decoded = DecodeSingle(new TiffCodec(), variant);
             AssertSameImage(source, decoded);
             Assert.False(decoded.HasIccProfile);
         }
@@ -250,10 +238,10 @@ public sealed class IccFuzzTests
         // BYTE is accepted as well as UNDEFINED.
         byte[] byteType = (byte[])tiff.Clone();
         BinaryPrimitives.WriteUInt16LittleEndian(byteType.AsSpan(entry + 2), 1);
-        Assert.Equal(Srgb(), DecodeRaster(new TiffCodec(), byteType).IccProfile.ToArray());
+        Assert.Equal(Srgb(), DecodeSingle(new TiffCodec(), byteType).IccProfile.ToArray());
 
         // Over the budget: ignored without reading it.
-        Assert.False(DecodeRaster(new TiffCodec(new ImageDecodeLimits { MaxIccProfileBytes = 64 }), tiff).HasIccProfile);
+        Assert.False(DecodeSingle(new TiffCodec(new ImageDecodeLimits { MaxIccProfileBytes = 64 }), tiff).HasIccProfile);
     }
 
     [Fact]
@@ -274,7 +262,7 @@ public sealed class IccFuzzTests
                 : (int)valueOffset + rng.Next(profileLength);
             mutated[position] = (byte)rng.Next(256);
 
-            RasterImage decoded = DecodeRaster(new TiffCodec(), mutated);
+            RasterImage decoded = DecodeSingle(new TiffCodec(), mutated);
             AssertSameImage(source, decoded);
             if (decoded.HasIccProfile)
             {
@@ -328,7 +316,7 @@ public sealed class IccFuzzTests
         RasterImage source = Smooth(24, 16, PixelFormat.Rgb24);
         byte[] jpeg = Encode(new JpegCodec(), source.WithIccProfile(LargeProfile()));
         byte[] plain = Encode(new JpegCodec(), source);
-        return (jpeg, DecodeRaster(new JpegCodec(), plain)); // the same pixels as the profiled file
+        return (jpeg, DecodeSingle(new JpegCodec(), plain)); // the same pixels as the profiled file
     }
 
     private static byte[] Remove(byte[] data, (byte Marker, int Start, int Length, byte[] Payload) segment) =>
@@ -337,21 +325,7 @@ public sealed class IccFuzzTests
     private static byte[] Insert(byte[] data, int at, byte[] bytes) => [.. data.AsSpan(0, at), .. bytes, .. data.AsSpan(at)];
 
     /// <summary>The offset of the first-IFD entry with <paramref name="tag"/> in a little-endian TIFF, or -1.</summary>
-    private static int FindTiffEntry(byte[] tiff, ushort tag)
-    {
-        int ifd = (int)BinaryPrimitives.ReadUInt32LittleEndian(tiff.AsSpan(4));
-        int count = BinaryPrimitives.ReadUInt16LittleEndian(tiff.AsSpan(ifd));
-        for (int i = 0; i < count; i++)
-        {
-            int entry = ifd + 2 + (i * 12);
-            if (BinaryPrimitives.ReadUInt16LittleEndian(tiff.AsSpan(entry)) == tag)
-            {
-                return entry;
-            }
-        }
-
-        return -1;
-    }
+    private static int FindTiffEntry(byte[] tiff, ushort tag) => TiffTestWriter.FindFirstIfdEntry(tiff, tag);
 
     private static byte[] Truncate(byte[] source, Random rng) => source[..rng.Next(source.Length)];
 

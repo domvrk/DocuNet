@@ -477,9 +477,11 @@ public sealed class RasterImageBinarizeAndDitherTests
     public void Floyd_Steinberg_Is_Unchanged_From_The_Original_Implementation()
     {
         RasterImage source = RasterImageRotationTests.CreateRandom(41, 29, PixelFormat.Rgba32, seed: 77);
+        RasterImage gray = source.ConvertTo(PixelFormat.Gray8);
+        int[] floydSteinbergTaps = [1, 0, 7, -1, 1, 3, 0, 1, 5, 1, 1, 1];
         foreach (byte threshold in new byte[] { 0, 128, 255 })
         {
-            Assert.Equal(OriginalFloydSteinberg(source, threshold), source.ConvertTo(PixelFormat.Mono1, DitherMode.FloydSteinberg, threshold).ReadOnlyData.ToArray());
+            Assert.Equal(ReferenceDiffusion(gray, threshold, 16, floydSteinbergTaps), source.ConvertTo(PixelFormat.Mono1, DitherMode.FloydSteinberg, threshold).ReadOnlyData.ToArray());
         }
     }
 
@@ -511,39 +513,5 @@ public sealed class RasterImageBinarizeAndDitherTests
         }
 
         return result;
-    }
-
-    /// <summary>The Floyd–Steinberg loop as it was before the other diffusion modes were added.</summary>
-    private static byte[] OriginalFloydSteinberg(RasterImage source, byte threshold)
-    {
-        int width = source.Width;
-        int stride = PixelFormat.Mono1.CalculateStride(width);
-        byte[] destination = new byte[stride * source.Height];
-        RasterImage gray = source.ConvertTo(PixelFormat.Gray8);
-        float[] current = new float[width + 2];
-        float[] next = new float[width + 2];
-        for (int y = 0; y < source.Height; y++)
-        {
-            for (int x = 0; x < width; x++)
-            {
-                float value = gray.Data[(y * width) + x] + current[x + 1];
-                float output = value >= threshold ? 255f : 0f;
-                if (output > 0f)
-                {
-                    destination[(y * stride) + (x >> 3)] |= (byte)(0x80 >> (x & 7));
-                }
-
-                float error = value - output;
-                current[x + 2] += error * (7f / 16f);
-                next[x] += error * (3f / 16f);
-                next[x + 1] += error * (5f / 16f);
-                next[x + 2] += error * (1f / 16f);
-            }
-
-            (current, next) = (next, current);
-            Array.Clear(next);
-        }
-
-        return destination;
     }
 }

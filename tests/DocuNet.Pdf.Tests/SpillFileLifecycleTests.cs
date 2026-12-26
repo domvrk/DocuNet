@@ -122,12 +122,7 @@ public sealed class SpillFileLifecycleTests
     [MemberData(nameof(Decoders))]
     public async Task A_Small_Input_Stays_In_Memory(Reader reader, bool asynchronous)
     {
-        RasterImage[] pages =
-        [
-            Pattern(31, 17, PixelFormat.Rgb24, 300, 300),
-            Pattern(12, 40, PixelFormat.Gray8, 200, 100),
-            Pattern(45, 9, PixelFormat.Mono1, 72, 72),
-        ];
+        RasterImage[] pages = ThreePages();
         byte[] data = Encode(reader == Reader.Tiff ? new TiffCodec() : new PdfCodec(), new Document(pages.Select(DocumentPage.FromRaster)));
 
         using var spills = new SpillRecorder();
@@ -382,13 +377,6 @@ public sealed class SpillFileLifecycleTests
     /// <summary>The stream backend of the <see cref="PdfDocument"/> that a decoded <see cref="Document"/> owns as its backing resource.</summary>
     private static PdfStreamBackend Backend(Document document) =>
         ((PdfDocument)typeof(Document).GetField("_backingResource", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(document)!).Backend!;
-
-    private static RasterImage Noise(int width, int height, int seed)
-    {
-        var image = new RasterImage(width, height, PixelFormat.Rgb24, 150, 150);
-        new Random(seed).NextBytes(image.Data);
-        return image;
-    }
 
     /// <summary>
     /// Records the spill files created by the current test only. Listing the shared temp directory instead would also see

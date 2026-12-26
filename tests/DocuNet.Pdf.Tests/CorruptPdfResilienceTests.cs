@@ -970,17 +970,5 @@ public sealed class CorruptPdfResilienceTests
         Assert.Equal(120 * 120, Count(image, c => c.B > 200 && c.R < 50 && c.G < 50));
     }
 
-    private static string FindCorruptDirectory()
-    {
-        for (DirectoryInfo? dir = new(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
-        {
-            string candidate = Path.Combine(dir.FullName, "test-data", "pdfs-corrupt");
-            if (Directory.Exists(candidate))
-            {
-                return candidate;
-            }
-        }
-
-        throw new DirectoryNotFoundException("Could not locate test-data/pdfs-corrupt above " + AppContext.BaseDirectory);
-    }
+    private static string FindCorruptDirectory() => TestHelpers.FindTestDataDirectory("pdfs-corrupt");
 }

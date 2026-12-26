@@ -375,7 +375,7 @@ public sealed class IccProfileTests
             Assert.True(chunks[i].Length - 14 <= JpegMaxChunk);
         }
 
-        RasterImage decoded = DecodeRaster(new JpegCodec(), jpeg);
+        RasterImage decoded = DecodeSingle(new JpegCodec(), jpeg);
         Assert.Equal(profile, decoded.IccProfile.ToArray());
 
         // Converting the decoded (lossy) image still works on the reassembled profile.
@@ -392,9 +392,9 @@ public sealed class IccProfileTests
         foreach (string name in new[] { "png", "jpeg", "tiff" })
         {
             byte[] encoded = Encode(Codec(name), source);
-            RasterImage decoded = DecodeRaster(Codec(name, tight), encoded);
+            RasterImage decoded = DecodeSingle(Codec(name, tight), encoded);
             Assert.False(decoded.HasIccProfile, name);
-            Assert.True(DecodeRaster(Codec(name), encoded).HasIccProfile, name);
+            Assert.True(DecodeSingle(Codec(name), encoded).HasIccProfile, name);
         }
     }
 
@@ -545,7 +545,7 @@ public sealed class IccProfileTests
         byte[] invalid = Corrupt(Srgb(), "misaligned-tag");
         RasterImage source = Pattern(8, 8, PixelFormat.Rgb24).WithIccProfile(invalid);
         byte[] encoded = Encode(Codec(codecName), source);
-        Assert.False(DecodeRaster(Codec(codecName), encoded).HasIccProfile);
+        Assert.False(DecodeSingle(Codec(codecName), encoded).HasIccProfile);
         Assert.Equal(-1, encoded.AsSpan().IndexOf(invalid.AsSpan(128, 32)));
 
         // A TIFF tag carrying the invalid profile is ignored on decode as well.
@@ -621,7 +621,7 @@ public sealed class IccProfileTests
         var limits = new ImageDecodeLimits { MaxIccProfileBytes = int.MaxValue };
         byte[] profile = Srgb();
         byte[] encoded = Encode(Codec(codecName), Pattern(8, 8, PixelFormat.Rgb24).WithIccProfile(profile));
-        RasterImage decoded = DecodeRaster(Codec(codecName, limits), encoded);
+        RasterImage decoded = DecodeSingle(Codec(codecName, limits), encoded);
         Assert.Equal(profile, decoded.IccProfile.ToArray());
     }
 
@@ -666,13 +666,7 @@ public sealed class IccProfileTests
         _ => new TiffCodec(limits),
     };
 
-    internal static RasterImage RoundTrip(IFormatCodec codec, RasterImage image) => DecodeRaster(codec, Encode(codec, image));
-
-    internal static RasterImage DecodeRaster(IFormatCodec codec, byte[] data)
-    {
-        using var stream = new MemoryStream(data);
-        return codec.Decode(stream).Pages[0].RenderToRaster();
-    }
+    internal static RasterImage RoundTrip(IFormatCodec codec, RasterImage image) => DecodeSingle(codec, Encode(codec, image));
 
     /// <summary>The chunks of a PNG file: type, body offset and body length.</summary>
     internal static List<(string Type, int Offset, int Length)> PngChunks(byte[] png)
@@ -811,11 +805,7 @@ public sealed class IccProfileTests
     {
         (string _, int offset, int length) = PngChunks(png).Last(c => c.Type == after);
         int at = offset + length + 4;
-        byte[] chunk = new byte[12 + body.Length];
-        BinaryPrimitives.WriteUInt32BigEndian(chunk, (uint)body.Length);
-        System.Text.Encoding.ASCII.GetBytes(type).CopyTo(chunk, 4);
-        body.CopyTo(chunk, 8);
-        BinaryPrimitives.WriteUInt32BigEndian(chunk.AsSpan(8 + body.Length), ReferenceCrc32(chunk.AsSpan(4, 4 + body.Length)));
+        byte[] chunk = PngTestWriter.BuildChunk(type, body);
         return [.. png.AsSpan(0, at), .. chunk, .. png.AsSpan(at)];
     }
 

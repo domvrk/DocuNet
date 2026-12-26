@@ -288,7 +288,7 @@ public sealed class RasterImageLayoutTests
         Assert.Equal((29, 12), (padded.Width, padded.Height));
         RasterImageRotationTests.AssertSameImage(source, padded.Crop(x, y, 13, 7));
         AssertBackgroundOutside(padded, x, y, 13, 7, Converted(background, format));
-        AssertKeepsMetadata(source, padded);
+        FilterTestSupport.AssertKeepsMetadata(source, padded);
         AssertMono1PaddingIsZero(padded);
     }
 
@@ -306,7 +306,7 @@ public sealed class RasterImageLayoutTests
             Assert.NotSame(source, padded);
             RasterImageRotationTests.AssertSameImage(source, padded.Crop(left, top, 11, 6));
             AssertBackgroundOutside(padded, left, top, 11, 6, RgbaColor.Black);
-            AssertKeepsMetadata(source, padded);
+            FilterTestSupport.AssertKeepsMetadata(source, padded);
             AssertMono1PaddingIsZero(padded);
         }
     }
@@ -387,15 +387,6 @@ public sealed class RasterImageLayoutTests
 
     private static RasterImage Tagged(RasterImage image) =>
         image.WithIccProfile(Icc).WithXmpProfile(Xmp).WithOrientation(ExifOrientation.RightTop);
-
-    private static void AssertKeepsMetadata(RasterImage source, RasterImage result)
-    {
-        Assert.Equal(source.DpiX, result.DpiX);
-        Assert.Equal(source.DpiY, result.DpiY);
-        Assert.Equal(source.GetIccProfileBytes(), result.GetIccProfileBytes());
-        Assert.Equal(source.GetExifProfileBytes(), result.GetExifProfileBytes());
-        Assert.Equal(source.GetXmpProfileBytes(), result.GetXmpProfileBytes());
-    }
 
     [Theory]
     [InlineData(ResizeMode.Stretch)]
@@ -507,9 +498,9 @@ public sealed class RasterImageLayoutTests
         return probe.GetPixel(0, 0);
     }
 
-    internal static RasterImage Solid(int width, int height, PixelFormat format, RgbaColor color)
+    internal static RasterImage Solid(int width, int height, PixelFormat format, RgbaColor color, double dpiX = 72, double dpiY = 72)
     {
-        var image = new RasterImage(width, height, format);
+        var image = new RasterImage(width, height, format, dpiX, dpiY);
         for (int y = 0; y < height; y++)
         {
             for (int x = 0; x < width; x++)

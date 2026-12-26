@@ -370,24 +370,7 @@ public sealed class TiffCcittTests
         photometric == 0 ? [.. image.ReadOnlyData.ToArray().Select(b => (byte)~b)] : image.ReadOnlyData.ToArray();
 
     /// <summary>The value of a single-valued tag of the first IFD of a little-endian TIFF, or null when absent.</summary>
-    private static uint? ReadTag(byte[] tiff, ushort tag)
-    {
-        int ifd = (int)BinaryPrimitives.ReadUInt32LittleEndian(tiff.AsSpan(4));
-        int count = BinaryPrimitives.ReadUInt16LittleEndian(tiff.AsSpan(ifd));
-        for (int i = 0; i < count; i++)
-        {
-            int entry = ifd + 2 + (i * 12);
-            if (BinaryPrimitives.ReadUInt16LittleEndian(tiff.AsSpan(entry)) == tag)
-            {
-                ushort type = BinaryPrimitives.ReadUInt16LittleEndian(tiff.AsSpan(entry + 2));
-                return type == Short
-                    ? BinaryPrimitives.ReadUInt16LittleEndian(tiff.AsSpan(entry + 8))
-                    : BinaryPrimitives.ReadUInt32LittleEndian(tiff.AsSpan(entry + 8));
-            }
-        }
-
-        return null;
-    }
+    private static uint? ReadTag(byte[] tiff, ushort tag) => TiffTestWriter.ReadFirstIfdTag(tiff, tag);
 
     /// <summary>The single strip of the first page of a little-endian TIFF.</summary>
     private static byte[] Strip(byte[] tiff)
@@ -397,23 +380,9 @@ public sealed class TiffCcittTests
         return tiff.AsSpan((int)offset, (int)length).ToArray();
     }
 
-    private void AssertRejected(TiffTestPage page, string messagePart)
-    {
-        var ex = Assert.Throws<ImageCodecException>(() => Decode(_codec, TiffTestWriter.Write(false, page)));
-        Assert.Contains(messagePart, ex.Message, StringComparison.Ordinal);
-    }
+    private void AssertRejected(TiffTestPage page, string messagePart) => TiffTestWriter.AssertRejected(_codec, page, messagePart);
 
-    private void AssertRejectedOnRender(TiffTestPage page, string messagePart)
-    {
-        using Document document = Decode(_codec, TiffTestWriter.Write(false, page));
-        DocumentPage single = Assert.Single(document.Pages);
-        var ex = Assert.Throws<ImageCodecException>(() => single.RenderToRaster());
-        Assert.Contains(messagePart, ex.Message, StringComparison.Ordinal);
-    }
+    private void AssertRejectedOnRender(TiffTestPage page, string messagePart) => TiffTestWriter.AssertRejectedOnRender(_codec, page, messagePart);
 
-    private static TiffTestPage Replace(TiffTestPage page, ushort tag, ushort type, params uint[] values)
-    {
-        page.Fields.RemoveAll(f => f.Tag == tag);
-        return page.Field(tag, type, values);
-    }
+    private static TiffTestPage Replace(TiffTestPage page, ushort tag, ushort type, params uint[] values) => TiffTestWriter.Replace(page, tag, type, values);
 }

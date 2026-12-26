@@ -561,7 +561,7 @@ public sealed class CcittGroup3Tests
         byte[] out1792 = new byte[stride1792 * 2];
         CcittGroup3Options opt = OneD with { EncodedByteAlign = true, EndOfLine = false };
         CcittGroup3DecodeResult res1 = CcittGroup3.DecodeRows(unframed, out1792, 1792, 2, opt);
-        Assert.Equal(2, res1.Rows);
+        Assert.Equal(new CcittGroup3DecodeResult(2, CcittGroup3StopReason.RowCount), res1);
         Assert.True(out1792.AsSpan().IndexOfAnyExcept((byte)0xFF) < 0);
 
         // Case 2: a 10-bit row (ending at bit 2 of byte 1) followed immediately by a mid-byte EOL + second row.
@@ -666,14 +666,6 @@ public sealed class CcittGroup3Tests
             Assert.Equal(0x9F, output[stride]);
             Assert.True(image.ReadOnlyData.SequenceEqual(output), $"row 0 black run {row0BlackRun}: pixels differ");
         }
-
-        // Unframed byte-aligned 1792-pixel rows still decode.
-        byte[] unframed = [0x01, 0x06, 0xA0, 0x01, 0x06, 0xA0];
-        byte[] out1792 = new byte[(1792 / 8) * 2];
-        Assert.Equal(
-            new CcittGroup3DecodeResult(2, CcittGroup3StopReason.RowCount),
-            CcittGroup3.DecodeRows(unframed, out1792, 1792, 2, OneD with { EncodedByteAlign = true, EndOfLine = false }));
-        Assert.True(out1792.AsSpan().IndexOfAnyExcept((byte)0xFF) < 0);
     }
 
     [Fact]
@@ -777,7 +769,7 @@ public sealed class CcittGroup3Tests
         yield return ("first column black", (x, _) => x != 0);
     }
 
-    private static bool TextLike(int x, int y)
+    internal static bool TextLike(int x, int y)
     {
         int line = y % 12;
         int column = x % 9;

@@ -184,32 +184,7 @@ public sealed class AsyncCodecTests
     public async Task Async_Encode_Drops_Each_Page_Raster_Before_Rendering_The_Next(DocumentFormat target)
     {
         const int pageCount = 3;
-        var previous = new WeakReference?[pageCount];
-        var stillAlive = new List<int>();
-        var pages = new List<DocumentPage>();
-        for (int i = 0; i < pageCount; i++)
-        {
-            int index = i;
-            pages.Add(DocumentPage.FromVector(72, 72, _ =>
-            {
-                if (index > 0)
-                {
-#pragma warning disable S1215 // the test is about reachability: it must force a collection
-                    GC.Collect();
-                    GC.WaitForPendingFinalizers();
-                    GC.Collect();
-#pragma warning restore S1215
-                    if (previous[index - 1]!.IsAlive)
-                    {
-                        stillAlive.Add(index - 1);
-                    }
-                }
-
-                RasterImage image = Pattern(64, 64, PixelFormat.Rgb24);
-                previous[index] = new WeakReference(image);
-                return image;
-            }));
-        }
+        (List<DocumentPage> pages, List<int> stillAlive) = CreateReachabilityTrackingPages(pageCount);
 
         using var document = new Document(pages, DocumentFormat.Unknown);
         await using AsyncOnlyStream output = AsyncOnlyStream.ForWriting();
@@ -387,13 +362,6 @@ public sealed class AsyncCodecTests
         Assert.True(Registry().TryGetCodec(format, out IFormatCodec codec));
         return codec;
     }
-
-    private static RasterImage[] ThreePages() =>
-    [
-        Pattern(31, 17, PixelFormat.Rgb24, 300, 300),
-        Pattern(12, 40, PixelFormat.Gray8, 200, 100),
-        Pattern(45, 9, PixelFormat.Mono1, 72, 72),
-    ];
 
     /// <summary>
     /// A non-seekable, async-only output whose writes can be held at a gate (to keep a write in flight) or made to accept
