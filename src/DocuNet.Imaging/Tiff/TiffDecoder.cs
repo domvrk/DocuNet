@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using DocuNet.Core.Codecs;
 using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
+using DocuNet.Core.Internal;
 using DocuNet.Imaging.Ccitt;
 using DocuNet.Imaging.Internal;
 
@@ -24,24 +25,34 @@ namespace DocuNet.Imaging.Tiff;
 /// requested page's structure (layout, strip table and strip bounds, compression, color map, resolution, ICC profile)
 /// and charges each page's pixel buffer against the budgets, so malformed or oversized files fail up front without
 /// touching pixel data. Each page's strips are then read and decompressed only when the page is rendered, so a
-/// conversion holds one page's pixels at a time. The decoder is the document's backing resource: rendering is
-/// serialised by a lock, and fails with <see cref="ObjectDisposedException"/> once the document is disposed.
+/// conversion holds one page's pixels at a time. The decoder is the document's backing resource: rendering fails with
+/// <see cref="ObjectDisposedException"/> once the document is disposed.
+/// </para>
+/// <para>
+/// Pages may be rendered on several threads at the same time. Everything the decoder learns about the file (the page
+/// structures, the validated strip tables, the ICC profiles and their budgets) is complete before the document exists and
+/// only read afterwards; what a render changes lives in its own <see cref="RenderBuffers"/>. The renders share just the
+/// input, which <see cref="TiffByteSource"/> reads one request at a time. <see cref="Dispose"/> waits for them.
 /// </para>
 /// </remarks>
-internal sealed class TiffDecoder : IDisposable
+internal sealed class TiffDecoder : ICoordinatedDisposable
 {
     private const string Fmt = "TIFF";
     private const int CcittRleCompression = 2;
     private const int CcittGroup3Compression = 3;
     private const int CcittGroup4Compression = 4;
 
+    /// <summary>The largest strip buffer kept by more than one set of idle <see cref="RenderBuffers"/> (1 MiB).</summary>
+    private const int MaxSpareStripBytes = 1024 * 1024;
+
     private readonly TiffByteSource _source;
     private readonly bool _bigEndian;
     private readonly ImageDecodeLimits _limits;
-    private readonly Lock _lock = new();
-    private TiffLzw.Scratch? _lzwScratch;
-    private CcittCoding.LineBuffers? _ccittScratch;
-    private byte[]? _stripScratch;
+
+    /// <summary>Guards the three fields below, and is pulsed when the last running render ends after <see cref="Dispose"/> was called.</summary>
+    private readonly object _renderGate = new();
+    private readonly Stack<RenderBuffers> _idleBuffers = new();
+    private int _activeRenders;
     private bool _disposed;
 
     /// <summary>
@@ -70,6 +81,7 @@ internal sealed class TiffDecoder : IDisposable
         _source = source;
         _bigEndian = bigEndian;
         _limits = limits;
+        _idleBuffers.Push(new RenderBuffers(source.DefaultWindow)); // free for the first render: the structure has been read by then
     }
 
     /// <summary>
@@ -167,22 +179,98 @@ internal sealed class TiffDecoder : IDisposable
         }
     }
 
-    /// <summary>Marks the decoder disposed (waiting for a page being rendered) and releases the owned source.</summary>
+    /// <summary>
+    /// Marks the decoder disposed, so that no further render starts, waits for the running ones and releases the owned
+    /// source. Called by the input stream itself while a render reads it, it does not wait, as that render could then
+    /// never end: it stops all further reads of the input instead, so that the running renders fail once they need one,
+    /// and the last of them to end releases the source.
+    /// </summary>
+    /// <remarks>
+    /// Every other call waits, also after one that did not, so none returns while the input is still being read.
+    /// </remarks>
     public void Dispose()
     {
-        lock (_lock)
+        lock (_renderGate)
         {
-            if (_disposed)
+            _disposed = true;
+            if (_source.IsReadingOnCurrentThread)
             {
-                return;
+                _source.StopReading();
+            }
+            else
+            {
+                while (_activeRenders > 0)
+                {
+                    Monitor.Wait(_renderGate);
+                }
             }
 
-            _disposed = true;
-            _lzwScratch = null;
-            _ccittScratch = null;
-            _stripScratch = null;
+            ReleaseWhenIdle();
+        }
+    }
+
+    /// <summary>Registers a render, which <see cref="Dispose"/> then waits for, and hands it buffers of its own.</summary>
+    /// <exception cref="ObjectDisposedException">The document was disposed.</exception>
+    private RenderBuffers BeginRender()
+    {
+        lock (_renderGate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, typeof(Document));
+            if (!_idleBuffers.TryPop(out RenderBuffers? buffers))
+            {
+                buffers = new RenderBuffers(new WindowedByteSource.Window());
+            }
+
+            _activeRenders++;
+            return buffers;
+        }
+    }
+
+    /// <summary>
+    /// Ends a render, however it went. Its buffers are kept for the next one, but at most one set per processor, and only
+    /// one with a large strip buffer: an open document then holds little more after many renders at once than after one.
+    /// </summary>
+    private void EndRender(RenderBuffers buffers)
+    {
+        lock (_renderGate)
+        {
+            _activeRenders--;
+            if (!_disposed && _idleBuffers.Count < Environment.ProcessorCount)
+            {
+                if (_idleBuffers.Count > 0 && buffers.Strip?.Length > MaxSpareStripBytes)
+                {
+                    buffers.Strip = null;
+                }
+
+                _idleBuffers.Push(buffers);
+            }
+
+            ReleaseWhenIdle();
+        }
+    }
+
+    /// <summary>Releases the source and wakes the waiting <see cref="Dispose"/> calls once disposed and idle; the caller holds <see cref="_renderGate"/>.</summary>
+    private void ReleaseWhenIdle()
+    {
+        if (_disposed && _activeRenders == 0)
+        {
+            Monitor.PulseAll(_renderGate); // they go on when the lock is free, so after the release below
+            _idleBuffers.Clear();
             _source.Dispose();
         }
+    }
+
+    /// <summary>What one render reads and decompresses with; used by one render at a time and reused by later ones.</summary>
+    private sealed class RenderBuffers(WindowedByteSource.Window window)
+    {
+        /// <summary>The compressed bytes of the current strip, unless the file is in memory.</summary>
+        public byte[]? Strip;
+
+        public WindowedByteSource.Window Window { get; } = window;
+
+        public TiffLzw.Scratch? Lzw { get; set; }
+
+        public CcittCoding.LineBuffers? Ccitt { get; set; }
     }
 
     /// <summary>Checks the magic number and returns the offset of the first IFD.</summary>
@@ -386,14 +474,18 @@ internal sealed class TiffDecoder : IDisposable
     /// <summary>True for the bilevel CCITT fax schemes: Modified Huffman RLE (2), Group 3 (3) and Group 4 (4).</summary>
     private static bool IsCcitt(int compression) => compression is CcittRleCompression or CcittGroup3Compression or CcittGroup4Compression;
 
-    /// <summary>Decodes one page's pixels; the only place strip data is read. Serialised with <see cref="Dispose"/>.</summary>
+    /// <summary>Decodes one page's pixels; the only place strip data is read. <see cref="Dispose"/> waits for it.</summary>
     private RasterImage RenderPage(PageInfo info, CancellationToken cancellationToken)
     {
-        lock (_lock)
+        RenderBuffers buffers = BeginRender();
+        try
         {
-            ObjectDisposedException.ThrowIf(_disposed, typeof(Document));
             _source.EnsureReadable();
-            return DecodePage(info, cancellationToken);
+            return DecodePage(info, buffers, cancellationToken);
+        }
+        finally
+        {
+            EndRender(buffers);
         }
     }
 
@@ -457,7 +549,7 @@ internal sealed class TiffDecoder : IDisposable
         return entries;
     }
 
-    private RasterImage DecodePage(PageInfo info, CancellationToken cancellationToken)
+    private RasterImage DecodePage(PageInfo info, RenderBuffers buffers, CancellationToken cancellationToken)
     {
         PageLayout page = info.Layout;
         RasterImage image;
@@ -465,12 +557,12 @@ internal sealed class TiffDecoder : IDisposable
         {
             // The stored samples already are the output pixels: decode the strips straight into the pixel buffer.
             byte[] pixels = new byte[info.PixelBytes];
-            DecodePlane(info, 0, pixels, cancellationToken);
+            DecodePlane(info, 0, pixels, buffers, cancellationToken);
             image = new RasterImage(page.Width, page.Height, page.OutputFormat, pixels, info.DpiX, info.DpiY);
         }
         else
         {
-            byte[][] planes = DecodePlanes(info, cancellationToken);
+            byte[][] planes = DecodePlanes(info, buffers, cancellationToken);
             image = new RasterImage(page.Width, page.Height, page.OutputFormat, new byte[info.PixelBytes], info.DpiX, info.DpiY);
             new PixelConverter(page, planes, info.ColorMap, image).Convert(cancellationToken);
         }
@@ -482,7 +574,7 @@ internal sealed class TiffDecoder : IDisposable
         return ImageIO.AttachIccProfile(image, info.IccProfile, sourceGray: page.Photometric is 0 or 1)
             .WithMetadataSharingBuffer(
                 info.Orientation is { } orientation ? ExifMetadata.Create(orientation, _bigEndian) : null,
-                ReadXmp(info.Xmp));
+                ReadXmp(info.Xmp, buffers.Window));
     }
 
     /// <summary>
@@ -518,7 +610,7 @@ internal sealed class TiffDecoder : IDisposable
             : null;
 
     /// <summary>Reads an XMP packet located by <see cref="FindXmp"/>.</summary>
-    private byte[]? ReadXmp(Entry? xmp)
+    private byte[]? ReadXmp(Entry? xmp, WindowedByteSource.Window window)
     {
         if (xmp is not { } entry)
         {
@@ -526,7 +618,7 @@ internal sealed class TiffDecoder : IDisposable
         }
 
         byte[] bytes = new byte[(int)entry.ByteLength];
-        _source.Read(entry.Offset, bytes);
+        _source.Read(entry.Offset, bytes, window);
         return bytes;
     }
 
@@ -543,7 +635,7 @@ internal sealed class TiffDecoder : IDisposable
             _ => false,
         };
 
-    private byte[][] DecodePlanes(PageInfo info, CancellationToken cancellationToken)
+    private byte[][] DecodePlanes(PageInfo info, RenderBuffers buffers, CancellationToken cancellationToken)
     {
         PageLayout page = info.Layout;
         int planeCount = page.Planar ? page.SamplesPerPixel : 1;
@@ -551,20 +643,20 @@ internal sealed class TiffDecoder : IDisposable
         for (int p = 0; p < planeCount; p++)
         {
             planes[p] = new byte[page.RowBytes * page.Height];
-            DecodePlane(info, p, planes[p], cancellationToken);
+            DecodePlane(info, p, planes[p], buffers, cancellationToken);
         }
 
         return planes;
     }
 
     /// <summary>Reads and decompresses the strips of plane <paramref name="plane"/> into <paramref name="buffer"/>.</summary>
-    private void DecodePlane(PageInfo info, int plane, byte[] buffer, CancellationToken cancellationToken)
+    private void DecodePlane(PageInfo info, int plane, byte[] buffer, RenderBuffers buffers, CancellationToken cancellationToken)
     {
         PageLayout page = info.Layout;
         long stripsPerPlane = ((long)page.Height + page.RowsPerStrip - 1) / page.RowsPerStrip;
         long maxEncodedStrip = MaxEncodedStripBytes;
 
-        // Strip locations are read in batches that bypass the source's window, which is left to the strip data.
+        // Strip locations are read in batches that bypass the render's window, which is left to the strip data.
         var offsetTable = new StripTable(this, info.Offsets);
         StripTable? countTable = info.ByteCounts is { } bc ? new StripTable(this, bc) : null;
         for (int s = 0; s < stripsPerPlane; s++)
@@ -583,7 +675,7 @@ internal sealed class TiffDecoder : IDisposable
             {
                 // Uncompressed: read straight into the target rows, no intermediate copy.
                 produced = (int)Math.Min(stripLength, target.Length);
-                _source.Read(stripOffset, target[..produced]);
+                _source.Read(stripOffset, target[..produced], buffers.Window);
             }
             else
             {
@@ -593,13 +685,13 @@ internal sealed class TiffDecoder : IDisposable
                 }
 
                 int length = (int)stripLength; // bounded by CheckStrip (compressed) or by the target (uncompressed)
-                ReadOnlyMemory<byte> source = _source.GetBytes(stripOffset, length, ref _stripScratch);
+                ReadOnlyMemory<byte> source = _source.GetBytes(stripOffset, length, ref buffers.Strip, buffers.Window);
                 if (page.LsbFirst && !IsCcitt(page.Compression))
                 {
                     source = CcittCoding.ReverseBits(source.Span); // the CCITT decoders do this themselves
                 }
 
-                produced = Decompress(page, source, target, cancellationToken);
+                produced = Decompress(page, source, target, buffers, cancellationToken);
             }
 
             cancellationToken.ThrowIfCancellationRequested(); // uncompressed strips have no loop that checks it
@@ -613,7 +705,7 @@ internal sealed class TiffDecoder : IDisposable
     }
 
     /// <summary>Decompresses one strip into exactly <paramref name="target"/>; returns the bytes produced.</summary>
-    private int Decompress(PageLayout page, ReadOnlyMemory<byte> source, Span<byte> target, CancellationToken cancellationToken)
+    private int Decompress(PageLayout page, ReadOnlyMemory<byte> source, Span<byte> target, RenderBuffers buffers, CancellationToken cancellationToken)
     {
         switch (page.Compression)
         {
@@ -622,17 +714,17 @@ internal sealed class TiffDecoder : IDisposable
                 source.Span[..n].CopyTo(target);
                 return n;
             case 5:
-                _lzwScratch ??= new TiffLzw.Scratch();
-                return TiffLzw.Decode(source.Span, target, _lzwScratch, cancellationToken);
+                buffers.Lzw ??= new TiffLzw.Scratch();
+                return TiffLzw.Decode(source.Span, target, buffers.Lzw, cancellationToken);
             case 8 or 32946:
                 ImageIO.InflateExact(source, target, Fmt, "Deflate strip", cancellationToken);
                 return target.Length;
             case 32773:
                 return TiffPackBits.Decode(source.Span, target, (int)page.RowBytes, cancellationToken);
             case CcittGroup4Compression:
-                return DecompressCcittGroup4(page, source.Span, target, cancellationToken);
+                return DecompressCcittGroup4(page, source.Span, target, buffers, cancellationToken);
             case CcittRleCompression or CcittGroup3Compression:
-                return DecompressCcittGroup3(page, source.Span, target, cancellationToken);
+                return DecompressCcittGroup3(page, source.Span, target, buffers, cancellationToken);
             default:
                 CheckCompression(page.Compression);
                 throw new ImageCodecException($"TIFF: unsupported compression {page.Compression}");
@@ -649,16 +741,17 @@ internal sealed class TiffDecoder : IDisposable
     /// with white as displayed (0 bits for WhiteIsZero, 1 bits for BlackIsZero). A strip whose data simply runs out
     /// without EOFB is reported short, so the caller rejects it as truncated.
     /// </remarks>
-    private int DecompressCcittGroup4(PageLayout page, ReadOnlySpan<byte> source, Span<byte> target, CancellationToken cancellationToken)
+    private int DecompressCcittGroup4(
+        PageLayout page, ReadOnlySpan<byte> source, Span<byte> target, RenderBuffers buffers, CancellationToken cancellationToken)
     {
         int rowBytes = (int)page.RowBytes;
         int stripRows = target.Length / rowBytes;
         var ccitt = new CcittGroup4Options { BlackIs1 = true, ReverseBitOrder = page.LsbFirst };
-        _ccittScratch ??= new CcittCoding.LineBuffers();
+        buffers.Ccitt ??= new CcittCoding.LineBuffers();
         CcittGroup4DecodeResult result;
         try
         {
-            result = CcittGroup4.DecodeRows(source, target, page.Width, stripRows, ccitt, _ccittScratch, cancellationToken);
+            result = CcittGroup4.DecodeRows(source, target, page.Width, stripRows, ccitt, buffers.Ccitt, cancellationToken);
         }
         catch (ImageCodecException ex)
         {
@@ -679,7 +772,8 @@ internal sealed class TiffDecoder : IDisposable
     /// A strip that ends with a clean RTC (six EOL codes) before all its rows is valid: the missing rows are filled with white as
     /// displayed. A strip whose data simply runs out is reported short, so the caller rejects it as truncated.
     /// </remarks>
-    private int DecompressCcittGroup3(PageLayout page, ReadOnlySpan<byte> source, Span<byte> target, CancellationToken cancellationToken)
+    private int DecompressCcittGroup3(
+        PageLayout page, ReadOnlySpan<byte> source, Span<byte> target, RenderBuffers buffers, CancellationToken cancellationToken)
     {
         int rowBytes = (int)page.RowBytes;
         int stripRows = target.Length / rowBytes;
@@ -693,11 +787,11 @@ internal sealed class TiffDecoder : IDisposable
             EndOfLine = page.Compression != CcittRleCompression,
         };
 
-        _ccittScratch ??= new CcittCoding.LineBuffers();
+        buffers.Ccitt ??= new CcittCoding.LineBuffers();
         CcittGroup3DecodeResult result;
         try
         {
-            result = CcittGroup3.DecodeRows(source, target, page.Width, stripRows, ccitt, _ccittScratch, cancellationToken);
+            result = CcittGroup3.DecodeRows(source, target, page.Width, stripRows, ccitt, buffers.Ccitt, cancellationToken);
         }
         catch (ImageCodecException ex) when (!ex.IsLimitExceeded)
         {
@@ -954,7 +1048,7 @@ internal sealed class TiffDecoder : IDisposable
     /// <summary>
     /// Sequential access to a strip table (<c>StripOffsets</c> or <c>StripByteCounts</c>): values are read in batches
     /// of up to <see cref="BatchValues"/> with <see cref="TiffByteSource.ReadUncached"/>, so walking the table costs one
-    /// read per batch and never evicts the source's window (which the strip data or the other table is using).
+    /// read per batch and never evicts a window (which the strip data or the other table is using).
     /// </summary>
     private sealed class StripTable(TiffDecoder decoder, Entry entry)
     {

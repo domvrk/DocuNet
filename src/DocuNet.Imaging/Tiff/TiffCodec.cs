@@ -84,6 +84,14 @@ public sealed class TiffCodec : IFormatCodec
     /// owned by the document. Dispose the document to release it; rendering a page afterwards throws
     /// <see cref="ObjectDisposedException"/>.
     /// </para>
+    /// <para>
+    /// The pages of the returned document may be rendered on several threads at the same time, for example with
+    /// <c>Parallel.ForEach</c>. The decoder reads <paramref name="input"/> on one thread at a time, but nothing else may
+    /// use that stream meanwhile. Each running render holds the memory of its own page (the pixel limits apply to each),
+    /// so limit the number of threads for large pages. Disposing the document waits for the running renders.
+    /// If <paramref name="input"/> itself disposes it while being read, that call does not wait; the running renders then
+    /// fail with <see cref="ObjectDisposedException"/> as soon as they need another read.
+    /// </para>
     /// </remarks>
     /// <exception cref="ImageCodecException">The data is not a supported TIFF, or exceeds the decode limits.</exception>
     public Document Decode(Stream input, DecodeOptions? options = null)

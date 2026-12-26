@@ -8,7 +8,8 @@ namespace DocuNet.Imaging.Tiff;
 /// </summary>
 /// <remarks>
 /// Delegates stream spilling, temporary-file lifecycle, and 64 KiB windowed reading to <see cref="WindowedByteSource"/>.
-/// The class is not thread-safe; <see cref="TiffDecoder"/> serialises access with a lock.
+/// Several threads may read at the same time, each through its own <see cref="WindowedByteSource.Window"/>.
+/// <see cref="Dispose"/> must not overlap a read; <see cref="TiffDecoder"/> makes it wait for the running renders.
 /// </remarks>
 internal sealed class TiffByteSource : IDisposable
 {
@@ -37,6 +38,12 @@ internal sealed class TiffByteSource : IDisposable
 
     /// <summary>The length of the TIFF file in bytes.</summary>
     public long Length => _source.Length;
+
+    /// <summary>The window of the thread that opened the source, used by the reads that name none.</summary>
+    public WindowedByteSource.Window DefaultWindow => _source.DefaultWindow;
+
+    /// <inheritdoc cref="WindowedByteSource.IsReadingOnCurrentThread"/>
+    public bool IsReadingOnCurrentThread => _source.IsReadingOnCurrentThread;
 
     /// <summary>True when the bytes are held by this source (a spilled copy of a non-seekable input).</summary>
     public bool OwnsStream => _source.OwnsStream;
@@ -80,15 +87,23 @@ internal sealed class TiffByteSource : IDisposable
     /// consistently rather than only once a read misses the cached window.
     /// </summary>
     /// <exception cref="ObjectDisposedException">The source or the caller's stream is closed.</exception>
-    public void EnsureReadable() => _source.EnsureReadable(this);
+    public void EnsureReadable() => _source.EnsureReadable(this, serializeStreamAccess: true);
 
-    /// <summary>Reads exactly <paramref name="destination"/>.Length bytes at <paramref name="position"/>.</summary>
+    /// <summary>Reads exactly <paramref name="destination"/>.Length bytes at <paramref name="position"/> through <see cref="DefaultWindow"/>.</summary>
     /// <exception cref="ImageCodecException">The range lies outside the file, or the stream ended early.</exception>
-    public void Read(long position, Span<byte> destination) => _source.Read(position, destination, this);
+    public void Read(long position, Span<byte> destination) => Read(position, destination, DefaultWindow);
+
+    /// <summary>
+    /// Reads exactly <paramref name="destination"/>.Length bytes at <paramref name="position"/> through
+    /// <paramref name="window"/>, which no other thread may be using.
+    /// </summary>
+    /// <exception cref="ImageCodecException">The range lies outside the file, or the stream ended early.</exception>
+    public void Read(long position, Span<byte> destination, WindowedByteSource.Window window) =>
+        _source.Read(position, destination, window, this);
 
     /// <summary>
     /// Reads exactly <paramref name="destination"/>.Length bytes at <paramref name="position"/> without going through
-    /// (or disturbing) the cached window: for batched reads of tables that are consumed alongside other data, such as
+    /// (or disturbing) a window: for batched reads of tables that are consumed alongside other data, such as
     /// a strip table read while the strips themselves stream through the window.
     /// </summary>
     /// <exception cref="ImageCodecException">The range lies outside the file, or the stream ended early.</exception>
@@ -96,10 +111,14 @@ internal sealed class TiffByteSource : IDisposable
 
     /// <summary>
     /// Returns <paramref name="length"/> bytes at <paramref name="position"/>: a slice of the in-memory file when
-    /// possible (no copy), otherwise the bytes read into <paramref name="scratch"/> (grown as needed).
+    /// possible (no copy), otherwise the bytes read through <paramref name="window"/> into <paramref name="scratch"/>
+    /// (grown as needed).
     /// </summary>
-    public ReadOnlyMemory<byte> GetBytes(long position, int length, ref byte[]? scratch) =>
-        _source.GetBytes(position, length, ref scratch, this);
+    public ReadOnlyMemory<byte> GetBytes(long position, int length, ref byte[]? scratch, WindowedByteSource.Window window) =>
+        _source.GetBytes(position, length, ref scratch, window, this);
+
+    /// <inheritdoc cref="WindowedByteSource.StopReading"/>
+    public void StopReading() => _source.StopReading();
 
     public void Dispose() => _source.Dispose();
 
