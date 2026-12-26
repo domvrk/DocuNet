@@ -207,38 +207,39 @@ internal static class GifLzw
     {
         private const int SizeBits = MaxWidth + 1;
 
-        private readonly int[] _keys = new int[1 << SizeBits]; // key + 1, so that 0 is free
-        private readonly short[] _codes = new short[1 << SizeBits];
+        private readonly uint[] _entries = new uint[1 << SizeBits]; // key (20 bits), then code (12 bits); no code is 0, so 0 is free
 
         /// <summary>
         /// Looks up <paramref name="key"/>; returns its slot, or the free one to pass to <see cref="Set"/> when
         /// <paramref name="code"/> is -1.
         /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public int Find(int key, out int code)
         {
+            uint[] entries = _entries;
             int slot = (int)(((uint)key * 2654435761u) >> (32 - SizeBits));
-            while (_keys[slot] != 0)
+            while (true)
             {
-                if (_keys[slot] == key + 1)
+                uint entry = entries[slot & (entries.Length - 1)];
+                if (entry >> MaxWidth == (uint)key && entry != 0)
                 {
-                    code = _codes[slot];
+                    code = (int)(entry & (TableSize - 1));
                     return slot;
                 }
 
-                slot = (slot + 1) & ((1 << SizeBits) - 1);
+                if (entry == 0)
+                {
+                    code = -1;
+                    return slot;
+                }
+
+                slot = (slot + 1) & (entries.Length - 1);
             }
-
-            code = -1;
-            return slot;
         }
 
-        public void Set(int slot, int key, int code)
-        {
-            _keys[slot] = key + 1;
-            _codes[slot] = (short)code;
-        }
+        public void Set(int slot, int key, int code) => _entries[slot] = ((uint)key << MaxWidth) | (uint)code;
 
-        public void Clear() => Array.Clear(_keys);
+        public void Clear() => Array.Clear(_entries);
     }
 
     /// <summary>Reads codes across sub-block boundaries.</summary>
@@ -284,6 +285,7 @@ internal static class GifLzw
         private uint _bits;
         private int _bitCount;
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Write(int code, int width)
         {
             _bits |= (uint)code << _bitCount;

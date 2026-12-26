@@ -1,5 +1,4 @@
 using System.Buffers.Binary;
-using System.Runtime.ExceptionServices;
 using DocuNet.Core.Documents;
 using DocuNet.Core.Imaging;
 
@@ -13,9 +12,7 @@ namespace DocuNet.Imaging.Gif;
 /// </para>
 /// <para>
 /// The size of the logical screen is only known once every page has been rendered, so the file is assembled in memory
-/// and returned whole. Pages that are rendered on demand are rendered one after the other; of those not yet compressed at
-/// most two are held at a time, one of them as color indices only. Pages that are in memory anyway are reduced and
-/// compressed a few at a time on several cores (see <see cref="FrameReader"/>). The result does not depend on that.
+/// and returned whole. Of the pages not yet compressed at most two are held at a time, one of them as color indices only.
 /// </para>
 /// </remarks>
 internal static class GifEncoder
@@ -36,8 +33,8 @@ internal static class GifEncoder
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        using var frames = new FrameReader(document, dpi, options.Dither, cancellationToken);
-        (IndexedFrame frame, MemoryStream? compressed) = frames.Read(0);
+        var palettizer = new GifPalettizer();
+        IndexedFrame frame = RenderFrame(palettizer, document, 0, dpi, options.Dither, cancellationToken);
         byte[] globalPalette = frame.Palette;
         int globalPaletteBits = PaletteBits(globalPalette);
 
@@ -55,7 +52,7 @@ internal static class GifEncoder
         for (int i = 0; i < pageCount; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            (IndexedFrame? next, MemoryStream? nextCompressed) = i + 1 < pageCount ? frames.Read(i + 1) : default;
+            IndexedFrame? next = i + 1 < pageCount ? RenderFrame(palettizer, document, i + 1, dpi, options.Dither, cancellationToken) : null;
             if (next is not null)
             {
                 width = Math.Max(width, next.Width);
@@ -77,8 +74,8 @@ internal static class GifEncoder
                 WriteGraphicControl(output, delay, disposal, frame.TransparentIndex);
             }
 
-            WriteImage(output, frame, usesGlobalPalette: frame.Palette.AsSpan().SequenceEqual(globalPalette), compressed, cancellationToken);
-            (frame, compressed) = (next ?? frame, nextCompressed);
+            WriteImage(output, frame, usesGlobalPalette: frame.Palette.AsSpan().SequenceEqual(globalPalette), cancellationToken);
+            frame = next ?? frame;
         }
 
         cancellationToken.ThrowIfCancellationRequested();
@@ -98,6 +95,15 @@ internal static class GifEncoder
         // A GIF decoded without a repeat count plays once, and stays that way; other documents never stated anything.
         bool loopsByDefault = document.PageCount > 1 && document.SourceFormat != DocumentFormat.Gif;
         return options.RepeatCount ?? document.Animation?.RepeatCount ?? (loopsByDefault ? 0 : null);
+    }
+
+    /// <summary>Renders a page and reduces it to color indices, keeping no reference to the raster.</summary>
+    private static IndexedFrame RenderFrame(
+        GifPalettizer palettizer, Document document, int pageIndex, double dpi, DitherMode dither, CancellationToken cancellationToken)
+    {
+        RasterImage image = document.Pages[pageIndex].RenderToRaster(dpi, cancellationToken);
+        CheckSize(image.Width, image.Height, $"page {pageIndex}");
+        return palettizer.Convert(image, dither, cancellationToken);
     }
 
     /// <summary>
@@ -153,9 +159,7 @@ internal static class GifEncoder
         ? (ushort)0
         : (ushort)Math.Clamp(Math.Round(delay.TotalMilliseconds / 10.0, MidpointRounding.AwayFromZero), 1, ushort.MaxValue);
 
-    /// <summary>Writes a frame, compressing it unless its <paramref name="compressed"/> data are there already.</summary>
-    private static void WriteImage(
-        MemoryStream output, IndexedFrame frame, bool usesGlobalPalette, MemoryStream? compressed, CancellationToken cancellationToken)
+    private static void WriteImage(MemoryStream output, IndexedFrame frame, bool usesGlobalPalette, CancellationToken cancellationToken)
     {
         int bits = PaletteBits(frame.Palette);
         Span<byte> descriptor = [0x2C, 0, 0, 0, 0, 0, 0, 0, 0, 0]; // at 0,0; not interlaced
@@ -172,18 +176,8 @@ internal static class GifEncoder
             WritePalette(output, frame.Palette, bits);
         }
 
-        if (compressed is not null)
-        {
-            compressed.WriteTo(output);
-        }
-        else
-        {
-            Compress(frame, output, cancellationToken);
-        }
+        GifLzw.Encode(frame.Indices, Math.Max(bits, GifLzw.MinCodeSize), output, cancellationToken);
     }
-
-    private static void Compress(IndexedFrame frame, MemoryStream output, CancellationToken cancellationToken) =>
-        GifLzw.Encode(frame.Indices, Math.Max(PaletteBits(frame.Palette), GifLzw.MinCodeSize), output, cancellationToken);
 
     /// <summary>The smallest n (1..8) for which a color table of 2^n entries holds <paramref name="palette"/>.</summary>
     private static int PaletteBits(byte[] palette)
@@ -202,129 +196,6 @@ internal static class GifEncoder
     {
         output.Write(palette);
         output.Write(new byte[(3 << bits) - palette.Length]);
-    }
-
-    /// <summary>
-    /// Renders the pages in order and reduces them to color indices. Consecutive pages that are in memory are reduced, and
-    /// compressed as well, in batches on several cores.
-    /// </summary>
-    private sealed class FrameReader : IDisposable
-    {
-        /// <summary>
-        /// The most threads used, including the calling ones. Documents encoded at the same time share them, so that many
-        /// callers do not flood the thread pool: each one that has only its own thread left does without the pool.
-        /// </summary>
-        private const int MaxWorkers = 8;
-
-        /// <summary>A batch has at most this many frames per thread: enough to even out frames that take longer than others.</summary>
-        private const int FramesPerWorker = 2;
-
-        /// <summary>The most pixels in a batch, which bounds the memory for color indices (one byte per pixel).</summary>
-        private const long MaxBatchPixels = 1 << 25;
-
-        /// <summary>A batch with fewer pixels is not worth the threads.</summary>
-        private const long MinBatchPixels = 1 << 16;
-
-        /// <summary>The number of documents being encoded now, in the whole process.</summary>
-        private static int s_activeDocuments;
-
-        private readonly Document _document;
-        private readonly double _dpi;
-        private readonly DitherMode _dither;
-        private readonly CancellationToken _cancellationToken;
-        private readonly Queue<(IndexedFrame Frame, MemoryStream? Compressed)> _ready = new();
-
-        public FrameReader(Document document, double dpi, DitherMode dither, CancellationToken cancellationToken)
-        {
-            _document = document;
-            _dpi = dpi;
-            _dither = dither;
-            _cancellationToken = cancellationToken;
-            Interlocked.Increment(ref s_activeDocuments);
-        }
-
-        public void Dispose() => Interlocked.Decrement(ref s_activeDocuments);
-
-        /// <summary>Returns the next page (each must be read once, in order), with its compressed data if they were made already.</summary>
-        public (IndexedFrame Frame, MemoryStream? Compressed) Read(int pageIndex)
-        {
-            if (_ready.Count == 0 && !EncodeBatch(pageIndex))
-            {
-                RasterImage image = _document.Pages[pageIndex].RenderToRaster(_dpi, _cancellationToken);
-                CheckSize(image.Width, image.Height, $"page {pageIndex}");
-                return (GifPalettizer.Convert(image, _dither, _cancellationToken), null);
-            }
-
-            return _ready.Dequeue();
-        }
-
-        /// <summary>
-        /// Encodes a batch of pages from <paramref name="start"/> on, or returns false if there is too little to do at once,
-        /// or no thread to do it with.
-        /// </summary>
-        private bool EncodeBatch(int start)
-        {
-            int workers = Math.Min(Environment.ProcessorCount, MaxWorkers) / Volatile.Read(ref s_activeDocuments);
-            if (workers < 2)
-            {
-                return false;
-            }
-
-            List<RasterImage> images = CollectBatch(start, workers * FramesPerWorker, out long pixels);
-            if (images.Count < 2 || pixels < MinBatchPixels)
-            {
-                return false;
-            }
-
-            var batch = new (IndexedFrame Frame, MemoryStream? Compressed)[images.Count];
-            try
-            {
-                // The calling thread takes part, so this completes even when the thread pool has no thread to spare.
-                Parallel.For(
-                    0,
-                    batch.Length,
-                    new ParallelOptions { MaxDegreeOfParallelism = workers, CancellationToken = _cancellationToken },
-                    i =>
-                    {
-                        IndexedFrame frame = GifPalettizer.Convert(images[i], _dither, _cancellationToken);
-                        var compressed = new MemoryStream();
-                        Compress(frame, compressed, _cancellationToken);
-                        batch[i] = (frame, compressed);
-                    });
-            }
-            catch (AggregateException ex)
-            {
-                ExceptionDispatchInfo.Throw(ex.InnerExceptions[0]);
-            }
-
-            Array.ForEach(batch, _ready.Enqueue);
-            return true;
-        }
-
-        /// <summary>
-        /// The pages from <paramref name="start"/> on, up to the first one that has to be rendered, is too large for a GIF
-        /// (which is reported when its turn comes) or would make the batch too large.
-        /// </summary>
-        private List<RasterImage> CollectBatch(int start, int maxPages, out long pixels)
-        {
-            var images = new List<RasterImage>();
-            pixels = 0;
-            int end = (int)Math.Min(_document.PageCount, (long)start + maxPages);
-            for (int i = start; i < end && _document.Pages[i].IsRaster; i++)
-            {
-                RasterImage image = _document.Pages[i].RenderToRaster(_dpi, _cancellationToken);
-                long size = (long)image.Width * image.Height;
-                if (image.Width > ushort.MaxValue || image.Height > ushort.MaxValue || pixels + size > MaxBatchPixels)
-                {
-                    break;
-                }
-
-                pixels += size;
-                images.Add(image);
-            }
-
-            return images;
-        }
     }
 
     /// <summary>Tracks which pixels of a viewer's canvas are drawn, to choose disposal methods that keep the pages complete.</summary>
