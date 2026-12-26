@@ -176,7 +176,7 @@ internal sealed class ScanlineRasterizer
     }
 
     /// <summary>The work of sorting <paramref name="count"/> items: n log2 n comparisons.</summary>
-    private static long SortWork(int count) => (long)count * (1 + System.Numerics.BitOperations.Log2((uint)count + 1));
+    internal static long SortWork(int count) => (long)count * (1 + System.Numerics.BitOperations.Log2((uint)count + 1));
 
     private void BuildEdges(List<Polyline> polygons, PixelRect area)
     {
