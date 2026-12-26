@@ -43,6 +43,12 @@ public readonly struct PdfFilterContext
     /// </summary>
     internal bool TolerateChecksum { get; init; }
 
+    /// <summary>
+    /// The size of the filter's output (after any predictor) when the caller knows it, e.g. from an image's dimensions;
+    /// otherwise 0. It only sizes buffers: the actual output may be shorter or longer, and the budget is unaffected.
+    /// </summary>
+    internal long ExpectedDecodedBytes { get; init; }
+
     /// <summary>Throws if an output of <paramref name="size"/> bytes would exceed <see cref="MaxDecodedBytes"/>.</summary>
     /// <exception cref="PdfFilterException">The budget is exceeded.</exception>
     public void EnsureWithinBudget(long size, string filterName)

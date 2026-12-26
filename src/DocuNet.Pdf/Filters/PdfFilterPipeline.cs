@@ -138,14 +138,20 @@ public sealed class PdfFilterPipeline
     /// Like <see cref="Decode(PdfStream, IPdfObjectResolver?)"/>, but with a caller-chosen per-step output budget
     /// (used for image data, whose expected size is known from the image dictionary).
     /// </summary>
-    internal PdfDecodedStream Decode(PdfStream stream, IPdfObjectResolver? resolver, int maxDecodedBytes, PdfDecodeMeter? meter = null)
+    /// <param name="stream">The stream.</param>
+    /// <param name="resolver">Resolves indirect filter entries.</param>
+    /// <param name="maxDecodedBytes">The most bytes a filter step may output.</param>
+    /// <param name="meter">A budget shared with other decodes, if any.</param>
+    /// <param name="expectedDecodedBytes">The size of the fully decoded data if known, otherwise 0; only sizes buffers.</param>
+    internal PdfDecodedStream Decode(
+        PdfStream stream, IPdfObjectResolver? resolver, int maxDecodedBytes, PdfDecodeMeter? meter = null, long expectedDecodedBytes = 0)
     {
         ArgumentNullException.ThrowIfNull(stream);
-        return Decode(stream.RawData, GetFilters(stream.Dictionary, resolver), strict: false, maxDecodedBytes, meter);
+        return Decode(stream.RawData, GetFilters(stream.Dictionary, resolver), strict: false, maxDecodedBytes, meter, expectedDecodedBytes: expectedDecodedBytes);
     }
 
     /// <summary>
-    /// Like <see cref="Decode(PdfStream, IPdfObjectResolver?, int, PdfDecodeMeter?)"/>, but rejects damaged data instead of keeping a
+    /// Like <see cref="Decode(PdfStream, IPdfObjectResolver?, int, PdfDecodeMeter?, long)"/>, but rejects damaged data instead of keeping a
     /// partial result (lenient readers use it to detect, and report, damage they then recover from).
     /// </summary>
     internal PdfDecodedStream DecodeStrictly(PdfStream stream, IPdfObjectResolver? resolver, int maxDecodedBytes, PdfDecodeMeter? meter = null)
@@ -156,7 +162,7 @@ public sealed class PdfFilterPipeline
 
     private PdfDecodedStream Decode(
         ReadOnlyMemory<byte> data, IReadOnlyList<PdfFilterStep> filters, bool strict, int maxDecodedBytes, PdfDecodeMeter? meter = null,
-        bool tolerateChecksum = false)
+        bool tolerateChecksum = false, long expectedDecodedBytes = 0)
     {
         ArgumentNullException.ThrowIfNull(filters);
 
@@ -200,7 +206,10 @@ public sealed class PdfFilterPipeline
             }
 
             long metered = meter?.Used ?? 0;
-            decoded = filter.Decode(current, step.DecodeParms, context);
+
+            // The expected size is that of the last step's output; what earlier steps produce is unknown.
+            decoded = filter.Decode(
+                current, step.DecodeParms, i == filters.Count - 1 ? context with { ExpectedDecodedBytes = expectedDecodedBytes } : context);
             if (meter is not null && meter.Used == metered)
             {
                 meter.Charge(decoded.Length); // a filter that does not count its own output (e.g. a caller's)

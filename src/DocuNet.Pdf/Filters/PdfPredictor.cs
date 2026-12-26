@@ -55,6 +55,42 @@ internal static class PdfPredictor
     }
 
     /// <summary>
+    /// The size of the predicted data that decodes to <paramref name="decodedLength"/> bytes: PNG predictors add a filter
+    /// type byte to every row. This only sizes buffers, so invalid parameters are not reported here but give 0 (unknown).
+    /// </summary>
+    internal static long GetEncodedLength(long decodedLength, PdfDictionary? decodeParms)
+    {
+        if (decodedLength <= 0 || decodeParms is null || !decodeParms.TryGetInt("Predictor", out int predictor) || predictor < 10)
+        {
+            return decodedLength;
+        }
+
+        if (!decodeParms.TryGetInt("Colors", out int colors))
+        {
+            colors = 1;
+        }
+
+        if (!decodeParms.TryGetInt("BitsPerComponent", out int bitsPerComponent))
+        {
+            bitsPerComponent = 8;
+        }
+
+        if (!decodeParms.TryGetInt("Columns", out int columns))
+        {
+            columns = 1;
+        }
+
+        if (colors is < 1 or > MaxColors || bitsPerComponent is < 1 or > 16 || columns < 1)
+        {
+            return 0;
+        }
+
+        long rowLength = ((long)colors * bitsPerComponent * columns + 7) / 8;
+        long rows = (decodedLength + rowLength - 1) / rowLength;
+        return rows * (rowLength + 1);
+    }
+
+    /// <summary>
     /// Reverses PNG row filters. Input rows are <c>1 + rowLength</c> bytes (filter type + data). When
     /// <paramref name="lenient"/> is true, an incomplete last row is dropped.
     /// </summary>

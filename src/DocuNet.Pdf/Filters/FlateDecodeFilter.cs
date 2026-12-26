@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Runtime.InteropServices;
+using DocuNet.Imaging.Internal;
 using DocuNet.Pdf.Objects;
 
 namespace DocuNet.Pdf.Filters;
@@ -24,6 +25,15 @@ public sealed class FlateDecodeFilter : IPdfStreamFilter
 {
     private const string FilterName = "FlateDecode";
 
+    /// <summary>
+    /// The largest expansion for which a declared output size is allocated before anything is inflated. Deflate can reach
+    /// 1032:1, but trusting that would let a small stream with huge declared dimensions claim a huge array up front.
+    /// </summary>
+    private const long MaxTrustedExpansion = 32;
+
+    /// <summary>A declared output size up to this is allocated up front however small the input is.</summary>
+    private const long AlwaysTrustedBytes = 64 * 1024;
+
     /// <inheritdoc />
     public string Name => FilterName;
 
@@ -33,7 +43,10 @@ public sealed class FlateDecodeFilter : IPdfStreamFilter
 
     /// <inheritdoc />
     public byte[] Decode(ReadOnlyMemory<byte> input, PdfDictionary? decodeParms, PdfFilterContext context) =>
-        PdfPredictor.Decode(Inflate(input, context), decodeParms, lenient: !context.Strict);
+        PdfPredictor.Decode(
+            Inflate(input, context with { ExpectedDecodedBytes = PdfPredictor.GetEncodedLength(context.ExpectedDecodedBytes, decodeParms) }),
+            decodeParms,
+            lenient: !context.Strict);
 
     /// <summary>Inflates zlib data, or raw deflate data when the zlib header is missing.</summary>
     /// <exception cref="PdfFilterException">The data is corrupt or exceeds the output budget.</exception>
@@ -56,7 +69,7 @@ public sealed class FlateDecodeFilter : IPdfStreamFilter
         }
 
         using var source = AsStream(input);
-        var output = new PdfOutputBuffer(context, FilterName, input.Length * 3L);
+        using PdfOutputBuffer output = CreateOutput(input.Length, context);
         try
         {
             using Stream inflater = rawDeflate
@@ -109,7 +122,7 @@ public sealed class FlateDecodeFilter : IPdfStreamFilter
         }
 
         using var source = new EndTrackingStream(AsStream(input[HeaderBytes..]));
-        var output = new PdfOutputBuffer(context, FilterName, input.Length * 3L);
+        using PdfOutputBuffer output = CreateOutput(input.Length, context);
         try
         {
             using var inflater = new DeflateStream(source, CompressionMode.Decompress, leaveOpen: true);
@@ -141,6 +154,19 @@ public sealed class FlateDecodeFilter : IPdfStreamFilter
         return result;
     }
 
+    /// <summary>
+    /// An output buffer of the expected size when the caller knows it. A size out of proportion to the input (a truncated
+    /// or extremely compressible stream, or a hostile dictionary) is not allocated up front; the output then grows with
+    /// the data that is really there.
+    /// </summary>
+    private static PdfOutputBuffer CreateOutput(int inputLength, PdfFilterContext context)
+    {
+        long expected = context.ExpectedDecodedBytes;
+        long trusted = Math.Max(AlwaysTrustedBytes, inputLength * MaxTrustedExpansion);
+        return new PdfOutputBuffer(
+            context, FilterName, estimatedLength: inputLength * 3L, knownLength: expected <= trusted ? expected : 0);
+    }
+
     private static void VerifyZlibAdler32(ReadOnlySpan<byte> zlibInput, ReadOnlySpan<byte> decoded)
     {
         if (HasValidAdler32(zlibInput, decoded, out bool truncated))
@@ -158,16 +184,7 @@ public sealed class FlateDecodeFilter : IPdfStreamFilter
         truncated = false;
 
         // Minimum valid zlib stream is 2-byte header + 4-byte Adler-32 trailer (+ at least 2 bytes deflate).
-        const uint ModAdler = 65521;
-        uint s1 = 1;
-        uint s2 = 0;
-        foreach (byte b in decoded)
-        {
-            s1 = (s1 + b) % ModAdler;
-            s2 = (s2 + s1) % ModAdler;
-        }
-
-        uint actual = (s2 << 16) | s1;
+        uint actual = ImageIO.Adler32(decoded);
 
         // The exact last four bytes first: a valid checksum may itself end in a byte that looks like whitespace.
         if (TrailerMatches(zlibInput, actual))
