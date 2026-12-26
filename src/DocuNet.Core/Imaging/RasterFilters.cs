@@ -1,10 +1,13 @@
 using System.Buffers;
+using System.Runtime.Intrinsics;
 
 namespace DocuNet.Core.Imaging;
 
 /// <summary>
 /// Receives one filtered row of interleaved channels (laid out as by <see cref="RasterFilters.DecodeRow"/>), kept in
 /// double precision so that large intermediate values do not overflow before <see cref="RasterFilters.EncodeRow"/>.
+/// <see cref="RasterFilters.Separable(RasterImage, double[], FilteredRowHandler)"/> calls it concurrently for different rows; <see cref="RasterFilters.Correlate"/>
+/// calls it in row order.
 /// </summary>
 internal delegate void FilteredRowHandler(int y, ReadOnlySpan<double> row);
 
@@ -14,10 +17,16 @@ internal delegate void FilteredRowHandler(int y, ReadOnlySpan<double> row);
 /// gray formats as one gray channel (<see cref="PixelFormat.Mono1"/> as 0 or 255). Every channel is on the 8-bit scale
 /// <c>[0, 255]</c>: 16-bit channels enter as <c>v / 257</c> (keeping the fraction) and leave as <c>round(v × 257)</c>, so the
 /// same formulas and thresholds serve every format and 16-bit precision is kept. Memory is bounded by the rows a kernel
-/// spans, not by the image.
+/// spans (plus the budget of <see cref="SeparablePlan"/> for a parallel batch of rows), not by the image.
 /// </summary>
 internal static class RasterFilters
 {
+    /// <summary>Samples per column tile of the vertical pass: 2 KB of each ring row, so a kernel's window stays in cache.</summary>
+    private const int VerticalTile = 512;
+
+    /// <summary>The readable samples <see cref="ConvolveEdge"/> needs after a row, since it always loads four channels.</summary>
+    internal const int EdgePadding = 3;
+
     /// <summary>Decodes row <paramref name="y"/> of <paramref name="source"/> to float channels (premultiplied for <see cref="PixelFormat.Rgba32"/>).</summary>
     public static void DecodeRow(RasterImage source, int y, Span<float> dst)
     {
@@ -190,7 +199,9 @@ internal static class RasterFilters
             case PixelFormat.Rgb24:
             case PixelFormat.Bgr24:
             case PixelFormat.Gray8:
-                for (int i = 0; i < width * format.GetChannelCount(); i++)
+                src = src[..(width * format.GetChannelCount())];
+                dstRow = dstRow[..src.Length];
+                for (int i = 0; i < src.Length; i++)
                 {
                     dstRow[i] = PixelAccess.ScaledToU8(src[i]);
                 }
@@ -288,90 +299,61 @@ internal static class RasterFilters
     /// <summary>
     /// Runs the separable convolution with the symmetric, odd-length <paramref name="kernel"/> on both axes (horizontal
     /// pass first, kept in a ring of rows, then the vertical pass) and hands each output row to <paramref name="handler"/>
-    /// in order. Borders clamp to the edge: the weights of taps outside the image fold onto the edge pixel.
+    /// exactly once. Borders clamp to the edge: the weights of taps outside the image fold onto the edge pixel.
     /// </summary>
-    public static void Separable(RasterImage source, double[] kernel, FilteredRowHandler handler)
+    /// <remarks>
+    /// Rows are processed in batches; within a batch each pass runs over row bands in parallel, with the batch size and
+    /// the number of workers bounded by the scratch-memory budget of <see cref="SeparablePlan"/>, so <paramref name="handler"/> is called concurrently for different rows and must not
+    /// share scratch buffers between calls. Every sample is accumulated in tap order whatever the band layout or vector
+    /// width, so the output does not depend on either.
+    /// </remarks>
+    public static void Separable(RasterImage source, double[] kernel, FilteredRowHandler handler) =>
+        Separable(
+            source,
+            kernel,
+            SeparablePlan.Create(source.Width, source.Height, source.Format.GetChannelCount(), kernel.Length / 2, Environment.ProcessorCount),
+            handler);
+
+    /// <summary>Runs <see cref="Separable(RasterImage, double[], FilteredRowHandler)"/> with an explicit <paramref name="plan"/>.</summary>
+    internal static void Separable(RasterImage source, double[] kernel, SeparablePlan plan, FilteredRowHandler handler)
     {
         int width = source.Width;
         int height = source.Height;
-        int channels = source.Format.GetChannelCount();
+        int rowLength = width * source.Format.GetChannelCount();
         int radius = kernel.Length / 2;
-        int rowLength = width * channels;
-        int ringSize = (int)Math.Min((2L * radius) + 1, height);
+        int batches = plan.Batches;
 
-        double[]? prefix = null;
-        float[][] ring = new float[ringSize][];
-        float[]? decoded = null;
-        double[]? accumulator = null;
+        double[] prefix = new double[kernel.Length + 1];
+        for (int i = 0; i < kernel.Length; i++)
+        {
+            prefix[i + 1] = prefix[i] + kernel[i];
+        }
+
+        float[][] ring = new float[plan.RingRows][];
         int rentedRingRows = 0;
         try
         {
-            prefix = ArrayPool<double>.Shared.Rent(kernel.Length + 1);
-            decoded = ArrayPool<float>.Shared.Rent(rowLength);
-            accumulator = ArrayPool<double>.Shared.Rent(rowLength);
-            prefix[0] = 0;
-            for (int i = 0; i < kernel.Length; i++)
-            {
-                prefix[i + 1] = prefix[i] + kernel[i];
-            }
-
-            for (int i = 0; i < ringSize; i++)
+            for (int i = 0; i < ring.Length; i++)
             {
                 ring[i] = ArrayPool<float>.Shared.Rent(rowLength);
                 rentedRingRows++;
             }
 
-            Span<float> decSpan = decoded.AsSpan(0, rowLength);
-            Span<double> accSpan = accumulator.AsSpan(0, rowLength);
             int loaded = 0;
-
-            for (int y = 0; y < height; y++)
+            for (int batch = 0; batch < batches; batch++)
             {
-                int last = (int)Math.Min(height - 1L, (long)y + radius);
-                for (; loaded <= last; loaded++)
-                {
-                    DecodeRow(source, loaded, decSpan);
-                    ConvolveLine(decSpan, ring[loaded % ringSize].AsSpan(0, rowLength), width, channels, kernel, prefix);
-                }
-
-                accSpan.Clear();
-                int first = (int)Math.Max(0L, (long)y - radius);
-                for (int j = first; j <= last; j++)
-                {
-                    double weight = kernel[j - y + radius];
-                    if (j == 0 && y < radius)
-                    {
-                        weight += prefix[radius - y]; // taps above the image
-                    }
-
-                    if (j == height - 1 && (long)y + radius > height - 1)
-                    {
-                        weight += prefix[kernel.Length] - prefix[height - y + radius]; // taps below the image
-                    }
-
-                    RasterSimd.AddScaled(accSpan, ring[j % ringSize].AsSpan(0, rowLength), weight);
-                }
-
-                handler(y, accSpan);
+                int top = (int)((long)batch * height / batches);
+                int bottom = (int)((long)(batch + 1) * height / batches);
+                int firstNew = loaded;
+                loaded = (int)Math.Min(height, (long)bottom + radius);
+                ParallelRows.ForRange(width, loaded - firstNew, plan.Workers, (start, end) =>
+                    HorizontalBand(source, firstNew + start, firstNew + end, ring, kernel, prefix));
+                ParallelRows.ForRange(width, bottom - top, plan.Workers, (start, end) =>
+                    VerticalBand(top + start, top + end, height, rowLength, plan.SweepRows, ring, kernel, prefix, handler));
             }
         }
         finally
         {
-            if (prefix is not null)
-            {
-                ArrayPool<double>.Shared.Return(prefix);
-            }
-
-            if (decoded is not null)
-            {
-                ArrayPool<float>.Shared.Return(decoded);
-            }
-
-            if (accumulator is not null)
-            {
-                ArrayPool<double>.Shared.Return(accumulator);
-            }
-
             for (int i = 0; i < rentedRingRows; i++)
             {
                 ArrayPool<float>.Shared.Return(ring[i]);
@@ -379,36 +361,178 @@ internal static class RasterFilters
         }
     }
 
-    /// <summary>Convolves one row of interleaved channels with a symmetric 1-D kernel, folding out-of-range taps onto the edges.</summary>
-    private static void ConvolveLine(ReadOnlySpan<float> src, Span<float> dst, int width, int channels, double[] kernel, double[] prefix)
+    /// <summary>Decodes and horizontally convolves the source rows <c>[startY, endY)</c> into their ring slots.</summary>
+    private static void HorizontalBand(RasterImage source, int startY, int endY, float[][] ring, double[] kernel, double[] prefix)
+    {
+        int width = source.Width;
+        int channels = source.Format.GetChannelCount();
+        int rowLength = width * channels;
+        float[] decoded = ArrayPool<float>.Shared.Rent(rowLength);
+        double[]? widened = null;
+        try
+        {
+            widened = ArrayPool<double>.Shared.Rent(rowLength + EdgePadding);
+            Span<float> decodedSpan = decoded.AsSpan(0, rowLength);
+            Span<double> widenedSpan = widened.AsSpan(0, rowLength + EdgePadding);
+            widenedSpan[rowLength..].Clear();
+            for (int y = startY; y < endY; y++)
+            {
+                DecodeRow(source, y, decodedSpan);
+                RasterSimd.Widen(decodedSpan, widenedSpan);
+                ConvolveLine(widenedSpan, ring[y % ring.Length].AsSpan(0, rowLength), width, channels, kernel, prefix);
+            }
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(decoded);
+            if (widened is not null)
+            {
+                ArrayPool<double>.Shared.Return(widened);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Vertically convolves the ring into the output rows <c>[startY, endY)</c>. A few rows are swept together, one column
+    /// tile at a time, because their windows overlap almost entirely and so are read from cache.
+    /// </summary>
+    private static void VerticalBand(int startY, int endY, int height, int rowLength, int sweepRows, float[][] ring, double[] kernel, double[] prefix, FilteredRowHandler handler)
+    {
+        sweepRows = Math.Min(sweepRows, endY - startY);
+        double[] accumulator = ArrayPool<double>.Shared.Rent(sweepRows * rowLength);
+        try
+        {
+            for (int top = startY; top < endY; top += sweepRows)
+            {
+                int rows = Math.Min(sweepRows, endY - top);
+                for (int x = 0; x < rowLength; x += VerticalTile)
+                {
+                    int length = Math.Min(VerticalTile, rowLength - x);
+                    for (int r = 0; r < rows; r++)
+                    {
+                        AccumulateTile(accumulator.AsSpan((r * rowLength) + x, length), x, top + r, height, ring, kernel, prefix);
+                    }
+                }
+
+                for (int r = 0; r < rows; r++)
+                {
+                    handler(top + r, accumulator.AsSpan(r * rowLength, rowLength));
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(accumulator);
+        }
+    }
+
+    /// <summary>Writes the vertical convolution of output row <paramref name="y"/> for the samples starting at <paramref name="x"/>.</summary>
+    private static void AccumulateTile(Span<double> sums, int x, int y, int height, float[][] ring, double[] kernel, double[] prefix)
+    {
+        int radius = kernel.Length / 2;
+        int first = (int)Math.Max(0L, (long)y - radius);
+        int last = (int)Math.Min(height - 1L, (long)y + radius);
+        int length = sums.Length;
+        sums.Clear();
+        int j = first;
+        for (; j <= last - 3; j += 4)
+        {
+            RasterSimd.AddScaled4(
+                sums,
+                ring[j % ring.Length].AsSpan(x, length),
+                ring[(j + 1) % ring.Length].AsSpan(x, length),
+                ring[(j + 2) % ring.Length].AsSpan(x, length),
+                ring[(j + 3) % ring.Length].AsSpan(x, length),
+                (FoldedWeight(j, y, height, kernel, prefix),
+                    FoldedWeight(j + 1, y, height, kernel, prefix),
+                    FoldedWeight(j + 2, y, height, kernel, prefix),
+                    FoldedWeight(j + 3, y, height, kernel, prefix)));
+        }
+
+        for (; j <= last; j++)
+        {
+            RasterSimd.AddScaled(sums, ring[j % ring.Length].AsSpan(x, length), FoldedWeight(j, y, height, kernel, prefix));
+        }
+    }
+
+    /// <summary>
+    /// The weight of input <paramref name="j"/> for output <paramref name="position"/> on an axis of
+    /// <paramref name="size"/> samples, including the taps outside the axis that clamp onto its first or last sample.
+    /// </summary>
+    private static double FoldedWeight(int j, int position, int size, double[] kernel, double[] prefix)
+    {
+        int radius = kernel.Length / 2;
+        double weight = kernel[j - position + radius];
+        if (j == 0 && position < radius)
+        {
+            weight += prefix[radius - position]; // taps before the first sample
+        }
+
+        if (j == size - 1 && (long)position + radius > size - 1)
+        {
+            weight += prefix[kernel.Length] - prefix[size - position + radius]; // taps after the last sample
+        }
+
+        return weight;
+    }
+
+    /// <summary>
+    /// Convolves one row of interleaved channels (followed by <see cref="EdgePadding"/> samples) with a symmetric 1-D
+    /// kernel. Only the pixels within a radius of a border need clamping; the interior runs without any per-tap check.
+    /// </summary>
+    private static void ConvolveLine(ReadOnlySpan<double> src, Span<float> dst, int width, int channels, double[] kernel, double[] prefix)
+    {
+        int radius = kernel.Length / 2;
+        if (width <= 2L * radius)
+        {
+            ConvolveEdge(src, dst, 0, width, width, channels, kernel, prefix);
+            return;
+        }
+
+        ConvolveEdge(src, dst, 0, radius, width, channels, kernel, prefix);
+        RasterSimd.ConvolveInterior(
+            src[..(width * channels)],
+            dst.Slice(radius * channels, (width - (2 * radius)) * channels),
+            kernel,
+            channels);
+        ConvolveEdge(src, dst, width - radius, width, width, channels, kernel, prefix);
+    }
+
+    /// <summary>
+    /// Convolves the pixels <c>[startX, endX)</c> near a border, folding out-of-range taps onto the edge pixels: only the
+    /// first and last tap can carry folded weight, so the taps between them are free of checks.
+    /// </summary>
+    private static void ConvolveEdge(ReadOnlySpan<double> src, Span<float> dst, int startX, int endX, int width, int channels, double[] kernel, double[] prefix)
     {
         int radius = kernel.Length / 2;
         Span<double> sum = stackalloc double[4];
-        for (int x = 0; x < width; x++)
+        for (int x = startX; x < endX; x++)
         {
-            sum.Clear();
             int first = (int)Math.Max(0L, (long)x - radius);
             int last = (int)Math.Min(width - 1L, (long)x + radius);
-            for (int j = first; j <= last; j++)
+            ReadOnlySpan<double> pixel = src.Slice(first * channels, 4);
+            double weight = FoldedWeight(first, x, width, kernel, prefix);
+            Vector128<double> low = Vector128<double>.Zero + (Vector128.Create(pixel) * weight);
+            Vector128<double> high = Vector128<double>.Zero + (Vector128.Create(pixel[2..]) * weight);
+            if (last > first)
             {
-                double weight = kernel[j - x + radius];
-                if (j == 0 && x < radius)
+                int s = (first + 1) * channels;
+                foreach (double tap in kernel.AsSpan(first + 1 - x + radius, last - first - 1))
                 {
-                    weight += prefix[radius - x];
+                    pixel = src.Slice(s, 4);
+                    low += Vector128.Create(pixel) * tap;
+                    high += Vector128.Create(pixel[2..]) * tap;
+                    s += channels;
                 }
 
-                if (j == width - 1 && (long)x + radius > width - 1)
-                {
-                    weight += prefix[kernel.Length] - prefix[width - x + radius];
-                }
-
-                int s = j * channels;
-                for (int c = 0; c < channels; c++)
-                {
-                    sum[c] += weight * src[s + c];
-                }
+                pixel = src.Slice(last * channels, 4);
+                weight = FoldedWeight(last, x, width, kernel, prefix);
+                low += Vector128.Create(pixel) * weight;
+                high += Vector128.Create(pixel[2..]) * weight;
             }
 
+            low.CopyTo(sum);
+            high.CopyTo(sum[2..]);
             int d = x * channels;
             for (int c = 0; c < channels; c++)
             {

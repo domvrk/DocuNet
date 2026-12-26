@@ -120,6 +120,156 @@ internal static class RasterSimd
         }
     }
 
+    /// <summary>
+    /// Adds four scaled rows to <paramref name="accumulator"/> in order (<c>row0</c> first), bit-identical to four calls of
+    /// <see cref="AddScaled(Span{double}, ReadOnlySpan{float}, double)"/> with one load and store of each sum instead of four.
+    /// </summary>
+    public static void AddScaled4(
+        Span<double> accumulator,
+        ReadOnlySpan<float> row0,
+        ReadOnlySpan<float> row1,
+        ReadOnlySpan<float> row2,
+        ReadOnlySpan<float> row3,
+        (double W0, double W1, double W2, double W3) weights)
+    {
+        int length = accumulator.Length;
+        row0 = row0[..length];
+        row1 = row1[..length];
+        row2 = row2[..length];
+        row3 = row3[..length];
+        int i = 0;
+        if (Vector.IsHardwareAccelerated)
+        {
+            int step = Vector<float>.Count;
+            var w0 = new Vector<double>(weights.W0);
+            var w1 = new Vector<double>(weights.W1);
+            var w2 = new Vector<double>(weights.W2);
+            var w3 = new Vector<double>(weights.W3);
+            for (; i <= length - step; i += step)
+            {
+                Span<double> sums = accumulator.Slice(i, step);
+                var lo = new Vector<double>(sums);
+                var hi = new Vector<double>(sums[Vector<double>.Count..]);
+                Vector.Widen(new Vector<float>(row0.Slice(i, step)), out Vector<double> a, out Vector<double> b);
+                lo += w0 * a;
+                hi += w0 * b;
+                Vector.Widen(new Vector<float>(row1.Slice(i, step)), out a, out b);
+                lo += w1 * a;
+                hi += w1 * b;
+                Vector.Widen(new Vector<float>(row2.Slice(i, step)), out a, out b);
+                lo += w2 * a;
+                hi += w2 * b;
+                Vector.Widen(new Vector<float>(row3.Slice(i, step)), out a, out b);
+                lo += w3 * a;
+                hi += w3 * b;
+                lo.CopyTo(sums);
+                hi.CopyTo(sums[Vector<double>.Count..]);
+            }
+        }
+
+        for (; i < length; i++)
+        {
+            double sum = accumulator[i];
+            sum += weights.W0 * row0[i];
+            sum += weights.W1 * row1[i];
+            sum += weights.W2 * row2[i];
+            sum += weights.W3 * row3[i];
+            accumulator[i] = sum;
+        }
+    }
+
+    /// <summary>Widens every <c>float</c> of <paramref name="src"/> to <c>double</c> (exact).</summary>
+    public static void Widen(ReadOnlySpan<float> src, Span<double> dst)
+    {
+        dst = dst[..src.Length];
+        int i = 0;
+        if (Vector.IsHardwareAccelerated)
+        {
+            for (; i <= src.Length - Vector<float>.Count; i += Vector<float>.Count)
+            {
+                Vector.Widen(new Vector<float>(src.Slice(i)), out Vector<double> lo, out Vector<double> hi);
+                lo.CopyTo(dst.Slice(i));
+                hi.CopyTo(dst.Slice(i + Vector<double>.Count));
+            }
+        }
+
+        for (; i < src.Length; i++)
+        {
+            dst[i] = src[i];
+        }
+    }
+
+    /// <summary>
+    /// Computes <c>dst[i] = (float)Σ kernel[k] · src[i + k · channels]</c> for interleaved channels, summing in tap order in
+    /// double precision, bit-identical to the scalar loop. The caller guarantees that every tap is inside
+    /// <paramref name="src"/>: <c>src.Length ≥ dst.Length + (kernel.Length − 1) · channels</c>.
+    /// </summary>
+    /// <remarks>
+    /// Each vector holds neighboring samples, not the channels of one pixel, so one loop serves every channel count
+    /// (three-channel rows need no shuffling), and a block's sums stay in registers over all its taps.
+    /// </remarks>
+    public static void ConvolveInterior(ReadOnlySpan<double> src, Span<float> dst, ReadOnlySpan<double> kernel, int channels)
+    {
+        int i = 0;
+        if (Vector.IsHardwareAccelerated)
+        {
+            int n = Vector<double>.Count;
+            int block = 8 * n;
+            for (; i <= dst.Length - block; i += block)
+            {
+                Vector<double> s0 = Vector<double>.Zero, s1 = s0, s2 = s0, s3 = s0, s4 = s0, s5 = s0, s6 = s0, s7 = s0;
+                int offset = i;
+                foreach (double tap in kernel)
+                {
+                    var weight = new Vector<double>(tap);
+                    ref double p = ref MemoryMarshal.GetReference(src.Slice(offset, block)); // the block's only bounds check
+                    s0 += weight * Vector.LoadUnsafe(ref p);
+                    s1 += weight * Vector.LoadUnsafe(ref p, (nuint)n);
+                    s2 += weight * Vector.LoadUnsafe(ref p, (nuint)(2 * n));
+                    s3 += weight * Vector.LoadUnsafe(ref p, (nuint)(3 * n));
+                    s4 += weight * Vector.LoadUnsafe(ref p, (nuint)(4 * n));
+                    s5 += weight * Vector.LoadUnsafe(ref p, (nuint)(5 * n));
+                    s6 += weight * Vector.LoadUnsafe(ref p, (nuint)(6 * n));
+                    s7 += weight * Vector.LoadUnsafe(ref p, (nuint)(7 * n));
+                    offset += channels;
+                }
+
+                Vector.Narrow(s0, s1).CopyTo(dst.Slice(i));
+                Vector.Narrow(s2, s3).CopyTo(dst.Slice(i + (2 * n)));
+                Vector.Narrow(s4, s5).CopyTo(dst.Slice(i + (4 * n)));
+                Vector.Narrow(s6, s7).CopyTo(dst.Slice(i + (6 * n)));
+            }
+
+            for (; i <= dst.Length - (2 * n); i += 2 * n)
+            {
+                Vector<double> s0 = Vector<double>.Zero, s1 = s0;
+                int offset = i;
+                foreach (double tap in kernel)
+                {
+                    var weight = new Vector<double>(tap);
+                    s0 += weight * new Vector<double>(src.Slice(offset));
+                    s1 += weight * new Vector<double>(src.Slice(offset + n));
+                    offset += channels;
+                }
+
+                Vector.Narrow(s0, s1).CopyTo(dst.Slice(i));
+            }
+        }
+
+        for (; i < dst.Length; i++)
+        {
+            double sum = 0;
+            int offset = i;
+            foreach (double tap in kernel)
+            {
+                sum += tap * src[offset];
+                offset += channels;
+            }
+
+            dst[i] = (float)sum;
+        }
+    }
+
     /// <summary>Computes <c>accumulator[i] += values[i] * times</c> in exact 64-bit integer arithmetic.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void AddTimes(Span<long> accumulator, ReadOnlySpan<long> values, long times)

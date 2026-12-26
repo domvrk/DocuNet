@@ -29,12 +29,31 @@ internal static class ParallelRows
             return;
         }
 
-        int workers = Math.Min(Environment.ProcessorCount, height);
+        RunBands(height, Math.Min(Environment.ProcessorCount, height), body);
+    }
+
+    /// <summary>
+    /// Runs <paramref name="body"/> over disjoint row bands covering <c>[0, height)</c>, at most
+    /// <paramref name="maxWorkers"/> at a time. The caller accounts for the cost of its workers, so few but long rows are
+    /// split too; fewer than <see cref="PixelThreshold"/> pixels still run sequentially.
+    /// </summary>
+    public static void ForRange(int width, int height, int maxWorkers, Action<int, int> body)
+    {
+        int workers = Math.Min(maxWorkers, height);
+        if (workers <= 1 || (long)width * height < PixelThreshold)
+        {
+            body(0, height);
+            return;
+        }
+
+        RunBands(height, workers, body);
+    }
+
+    private static void RunBands(int height, int workers, Action<int, int> body) =>
         Parallel.For(0, workers, chunk =>
         {
             int startY = (int)((long)chunk * height / workers);
             int endY = (int)((long)(chunk + 1) * height / workers);
             body(startY, endY);
         });
-    }
 }
